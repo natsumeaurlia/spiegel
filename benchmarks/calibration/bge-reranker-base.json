@@ -1,0 +1,14 @@
+{
+  "model": "BAAI/bge-reranker-base",
+  "kind": "reranker",
+  "listK": 50,
+  "logit": {
+    "accept": 1.791015625,
+    "floor": -10.1953125,
+    "margin": 6
+  },
+  "source": "dev",
+  "commit": "c38a9d5d07ab1f10c710f3ce367f119aa5466218",
+  "config": "caf3ae11331a06c0ab01e1538203204bacc54e80c1b1b022be3136a199419e67",
+  "pairs": 23620
+}
