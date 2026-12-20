@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes are recorded here. The format follows Keep a Changelog and the project uses semantic versioning.
+
+## [Unreleased]
+
+### Added
+
+- Cloudflare Worker with D1 storage, Workers AI embeddings and reranking, optional Vectorize, R2 and Agent Memory copies, and scheduled consolidation.
+- Hybrid recall: identifier, body, tag, temporal, dense and graph legs, rank fusion, an evidence gate that may return nothing, and explainable results.
+- MCP server with recall, retain, brief, memory lookup, usage reports and skills.
+- Dashboard with mirror graph, recall, review, dreaming, skills, health and settings pages.
+- CLI for retain, recall, brief, health, sync and guided deployment.
+- Tasklog plugin with in-process SDK, service binding and remote MCP modes.
+- Client templates in `AI_Instructions/` and documentation for deployment, security, Tasklog integration and benchmarks.
+
+### Changed
+
+- Names are taken from heading and field lines (`Canonical:`, `Aliases:`, `Also known as:`, `AKA:`) instead of every identifier in the body.
+- A memory becomes historical only when its text states a status such as superseded, deprecated or replaced by.
+- Dates, Unix times, hashes, integer limits and digits inside long identifiers no longer hold a memory for privacy review. Account-like numbers still do.
+- Candidates admitted only by dense, joint or graph evidence must have a reranker logit within the calibrated margin of the best one.
+- A query that is a single exact identifier returns the memories that contain it, even in a small corpus.
+- A hard time window that matches nothing is retried as a ranking hint.
