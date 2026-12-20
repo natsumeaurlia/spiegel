@@ -1,0 +1,230 @@
+#!/usr/bin/env bun
+import { parseArgs } from "node:util";
+import { stat, readFile, open } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+  defaultPrivacy,
+  type RetainInput,
+  type Health,
+} from "@natsumeaurlia/spiegel-core";
+import { deploy } from "./deploy";
+const string = { type: "string" } as const,
+  flag = { type: "boolean" } as const,
+  repeat = { ...string, multiple: true } as const;
+const usage =
+  "spiegel retain|recall|brief|dream|health|sync|deploy [--url URL] [--token TOKEN] [--json]";
+export async function main(args: string[]) {
+  const {
+    values: v,
+    positionals: [cmd, ...rest],
+  } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      help: flag,
+      json: flag,
+      url: string,
+      token: string,
+      scope: string,
+      kind: string,
+      tag: repeat,
+      name: string,
+      alias: repeat,
+      occurred: string,
+      "source-ref": string,
+      limit: string,
+      filter: string,
+      focus: string,
+      "reference-time": string,
+      tz: string,
+      rerank: string,
+      explain: flag,
+      topic: string,
+      tokens: string,
+      status: flag,
+      run: flag,
+      export: string,
+      import: string,
+      with: repeat,
+      "dry-run": flag,
+    },
+  });
+  if (v.help || !cmd) {
+    console.log(usage);
+    return;
+  }
+  const show = (r: unknown) =>
+    console.log(JSON.stringify(r, null, v.json ? undefined : 2));
+  if (cmd === "deploy")
+    return deploy(
+      v.name ?? "spiegel",
+      v.with?.flatMap((x) => x.split(",")) ?? [],
+      !!v["dry-run"],
+      show,
+    );
+  const path = join(homedir(), ".config", "spiegel", "config.json");
+  let config: { url?: string; token?: string } = {};
+  try {
+    const s = await stat(path);
+    if ((s.mode & 0o777) !== 0o600)
+      throw Error("Set config.json permissions to 0600");
+    config = JSON.parse(await readFile(path, "utf8"));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+  }
+  const base = v.url ?? process.env.SPIEGEL_URL ?? config.url,
+    token = v.token ?? process.env.SPIEGEL_TOKEN ?? config.token;
+  if (!base || !token) throw Error("Set SPIEGEL_URL and SPIEGEL_TOKEN");
+  const url = new URL(base);
+  if (
+    url.protocol !== "https:" &&
+    !(
+      url.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+    )
+  )
+    throw Error("Use HTTPS for remote connections");
+  async function request(path: string, body?: unknown) {
+    const r = await fetch(new URL("/api/" + path, url), {
+      method: body ? "POST" : "GET",
+      redirect: "error",
+      headers: {
+        Authorization: "Bearer " + token,
+        "Content-Type": "application/json",
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!r.ok)
+      throw Error(
+        "Request failed (" +
+          r.status +
+          ") " +
+          ((await r.json()) as { error?: { code: string } }).error?.code,
+      );
+    return r;
+  }
+  const call = async <T = unknown>(path: string, body?: unknown) =>
+    (await request(path, body)).json() as Promise<T>;
+  const scope = v.scope ? [v.scope] : undefined;
+  async function retain(i: RetainInput) {
+    const privacy = defaultPrivacy(),
+      terms = await privacy.terms();
+    if (!i.scope || !i.body) throw Error("Body and --scope are required");
+    const scrub = (x: string) => {
+      const r = privacy.redact(x, terms);
+      if (r.state === "held") throw Error("Local privacy hold");
+      return r.text;
+    };
+    const source = i.source
+      ? { ...i.source, ref: scrub(i.source.ref) }
+      : undefined;
+    return call("retain", {
+      ...i,
+      body: scrub(i.body),
+      title: i.title ? scrub(i.title) : undefined,
+      canonicalName: i.canonicalName ? scrub(i.canonicalName) : undefined,
+      tags: i.tags?.map(scrub),
+      aliases: i.aliases?.map(scrub),
+      source,
+    });
+  }
+  switch (cmd) {
+    case "retain": {
+      const body =
+        rest[0] && rest[0] !== "-"
+          ? await readFile(rest[0], "utf8")
+          : await Bun.stdin.text();
+      return show(
+        await retain({
+          scope: v.scope ?? "",
+          body,
+          kind: v.kind as RetainInput["kind"],
+          canonicalName: v.name,
+          tags: v.tag,
+          aliases: v.alias,
+          occurred: v.occurred ? { start: v.occurred } : undefined,
+          source: v["source-ref"] ? { ref: v["source-ref"] } : undefined,
+          chunk: "auto",
+        }),
+      );
+    }
+    case "recall":
+      return show(
+        await call("recall", {
+          query: rest.join(" "),
+          scope,
+          limit: v.limit ? Number(v.limit) : undefined,
+          filter: v.filter ? JSON.parse(v.filter) : undefined,
+          focus: v.focus,
+          referenceTime: v["reference-time"],
+          timeZone: v.tz,
+          rerank: v.rerank,
+          explain: v.explain,
+        }),
+      );
+    case "brief": {
+      const r = await call<{ text: string }>("brief", {
+        scope,
+        topic: v.topic,
+        tokens: v.tokens ? Number(v.tokens) : undefined,
+      });
+      return v.json ? show(r) : console.log(r.text);
+    }
+    case "dream":
+      return show(await (v.run ? call("dream", {}) : call("dreaming")));
+    case "health": {
+      const [health, { bindings }] = await Promise.all([
+        call<Health>("health"),
+        call<{ bindings: Record<string, string> }>("settings"),
+      ]);
+      show({ health, bindings });
+      if (
+        health.exhausted_external_deletes ||
+        (health.retrieval_error_rate ?? 0) > 0 ||
+        health.write_queue_lag_seconds > 600 ||
+        bindings.DB !== "ok" ||
+        bindings.ASSETS !== "ok"
+      )
+        process.exitCode = 1;
+      return;
+    }
+    case "sync": {
+      if ([v.export, v.import, v.run].filter(Boolean).length !== 1)
+        throw Error("Choose --export, --import or --run");
+      if (v.run) return show(await call("sync", {}));
+      if (v.import) {
+        const lines = (await readFile(v.import, "utf8"))
+          .split("\n")
+          .filter((x) => x.trim());
+        for (const line of lines) await retain(JSON.parse(line));
+        return show({ imported: lines.length });
+      }
+      const file = await open(v.export!, "wx", 0o600);
+      try {
+        let cursor: string | null = "";
+        do {
+          const res = await request(
+            "export?cursor=" + encodeURIComponent(cursor),
+          );
+          await file.writeFile(await res.text());
+          cursor = res.headers.get("X-Next-Cursor");
+        } while (cursor);
+      } finally {
+        await file.close();
+      }
+      return show({ exported: v.export });
+    }
+    default:
+      throw Error(usage);
+  }
+}
+if (import.meta.main)
+  try {
+    await main(Bun.argv.slice(2));
+  } catch (e) {
+    console.error(
+      e instanceof Error ? e.message : "Unable to complete command",
+    );
+    process.exitCode = 1;
+  }

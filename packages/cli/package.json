@@ -1,0 +1,21 @@
+{
+  "name": "@natsumeaurlia/spiegel-cli",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@natsumeaurlia/spiegel-core": "workspace:*"
+  },
+  "scripts": {
+    "build": "bun build src/index.ts --outfile dist/spiegel.js --target bun"
+  },
+  "bin": {
+    "spiegel": "./dist/spiegel.js"
+  },
+  "peerDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
