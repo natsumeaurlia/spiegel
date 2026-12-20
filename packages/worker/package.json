@@ -1,0 +1,15 @@
+{
+  "name": "@natsumeaurlia/spiegel-worker",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@natsumeaurlia/spiegel-core": "workspace:*"
+  },
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target browser --external \"cloudflare:*\""
+  }
+}

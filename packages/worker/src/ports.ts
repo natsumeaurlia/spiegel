@@ -1,0 +1,174 @@
+import {
+  createSpiegel,
+  d1,
+  defaultPrivacy,
+  keysetPolicy,
+  timed,
+  check,
+  type SpiegelDeps,
+} from "@natsumeaurlia/spiegel-core";
+export interface Env {
+  DB: Parameters<typeof d1>[0];
+  ASSETS: { fetch(r: Request): Promise<Response> };
+  AI?: { run(model: string, input: unknown): Promise<unknown> };
+  VECTORIZE?: {
+    query(
+      v: number[],
+      options: object,
+    ): Promise<{ matches: { id: string; score: number }[] }>;
+    upsert(items: unknown[]): Promise<unknown>;
+    deleteByIds(ids: string[]): Promise<unknown>;
+  };
+  R2?: {
+    put(k: string, v: string, opts: object): Promise<unknown>;
+    delete(k: string): Promise<void>;
+  };
+  AGENT_MEMORY?: {
+    getProfile(key: string): Promise<{
+      remember(m: object): Promise<unknown>;
+      recall(q: string): Promise<{ candidates: { sessionId?: string }[] }>;
+      deleteSession(k: string): Promise<void>;
+    }>;
+  };
+  SETUP_TOKEN: string;
+  SPIEGEL_EMBEDDING_MODEL?: string;
+  SPIEGEL_GENERATION_MODEL?: string;
+  SPIEGEL_RERANK_MODEL?: string;
+}
+export function service(e: Env) {
+  const db = d1(e.DB),
+    d: SpiegelDeps = { db, privacy: defaultPrivacy(db), scope: keysetPolicy() };
+  const ai = e.AI,
+    v = e.VECTORIZE,
+    b = e.R2,
+    a = e.AGENT_MEMORY;
+  if (ai) {
+    const model = e.SPIEGEL_EMBEDDING_MODEL ?? "@cf/google/embeddinggemma-2";
+    d.embedder = {
+      model,
+      dims: 768,
+      async embed(texts, role, opts) {
+        const input = texts.map((text, i) =>
+          role === "query"
+            ? "task: search result | query: " + text
+            : "title: " + (opts?.titles?.[i] || "none") + " | text: " + text,
+        );
+        const r = (await timed(ai.run(model, { input }), 8000)) as {
+          data: { embedding: number[]; index: number }[];
+        };
+        check(r.data.length === texts.length);
+        return r.data
+          .sort((x, y) => x.index - y.index)
+          .map((x) => {
+            check(
+              x.embedding.length === 768 && x.embedding.every(Number.isFinite),
+            );
+            return new Float32Array(x.embedding);
+          });
+      },
+    };
+    const rank = e.SPIEGEL_RERANK_MODEL ?? "@cf/baai/bge-reranker-base";
+    d.reranker = {
+      model: rank,
+      async rank(query, texts) {
+        const r = (await timed(
+          ai.run(rank, {
+            query,
+            contexts: texts.map((text) => ({ text })),
+            top_k: texts.length,
+          }),
+          800,
+        )) as { response: { id: number; score: number }[] };
+        check(r.response.length === texts.length);
+        return r.response
+          .sort((x, y) => x.id - y.id)
+          .map((x, i) => {
+            check(x.id === i && Number.isFinite(x.score));
+            return x.score;
+          });
+      },
+    };
+    const gen = e.SPIEGEL_GENERATION_MODEL ?? "@cf/google/gemma-4-26b-a4b-it";
+    d.generator = {
+      model: gen,
+      async json<T>(
+        system: string,
+        user: string,
+        opts: { maxTokens: number; schema: object; temperature?: number },
+      ) {
+        const result = (await timed(
+          ai.run(gen, {
+            messages: [
+              { role: "system", content: system },
+              { role: "user", content: user },
+            ],
+            max_tokens: opts.maxTokens,
+            temperature: opts.temperature ?? 0.1,
+            response_format: { type: "json_schema", json_schema: opts.schema },
+          }),
+          25000,
+        )) as { response: T | string };
+        return typeof result.response === "string"
+          ? (JSON.parse(result.response) as T)
+          : result.response;
+      },
+    };
+  }
+  if (v)
+    d.vectors = {
+      async query(values, o) {
+        return (
+          await timed(
+            v.query([...values], {
+              namespace: o.partition,
+              topK: o.topK,
+              returnMetadata: "none",
+            }),
+            6000,
+          )
+        ).matches;
+      },
+      async upsert(items) {
+        await v.upsert(
+          items.map((x) => ({
+            id: x.id,
+            namespace: x.partition,
+            values: [...x.values],
+          })),
+        );
+      },
+      async delete(ids) {
+        await v.deleteByIds(ids);
+      },
+    };
+  if (b)
+    d.blobs = {
+      async put(key, body, meta) {
+        await b.put(key, body, { customMetadata: meta });
+      },
+      delete: (key) => b.delete(key),
+    };
+  if (a)
+    d.agentMemory = {
+      async put(id, text, partition) {
+        await (
+          await a.getProfile(partition)
+        ).remember({ sessionId: id, content: text.slice(0, 8000) });
+      },
+      async search(q, opts) {
+        const r = await timed(
+          (async () => (await a.getProfile(opts.partition)).recall(q))(),
+          8000,
+        );
+        return r.candidates
+          .flatMap((x) => (x.sessionId ? [{ id: x.sessionId }] : []))
+          .slice(0, opts.topK);
+      },
+      async delete(ids, partition) {
+        check(partition);
+        const profile = await a.getProfile(partition);
+        for (const id of ids) await profile.deleteSession(id);
+      },
+    };
+  return { api: createSpiegel(d), db };
+}
