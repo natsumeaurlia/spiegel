@@ -1,0 +1,15 @@
+{
+  "name": "@natsumeaurlia/spiegel-dashboard",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "@natsumeaurlia/spiegel-core": "workspace:*"
+  }
+}
