@@ -19,6 +19,6 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 - Names are taken from heading and field lines (`Canonical:`, `Aliases:`, `Also known as:`, `AKA:`) instead of every identifier in the body.
 - A memory becomes historical only when its text states a status such as superseded, deprecated or replaced by.
 - Dates, Unix times, hashes, integer limits and digits inside long identifiers no longer hold a memory for privacy review. Account-like numbers still do.
-- Candidates admitted only by dense, joint or graph evidence must have a reranker logit within the calibrated margin of the best one.
+- When reranking runs, candidates admitted only by dense, joint or graph evidence must have a reranker logit within the calibrated margin of the best one.
 - A query that is a single exact identifier returns the memories that contain it, even in a small corpus.
 - A hard time window that matches nothing is retried as a ranking hint.

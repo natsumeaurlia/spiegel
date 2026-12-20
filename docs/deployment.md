@@ -50,12 +50,12 @@ Give each agent or MCP client its own token instead of the owner token:
 ```sh
 curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/tokens \
   -H "Authorization: Bearer $OWNER_TOKEN" -H 'Content-Type: application/json' \
-  --data '{"label":"laptop agent","grants":["read","write"],"scopeKeys":["space"],"expiresAt":1767225600000}'
+  --data '{"label":"laptop agent","grants":["read","write"],"scopeKeys":["space"]}'
 ```
 
 - `grants` is a subset of `read`, `write` and `write:approved`. Memories written with an agent token are always proposals; they reach recall after the owner approves them on the Review page.
 - `scopeKeys` must be scopes the owner can see. Each token also gets a private `agent:` scope.
-- `expiresAt` is optional and given in milliseconds since the epoch.
+- Add `expiresAt` (milliseconds since the epoch) to make the token expire.
 
 `GET /api/tokens` lists tokens and `DELETE /api/tokens/ID` revokes one. The token value is shown only in the creation response.
 
@@ -75,6 +75,8 @@ curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/tokens \
 | `vectorize`    | Vectorize index, 768 dim | Dense retrieval leg                                  |
 | `r2`           | R2 bucket                | Disposable copies of approved memories               |
 | `agent-memory` | Agent Memory namespace   | Additional retrieval leg backed by Cloudflare memory |
+
+Reranking is off by default. Set Rerank to `on` or `auto` on the Settings page to let the cross-encoder verify weak matches; the published benchmark numbers use `on`.
 
 External copies are written only after the owner enables external processing on the Settings page. Withdrawing consent queues deletion of existing copies.
 

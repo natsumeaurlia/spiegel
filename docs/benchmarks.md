@@ -22,7 +22,7 @@ The harness expects the Agent Memory Benchmark checkout, models and caches under
 ```sh
 benchmarks/amb/run.sh --split dev --tag mytag --rerank on --recall-eval full
 benchmarks/amb/run.sh --split dev --tag mytag-scale --rerank on --scale
-benchmarks/amb/run.sh --split dev --tag mytag --only locomo-dev,long-dev --config '{"gate.logitMargin":6}'
+benchmarks/amb/run.sh --split dev --tag mytag --only locomo-dev,long-dev --config '{"calibration.bge-reranker-base.margin":8}'
 ```
 
 `--split` accepts only `dev`. Results go to `$AMB_BENCH_HOME/results/spiegel-TAG.json` with the commit, configuration hash and code signature. `--config` overrides any key of the default configuration with a dotted path.
@@ -45,7 +45,7 @@ Copy the printed values into `defaults.calibration` in `packages/core/src/settin
 
 ## Current development results
 
-Measured on the final configuration of the latest tuning round. See `benchmarks/TUNING.md` for every iteration, rejected experiment and the paired bootstrap.
+Measured on the final configuration of the latest tuning round with `--rerank on`. The stored default for a new deployment is `rerank_mode` off; with reranking off the weak-rule margin does not apply (PrecisionMemBench text-only was 30 of 77 before the margin existed, and is 33 with `auto`). See `benchmarks/TUNING.md` for every iteration, rejected experiment and the paired bootstrap.
 
 | Suite                      | Result                           |
 | -------------------------- | -------------------------------- |

@@ -11,7 +11,7 @@ claude mcp add --transport http spiegel https://YOUR-WORKER.example.workers.dev/
   --header "Authorization: Bearer $SPIEGEL_TOKEN"
 ```
 
-Run `claude mcp list` to confirm that `spiegel` is connected. The server exposes `spiegel_recall`, `spiegel_retain`, `spiegel_brief`, `spiegel_get_memory`, `spiegel_report_use`, `spiegel_list_skills` and `spiegel_get_skill`.
+Run `claude mcp list` to confirm that `spiegel` is connected. If your Claude Code version uses different flags for remote servers, follow its MCP documentation; the endpoint and the bearer header stay the same. The server exposes `spiegel_recall`, `spiegel_retain`, `spiegel_brief`, `spiegel_get_memory`, `spiegel_report_use`, `spiegel_list_skills` and `spiegel_get_skill`.
 
 ## Memory instructions
 
@@ -40,4 +40,4 @@ Do not retain:
 - Secrets, credentials, personal identifiers, raw transcripts or large logs.
 - Guesses that the user has not confirmed.
 
-Spiegel holds back text that looks private and returns `held` instead of storing it. Do not try to work around a hold; ask the user what to keep instead.
+Text that looks private is held: it waits for the owner's review and never appears in recall. Do not try to work around a hold; ask the user what to keep instead.

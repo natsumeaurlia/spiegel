@@ -53,7 +53,7 @@ Changes: narrowed the `unremoved_number` rule to keep account-like numbers held 
 
 Held chunks after the change: LoCoMo 0 of 415 (was 11), LME 54 of 24558 (was 77), funes 1907 of 26285 (was 2569), swe-zh 1544 of 66937 (was 3056). The remaining swe-zh holds are 1542 `unremoved_number` and 2 `sensitive_category`.
 
-Decision: accepted for the index changes. MRR and swe-zh improve; PMB text loses six alias questions that the incidental `name:` tags used to answer, which exposes false admissions by the dense, joint and graph rules (see iteration 2). funes falls and is investigated separately.
+Decision: accepted for the index changes. MRR and swe-zh improve. PMB text loses six questions (four alias questions, one relation question and one negation question): the gold memory is still found, but extra dense, joint or graph candidates are now admitted. Not attributed: the removed incidental `name:` tags may have kept those candidates out, and the change also made more records visible (dense list 26 to 28). funes falls and is investigated separately.
 
 ## Iteration 2: reranker verification of admitted candidates
 
@@ -105,7 +105,7 @@ Offline replay by rule showed where the margin acts. On PMB it removes graph (32
 Rejected side experiments in this iteration:
 
 - Weak floor -6 on top of the margin: PMB text 58, but LoCoMo R10 0.779 and LME R10 0.928, because LoCoMo gold logits sit between -8 and -10.
-- Admitting ruleless candidates with a logit of at least -4 (offline replay: LoCoMo R10 +0.025): PMB text 51. At -2: PMB text 53, LoCoMo replay +0.009. Not adopted; the gain is within noise.
+- Admitting ruleless candidates with a logit of at least -4 (offline replay on the m0 candidates: LoCoMo R10 +0.025): PMB text 51. At -2: PMB text 53, LoCoMo replay +0.009. Not adopted. These LoCoMo figures are offline replay only and were not measured end to end.
 - `gate.rareDfMax` 30 at 3,500 documents: PMB text unchanged at 14 of 77.
 
 Decision: margin 6 for weak rules, stored with the reranker calibration. The calibration was recomputed on the i1 run (memory benchmarks only, as before): accept 1.791, floor -10.195.
@@ -134,7 +134,7 @@ Paired bootstrap (`benchmarks/amb/tuning.py`, 1,000 resamples), final against ve
 | Empty-gold correctness | +0.0312 | 0.0212 |
 | LoCoMo multi-hop R10   | -0.0530 | 0.0553 |
 
-The mean of the six primary deltas is +0.039 (SE 0.0099), but the script's strict rule (every delta at least minus one SE, multi-hop not lower) is not met: LoCoMo R10, LME R5 and multi-hop decline. Against i1 (the index fixes alone) the final run differs only by PMB text +0.299, LoCoMo R10 -0.005, LME R5 -0.0125 and empty-gold +0.031. The multi-hop loss comes from iteration 1: incidental speaker and key names used to admit almost every LoCoMo chunk through the identity rule. Offline replay shows the ranking itself reaches LoCoMo R5 0.871, R10 0.936 and MRR 0.818 with the gate off, so the remaining LoCoMo gap is admission, not ordering.
+The mean of the six primary deltas is +0.039 (SE 0.0099), but the script's strict rule (every delta at least minus one SE, multi-hop not lower) is not met: LoCoMo R10, LME R5 and multi-hop decline. Against i1 (the index fixes alone) the final run differs only by PMB text +0.299, LoCoMo R10 -0.005, LME R5 -0.0125 and empty-gold +0.031. The multi-hop loss appears with iteration 1. Probable cause, not attributed because iteration 1 bundled several changes: incidental speaker and key names used to admit almost every LoCoMo chunk through the identity rule. Offline replay shows the ranking itself reaches LoCoMo R5 0.871, R10 0.936 and MRR 0.818 with the gate off, so the remaining LoCoMo gap is admission, not ordering.
 
 ## Scale ladder
 
@@ -150,7 +150,9 @@ PMB text-only with development noise (correct, empty error):
 | 3,500     | 0.104, 0.80 | 0.091, 0.88 |
 | 25,008    | 0.104, 0.80 | 0.104, 0.88 |
 
-The target of empty error 0.15 or less at every size is not reachable in this text-only protocol. Five of the 25 empty-gold questions ask about another user's or another type's memory (scope or type isolation) and have a same-corpus memory with a reranker logit between -3.8 and 4.1, so 0.20 is the floor even without noise. With 3,500 documents, noise chunks reach logits of -2 to 1.6 for six more of them, all broad questions about the user's own tools or preferences. At that size 71 of 77 questions admit at least one noise chunk, 384 noise admissions in total come through the lexical rule; capping rare terms by document frequency did not change the count.
+Empty error got worse from 100 documents up (0.76 to 0.80 at 100, 0.80 to 0.88 from 200). In a diagnostic replay at 3,500 documents the i1 code already returns something for 22 of 25 empty-gold questions, the same as the final code, so the rise comes from iteration 1; which change causes it is not attributed.
+
+The target of empty error 0.15 or less at every size looks out of reach in this text-only protocol. Five of the 25 empty-gold questions ask about another user's or another type's memory (scope or type isolation) and have a same-corpus memory with a reranker logit between -3.8 and 4.1, so without scope or type information these five look unanswerable, which would put the floor near 0.20 even without noise (an estimate from the logits, not a proof). With 3,500 documents, noise chunks reach logits of -2 to 1.6 for six more of them, all broad questions about the user's own tools or preferences. At that size 71 of 77 questions admit at least one noise chunk, 384 noise admissions in total come through the lexical rule; capping rare terms by document frequency did not change the count.
 
 ## Recall-eval
 
@@ -162,4 +164,8 @@ The target of empty error 0.15 or less at every size is not reachable in this te
 
 Every search returns at most 8 chunks of at most 512 tokens, inside the 5,300-token budget of the scoring contract. The gate is not the limit here (gate off adds one question each); the funes loss after iteration 1 is a ranking change that was not resolved in this round.
 
-The final configuration was measured again after the last source edits (comment wording and a renamed regular expression). Every metric above, including the scale ladder, came out identical.
+The final configuration was measured again after the last source edits (comment wording, a renamed regular expression and the open-question pattern, which became `\bopen\s+questions?\b`). Every metric above, including the scale ladder, came out identical.
+
+## Reranking mode
+
+Every run above uses `--rerank on`. The margin acts only when the reranker runs, and a new deployment stores `rerank_mode` off. With `--rerank auto` the final code gives PMB text 33 of 77 (empty error 0.56), PMB structured 53, LoCoMo 0.823 / 0.857 / 0.789 and LME 0.963 / 0.973 / 0.928. With reranking off the margin is skipped, so the gate is close to iteration 1 (not measured separately). Removing `margin` from the reranker calibration also restores iteration 1 behaviour.

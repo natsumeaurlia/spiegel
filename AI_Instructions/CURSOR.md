@@ -17,7 +17,7 @@ Issue an agent token as described in `docs/deployment.md` (Agent tokens) and exp
 }
 ```
 
-Open the MCP settings and confirm that the server is enabled and lists the `spiegel_*` tools.
+Open the MCP settings and confirm that the server is enabled and lists the `spiegel_*` tools. If your Cursor version uses a different format for remote servers or environment variables, follow its MCP documentation; the endpoint and the bearer header stay the same.
 
 ## Memory instructions
 
@@ -46,4 +46,4 @@ Do not retain:
 - Secrets, credentials, personal identifiers, raw transcripts or large logs.
 - Guesses that the user has not confirmed.
 
-Spiegel holds back text that looks private and returns `held` instead of storing it. Do not try to work around a hold; ask the user what to keep instead.
+Text that looks private is held: it waits for the owner's review and never appears in recall. Do not try to work around a hold; ask the user what to keep instead.
