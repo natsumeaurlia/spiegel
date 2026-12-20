@@ -1,0 +1,41 @@
+{
+  "name": "spiegel",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cloudflare-native Second Brain and Agent Memory engine powered by D1, Vectorize, Workers AI, and MCP.",
+  "type": "module",
+  "license": "MIT",
+  "packageManager": "bun@1.4.4",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "fmt": "bun fmt",
+    "fmt:check": "bun fmt --check",
+    "lint": "oxlint",
+    "check": "bun check",
+    "test": "bun test",
+    "build:dashboard": "bun --cwd packages/dashboard run build",
+    "build:worker": "bun --cwd packages/worker run build",
+    "build:cli": "bun --cwd packages/cli run build",
+    "build": "bun run build:dashboard && bun run build:worker && bun run build:cli",
+    "quality": "bun run fmt:check && bun run lint && bun run check"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/natsumeaurlia/spiegel.git"
+  },
+  "keywords": [
+    "agent-memory",
+    "second-brain",
+    "cloudflare-workers",
+    "cloudflare-d1",
+    "vectorize",
+    "workers-ai",
+    "mcp",
+    "rag",
+    "hybrid-search",
+    "hipporag",
+    "temporal-knowledge-graph"
+  ]
+}
