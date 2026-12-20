@@ -1,0 +1,419 @@
+import type {
+  SpiegelDeps,
+  Principal,
+  ReviewRequest,
+  ReviewQueue,
+  ReviewItem,
+  ProposalView,
+  SqlFragment,
+  JobsApi,
+} from "./types";
+import {
+  sql,
+  raw,
+  stmt,
+  read,
+  write,
+  check,
+  hash,
+  day,
+  ids,
+  bounded,
+} from "./driver";
+import {
+  view,
+  columns,
+  visible,
+  keys,
+  can,
+  type Row,
+  boundary,
+  quote,
+} from "./policy";
+import { store, now, scopeClause, clean } from "./store";
+import { settings, reserve } from "./settings";
+import { queryTerms } from "./text";
+const stale = (d: SpiegelDeps, p: Principal) =>
+  sql`NOT EXISTS(SELECT 1 FROM sp_proposal_sources a LEFT JOIN sp_memories m ON m.id=a.memory_id WHERE a.proposal_id=q.id AND (m.id IS NULL OR m.version<>a.memory_version OR m.scope_key<>q.scope_key OR m.valid_until<=${now(d)} OR m.valid_from>${now(d)} OR NOT (${visible(d, p)}))) AND EXISTS(SELECT 1 FROM sp_proposal_sources b WHERE b.proposal_id=q.id)`;
+export async function proposals(
+  d: SpiegelDeps,
+  p: Principal,
+  where: SqlFragment,
+  scope?: string[],
+) {
+  if (!can(p, "write:approved") || p.kind === "agent") return [];
+  const rows = await read<ProposalView & { pins: string }>(
+    d.db,
+    stmt(
+      "review.proposals",
+      sql`SELECT q.id,q.scope_key scope,q.is_internal,q.kind,q.title,q.body,q.state,q.result_ref,q.created_at,(SELECT json_group_array(json_object('memory_id',a.memory_id,'memory_version',a.memory_version,'cited',json(iif(a.cited,'true','false')))) FROM sp_proposal_sources a WHERE a.proposal_id=q.id) pins FROM sp_proposals q WHERE q.scope_key IN ${ids(keys(p).filter((x) => !scope || scope.includes(x)))} AND ${where} AND ${stale(d, p)} ORDER BY q.id DESC LIMIT 100`,
+      "review",
+    ),
+  );
+  return rows.map(({ pins, ...x }) => ({
+    ...x,
+    is_internal: !!x.is_internal,
+    stands: true,
+    sources: JSON.parse(pins),
+  }));
+}
+export async function decideProposal(
+  d: SpiegelDeps,
+  p: Principal,
+  id: number,
+  action: "accept" | "dismiss",
+) {
+  check(["accept", "dismiss"].includes(action));
+  const q = (await proposals(d, p, sql`q.id=${id}`))[0];
+  check(q, "FORBIDDEN");
+  const result = await write(
+    d.db,
+    stmt(
+      "proposal.claim",
+      sql`UPDATE sp_proposals AS q SET state=${action === "accept" ? "accepting" : "dismissed"},accepting_at=${now(d)},accepting_by=${p.ref},decided_by=${p.ref},decided_at=${now(d)} WHERE q.id=${id} AND (state='proposed' OR (state='failed_accept' AND ${action}='dismiss')) AND ${stale(d, p)}`,
+      "review",
+    ),
+  );
+  check(result.changes, "CONFLICT");
+  if (action === "accept") {
+    const key = "proposal:" + id;
+    const created = d.proposals
+      ? await d.proposals.create(q, key)
+      : { ref: key };
+    await write(
+      d.db,
+      stmt(
+        "proposal.finish",
+        sql`UPDATE sp_proposals SET state='accepted',result_ref=${created.ref},decided_at=${now(d)} WHERE id=${id} AND state='accepting'`,
+      ),
+    );
+  }
+  return (await proposals(d, p, sql`q.id=${id}`))[0];
+}
+export async function settleAccepting(d: SpiegelDeps) {
+  for (const { id } of await read<{ id: number }>(
+    d.db,
+    stmt(
+      "proposal.unsettled",
+      sql`SELECT id FROM sp_proposals WHERE state='accepting' AND accepting_at<=${now(d) - 600000} ORDER BY id LIMIT 20`,
+    ),
+  )) {
+    const result = await d.proposals?.find("proposal:" + id);
+    await write(
+      d.db,
+      stmt(
+        "proposal.settle",
+        sql`UPDATE sp_proposals SET state=${result ? "accepted" : "failed_accept"},result_ref=${result?.ref ?? null},decided_at=${now(d)} WHERE state='accepting' AND id=${id}`,
+      ),
+    );
+  }
+}
+export async function review(
+  d: SpiegelDeps,
+  p: Principal,
+  req: ReviewRequest,
+): Promise<ReviewQueue> {
+  const limit = bounded(req.limit, 50, 200);
+  const list = await store(d).list(p, {
+    status: "proposed",
+    scope: req.scope,
+    limit,
+    cursor: req.cursor,
+  });
+  const items: ReviewItem[] = list.items.map((memory) => ({
+    type: "memory",
+    memory,
+    reason:
+      memory.privacy_state === "held"
+        ? "privacy_hold"
+        : memory.injection_warning
+          ? "injection"
+          : "proposed",
+  }));
+  if (can(p, "write:approved") && p.kind !== "agent") {
+    const edges = await read<{
+      id: number;
+      relation: string;
+      note: string | null;
+      confidence: number | null;
+      src_id: number;
+      dst_id: number;
+    }>(
+      d.db,
+      stmt(
+        "review.edges",
+        sql`SELECT e.id,e.src_id,e.dst_id,e.relation,e.note,e.confidence FROM sp_edges e CROSS JOIN sp_memories m ON m.id=e.src_id CROSS JOIN sp_memories n ON n.id=e.dst_id WHERE e.state='proposed' AND m.version=e.src_version AND n.version=e.dst_version AND ${visible(d, p)} AND ${visible(d, p, "n")} AND ${scopeClause(req.scope)} LIMIT ${limit}`,
+        "review",
+      ),
+    );
+    if (edges.length) {
+      const a = await read<Row>(
+        d.db,
+        stmt(
+          "review.ends",
+          sql`SELECT ${columns} FROM sp_memories m WHERE m.id IN ${ids(edges.flatMap((e) => [e.src_id, e.dst_id]))} AND ${visible(d, p)} LIMIT 400`,
+          "visible",
+        ),
+      );
+      const map = new Map(a.map((x) => [x.id, view(x)]));
+      for (const { src_id, dst_id, ...e } of edges) {
+        const from = map.get(src_id),
+          to = map.get(dst_id);
+        if (from && to) items.push({ type: "edge", ...e, from, to });
+      }
+    }
+    for (const proposal of await proposals(
+      d,
+      p,
+      raw("q.state IN ('proposed','failed_accept')"),
+      req.scope,
+    ))
+      items.push({ type: "proposal", proposal });
+  }
+  const counts: Record<string, number> = {};
+  for (const x of items) counts[x.type] = (counts[x.type] ?? 0) + 1;
+  return {
+    items: items
+      .filter((x) => !req.types || req.types.includes(x.type))
+      .slice(0, limit),
+    counts,
+    next_cursor: list.next_cursor,
+  };
+}
+export async function decideEdge(
+  d: SpiegelDeps,
+  p: Principal,
+  id: number,
+  action: "accept" | "reject",
+) {
+  check(
+    can(p, "write:approved") &&
+      p.kind !== "agent" &&
+      ["accept", "reject"].includes(action),
+    "FORBIDDEN",
+  );
+  const result = await write(
+    d.db,
+    stmt(
+      "review.edge",
+      sql`UPDATE sp_edges AS e SET state=${action === "accept" ? "accepted" : "rejected"},decided_by=${p.ref},decided_at=${now(d)} WHERE id=${id} AND state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.src_id AND m.version=e.src_version AND ${visible(d, p)}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.dst_id AND m.version=e.dst_version AND ${visible(d, p)})`,
+      "review",
+    ),
+  );
+  check(result.changes, "CONFLICT");
+}
+export const nightly = (async (
+  d: SpiegelDeps,
+  opts: { scopes?: number; budgetMs?: number } = {},
+) => {
+  const time = now(d),
+    today = day(time),
+    db = d.db,
+    s = await settings(d),
+    result = { edges: 0, cards: 0, digests: 0, proposals: 0 };
+  if (!s.enabled) return result;
+  const state = (
+    await read<{ night_cursor: string; last_night_day: string }>(
+      db,
+      stmt(
+        "night.cursor",
+        raw(
+          "SELECT night_cursor,last_night_day FROM sp_consolidation_state WHERE id=1 LIMIT 1",
+        ),
+      ),
+    )
+  )[0];
+  if (state.last_night_day === today) return result;
+  const scopes = await read<{ scope_key: string }>(
+    db,
+    stmt(
+      "night.scopes",
+      sql`SELECT scope_key FROM sp_scopes WHERE scope_key>${state.night_cursor} AND approved_count>=2 ORDER BY scope_key LIMIT ${bounded(opts.scopes, 4, 4)}`,
+    ),
+  );
+  let calls = 0;
+  for (const { scope_key: key } of scopes) {
+    const p: Principal = { ref: "system", kind: "owner", scopeKeys: [key] };
+    const members = await read<Row>(
+      db,
+      stmt(
+        "night.members",
+        sql`SELECT ${columns} FROM sp_memories m WHERE m.scope_key=${key} AND m.origin NOT IN ('digest','dream') AND ${visible(d, p)} AND ${clean} AND (m.valid_until IS NULL OR m.valid_until>${time}) AND (m.valid_from IS NULL OR m.valid_from<=${time}) AND m.lifecycle IN ('current','open_question') ORDER BY m.updated_at DESC LIMIT 20`,
+      ),
+    );
+    if (members.length < 2) continue;
+    const tokens = members.map(
+      (m) => new Set(queryTerms(m.title + " " + m.body).body),
+    );
+    const negative =
+      /禁止|不可|しない|無効|廃止|\b(no|never|not|disabled?|deny|avoid|stop)\b/i;
+    const previous = await read<{ memory_id: number; target_id: number }>(
+      db,
+      stmt(
+        "night.read",
+        sql`SELECT r.memory_id,r.target_id FROM sp_pair_reads r CROSS JOIN sp_memories m ON m.id=r.memory_id CROSS JOIN sp_memories t ON t.id=r.target_id WHERE r.memory_id IN ${ids(members.map((x) => x.id))} AND r.memory_version=m.version AND r.target_version=t.version LIMIT 400`,
+      ),
+    );
+    const seen = new Set(previous.map((x) => x.memory_id + ":" + x.target_id));
+    const pairs = [];
+    for (let i = 0; i < members.length; i++)
+      for (let j = i + 1; j < members.length; j++) {
+        const a = members[i],
+          b = members[j];
+        if (
+          seen.has(a.id + ":" + b.id) ||
+          ![...tokens[i]].some((x) => tokens[j].has(x))
+        )
+          continue;
+        let relation =
+          negative.test(a.body) !== negative.test(b.body)
+            ? "contradicts"
+            : a.body === b.body
+              ? "duplicates"
+              : "extends";
+        let outcome = "ok";
+        if (d.generator && s.ai_enabled && calls < 2) {
+          const both = await Promise.all(
+            [a, b].map((x) => d.privacy.outbound(x, s)),
+          );
+          if (!both[0] || !both[1]) outcome = "unsendable";
+          else if (
+            await reserve(db, s, time, false, a.body.length + b.body.length)
+          ) {
+            calls++;
+            try {
+              const answer = await d.generator.json<{ relation: string }>(
+                boundary,
+                quote(both[0].body) + "\n" + quote(both[1].body),
+                {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      relation: {
+                        enum: [
+                          "extends",
+                          "contradicts",
+                          "duplicates",
+                          "updates",
+                        ],
+                      },
+                    },
+                  },
+                  maxTokens: 64,
+                },
+              );
+              if (
+                ["extends", "contradicts", "duplicates", "updates"].includes(
+                  answer?.relation,
+                )
+              )
+                relation = answer.relation;
+              else outcome = "unusable";
+            } catch {
+              calls = 2;
+              outcome = "unavailable";
+            }
+          }
+        }
+        pairs.push([a.id, b.id, a.version, b.version, relation, outcome]);
+      }
+    if (pairs.length) {
+      const rows = JSON.stringify(pairs);
+      const [made] = await db.batch([
+        stmt(
+          "night.edges",
+          sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state) SELECT value->>0,value->>1,value->>2,value->>3,value->>4,'consolidation','proposed' FROM json_each(${rows})`,
+        ),
+        stmt(
+          "night.pairs",
+          sql`INSERT OR REPLACE INTO sp_pair_reads(memory_id,target_id,memory_version,target_version,outcome) SELECT value->>0,value->>1,value->>2,value->>3,value->>5 FROM json_each(${rows}) WHERE value->>5<>'unavailable'`,
+        ),
+      ]);
+      result.edges += made.changes;
+    }
+    const pins = JSON.stringify(members.map((x) => [x.id, x.version])),
+      fingerprint = await hash(key + pins);
+    const body = members
+      .map((x) => `[m${x.id} v${x.version}] ${x.title} ${x.body.slice(0, 180)}`)
+      .join("\n");
+    for (const kind of ["digest", "card"] as const) {
+      if (kind === "digest" && members.length < 4) continue;
+      const fp = (kind === "digest" ? "digest:" : "dream:card:") + fingerprint;
+      if (
+        (
+          await read(
+            db,
+            stmt(
+              "night.dismissed",
+              sql`SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp} LIMIT 1`,
+            ),
+          )
+        ).length
+      )
+        continue;
+      const saved = await store(d).retain(
+        p,
+        {
+          scope: key,
+          kind,
+          title: kind === "card" ? "Project Card" : "Digest",
+          body,
+          status: "proposed",
+        },
+        {
+          origin: kind === "card" ? "dream" : "digest",
+          fingerprint: fp,
+          members,
+        },
+      );
+      result[kind === "card" ? "cards" : "digests"] += saved.created;
+    }
+    const title =
+      "Review " +
+      (members.find((x) => x.lifecycle === "open_question")?.title ||
+        members[0].title ||
+        members[0].body.slice(0, 72));
+    const [task] = await db.batch([
+      stmt(
+        "night.propose",
+        sql`INSERT OR IGNORE INTO sp_proposals(scope_key,is_internal,kind,title,body,fingerprint) SELECT ${key},${members[0].is_internal},'task',${title},${body},${fingerprint} WHERE (SELECT count(*) FROM json_each(${pins}) j CROSS JOIN sp_memories m ON m.id=j.value->>0 AND m.version=j.value->>1 WHERE m.status='approved' AND m.scope_key=${key})=${members.length}`,
+      ),
+      stmt(
+        "night.pins",
+        sql`INSERT OR IGNORE INTO sp_proposal_sources(proposal_id,memory_id,memory_version,cited) SELECT q.id,j.value->>0,j.value->>1,1 FROM sp_proposals q CROSS JOIN json_each(${pins}) j WHERE q.fingerprint=${fingerprint}`,
+      ),
+    ]);
+    result.proposals += task.changes;
+  }
+  const counts = await read<{
+    stale: number;
+    conflicted: number;
+    approved: number;
+  }>(
+    db,
+    stmt(
+      "health.count",
+      sql`SELECT count(*) approved,coalesce(sum(EXISTS(SELECT 1 FROM sp_memory_sources a CROSS JOIN sp_memory_sources b ON b.source_type=a.source_type AND b.source_ref=a.source_ref WHERE a.memory_id=m.id AND b.created_at>a.created_at AND b.source_version IS NOT a.source_version)),0) stale,coalesce(sum(EXISTS(SELECT 1 FROM sp_edges e WHERE (e.src_id=m.id OR e.dst_id=m.id) AND e.state='accepted' AND e.relation='contradicts')),0) conflicted FROM sp_memories m WHERE status='approved'`,
+    ),
+  );
+  const report = JSON.stringify({
+    ...counts[0],
+    counted_at: time,
+    nightly: time,
+    ...result,
+  });
+  await db.batch([
+    stmt(
+      "night.done",
+      sql`UPDATE sp_consolidation_state SET health_json=json_patch(health_json,${report}),last_night_day=${today},last_dream_day=${today},night_cursor=${scopes.length === 4 ? scopes.at(-1)!.scope_key : ""} WHERE id=1`,
+    ),
+    stmt(
+      "brief.epoch",
+      sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND (SELECT count(*) FROM sp_memories WHERE status='approved' AND kind IN ('rule','decision','denial') AND (approved_at>brief_epoch_at OR lifecycle='superseded'))>=20`,
+    ),
+  ]);
+  return result;
+}) satisfies (
+  d: SpiegelDeps,
+  opts?: Parameters<JobsApi["nightly"]>[0],
+) => ReturnType<JobsApi["nightly"]>;

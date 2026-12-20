@@ -1,0 +1,250 @@
+import type { ExtractionLabel, Generator, Lifecycle } from "./types";
+import { quote, boundary } from "./policy";
+const en = new Set(
+  "a about an and any are as at be been by can could did do does each ever for from had has have how i if in into is it its just many me much my no not of on or our should so some than that the their them then there these they this to was we were what when where which who whom why will with would you your".split(
+    " ",
+  ),
+);
+const pt = new Set(
+  "a ao aos as ate com como da das de do dos e ela elas ele eles em entre era essa esse esta estas este estes eu foi ha isso ja lhe mais mas me meu minha muito na nas nao no nos o os ou para pela pelo por qual quando que quem se sem ser seu sua sao tem um uma uns umas voce onde porque".split(
+    " ",
+  ),
+);
+const special: Record<string, string> = {
+  ß: "ss",
+  æ: "ae",
+  ø: "o",
+  ł: "l",
+  đ: "d",
+};
+export function fold(text: string) {
+  return text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/\p{Script=Latin}+/gu, (s) =>
+      s
+        .normalize("NFKD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/[ßæøłđ]/g, (c) => special[c]),
+    )
+    .replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 96));
+}
+export const normTag = (s: string) =>
+  fold(s)
+    .replace(/[_.\s/-]+/g, " ")
+    .trim();
+export const unique = <T>(a: T[]) => [...new Set(a)];
+export function language(text: string) {
+  if (/[ぁ-ヿ]/.test(text)) return "ja";
+  if (/\p{Script=Han}/u.test(text)) return "zh";
+  let vote = 0;
+  for (const t of fold(text).match(/[a-z]+/g) ?? [])
+    vote += Number(en.has(t)) - Number(pt.has(t));
+  return vote >= 2 ? "en" : vote <= -2 ? "pt" : "und";
+}
+export function stem(w: string, lang = "en") {
+  if (w.length < 5) return w;
+  const r =
+    lang === "en"
+      ? w.replace(/(?:ies|es|ed|ing|s)$/, "")
+      : lang === "pt"
+        ? w
+            .replace(/c[oa]es$/, "cao")
+            .replace(/ns$/, "m")
+            .replace(/([ea])is$/, "$1l")
+            .replace(/(?<=[bcdfghjklmnpqrstvwxyz])es$|s$/, "")
+        : w;
+  return r.length >= 3 ? r : w;
+}
+export function bodyTokens(text: string, lang = language(text)) {
+  const result: string[] = [];
+  for (const run of fold(text.slice(0, 16000)).match(
+    /[a-z0-9]+|[\p{Script=Han}ぁ-んー가-힣]+/gu,
+  ) ?? []) {
+    if (/^[a-z0-9]/.test(run)) {
+      result.push(run);
+      const s = stem(run, lang);
+      if (s !== run) result.push(s);
+    } else if (run.length === 1) result.push(run);
+    else
+      for (let i = 1; i < run.length; i++) result.push(run.slice(i - 1, i + 1));
+  }
+  return result;
+}
+export function identifiers(text: string) {
+  const names: string[] = [];
+  for (const m of text.matchAll(
+    /[`"「“『]([^`"」”』\n]{1,32})[`"」”』]|[\p{Script=Latin}\d]+(?:[-_./][\p{Script=Latin}\d]+)+|[A-Za-z\d]+|[ァ-ヶー]{3,}/gu,
+  )) {
+    const x = m[1] ?? m[0];
+    if (
+      m[1] ||
+      /[-_./ァ-ヶ]|[a-z][A-Z]|[a-zA-Z]\d|\d[a-zA-Z]|^[A-Z]{2,10}$/.test(x) ||
+      (/[一-龥ぁ-ヿ]/.test(
+        text.slice(Math.max(0, m.index - 1), m.index + x.length + 1),
+      ) &&
+        /[a-z]/i.test(x))
+    )
+      names.push(x);
+  }
+  for (const m of text.matchAll(
+    /(?<=[\w,]\s)[A-Z][a-zA-Z]{2,}(?: [A-Z][a-zA-Z]{2,}){0,2}\b/g,
+  ))
+    names.push(m[0]);
+  return unique(
+    names.filter((x) => x.length <= 112 && !en.has(x.toLowerCase())),
+  ).slice(0, 40);
+}
+export function identTokens(values: string[]) {
+  return values.flatMap((name) => {
+    const parts =
+      fold(name.replace(/([a-z])([A-Z])/g, "$1 $2")).match(/[\p{L}\p{N}]+/gu) ??
+      [];
+    return unique([
+      parts.join(""),
+      ...parts.filter((w) => w.length >= 2),
+    ]).filter(Boolean);
+  });
+}
+export function queryTerms(q: string) {
+  const lang = language(q),
+    words =
+      fold(q)
+        .match(/[a-z0-9]+/g)
+        ?.slice(0, 12) ?? [];
+  const stop = (x: string) =>
+    en.has(x) ||
+    (lang === "pt" && pt.has(x)) ||
+    /^[ぁ-ん的了是在我你有和吗呢]+$/.test(x);
+  // Particles between two noun phrases should not create two unmatched boundary bigrams.
+  const lexical =
+    lang === "ja"
+      ? q.replace(/(?<=[一-龥])[をのはがでへとに](?=[一-龥])/g, " ")
+      : q;
+  const all = unique(bodyTokens(lexical, lang)),
+    clean = all.filter((x) => !stop(x));
+  const names = unique(
+    [
+      ...identifiers(q),
+      ...(q.match(/[ァ-ヶー]{2,}|[\p{Script=Han}]{2,8}/gu) ?? []),
+      ...[1, 2, 3].flatMap((n) =>
+        words
+          .slice(n - 1)
+          .map((_, i) => words.slice(i, i + n))
+          .filter((v) => v.some((x) => !stop(x)))
+          .map((v) => v.join(" ")),
+      ),
+    ].map(normTag),
+  ).slice(0, 33);
+  return {
+    body: (clean.length ? clean : all).slice(0, 32),
+    ident: unique(identTokens(identifiers(q))).filter((x) => !stop(x)),
+    names,
+  };
+}
+// The state changes only when the text speaks of the record itself. "We replaced X with Y" and "previously" describe
+// a current decision, while "replaced by" and "historical record" say this record is no longer the guidance.
+const historical =
+  /historical record|\b(?:status|state)\s*[:=]\s*(?:historical|superseded|deprecated)|\b(?:replaced|superseded|succeeded|obsoleted)\s+by\b|\bno longer (?:active|used|valid|current|in use|the case)|\bdeprecated\b|\bobsolete\b|に置き換え(?:られ|済)|廃止(?:され|済|した)|已(?:弃用|废弃|被取代|被替换)|被\S{1,12}(?:取代|替换)|substitu[ií]d[oa] por|obsolet[oa]|descontinuad[oa]/i;
+const undecided =
+  /\bopen\s+questions?\b|\bundecided\b|\bunresolved\b|\bnot (?:yet )?decided\b|\bTBD\b|\bdebating\b|\b(?:status|state)\s*[:=]\s*open\b|未決|未定|検討中|待定|未决定|em aberto|n[aã]o decidid[oa]/i;
+export function lifecycleOf(text: string): Lifecycle {
+  if (historical.test(text)) return "historical";
+  if (undecided.test(text)) return "open_question";
+  return "current";
+}
+const fields =
+  /^[ \t>*-]*(canonical(?:[ _]name)?|title|aliases|alias|also known as|aka|a\.k\.a\.)[ \t]*[:：][ \t]*(.+)$/gim;
+const inlineAlias =
+  /\((?:also|aka|a\.k\.a\.|also known as|alias(?:es)?)\s*[:：]?\s+([^()\n]{1,80})\)|,\s*(?:also known as|a\.k\.a\.)\s+([^,.;()\n]{1,60})/gi;
+/** Names the text gives itself: field lines near the top, a Markdown heading, and parenthesised aliases. */
+export function namesOf(text: string) {
+  const head = text.split("\n").slice(0, 12).join("\n");
+  const aliases: string[] = [];
+  let canonical = "",
+    title = "";
+  const split = (s: string) =>
+    s
+      .split(/[,;|、，]+/)
+      .map((x) => x.trim().replace(/^["'`「]|["'`」.]$/g, ""));
+  for (const m of head.matchAll(fields)) {
+    const key = m[1].toLowerCase();
+    if (key.startsWith("canonical")) canonical ||= split(m[2])[0];
+    else if (key === "title") title ||= m[2].trim();
+    else aliases.push(...split(m[2]));
+  }
+  for (const m of text.slice(0, 4000).matchAll(inlineAlias))
+    aliases.push(...split(m[1] ?? m[2]));
+  canonical ||= title || (head.match(/^#{1,6}[ \t]+(.+?)[ \t#]*$/m)?.[1] ?? "");
+  const ok = (x: string) =>
+    x.length > 1 && x.length <= 80 && x.split(/\s+/).length <= 6;
+  return {
+    canonical: ok(canonical) ? canonical : "",
+    aliases: unique(aliases.filter(ok)).slice(0, 8),
+  };
+}
+export function extractRules(text: string, labels: ExtractionLabel[]) {
+  const out: string[] = [];
+  for (const l of labels) {
+    if (
+      !l.tag ||
+      ["name", "state"].includes(l.key) ||
+      (!l.type.endsWith("value") && !l.type.endsWith("values"))
+    )
+      continue;
+    const v = l.values ?? [],
+      matches = v.filter((x) =>
+        [x.value, ...(x.description?.match(/[\p{L}]{5,}/gu) ?? [])].some((w) =>
+          normTag(text).includes(normTag(w)),
+        ),
+      );
+    if (!l.optional && !matches.length && v[0]) matches.push(v[0]);
+    for (const x of matches.slice(0, l.type === "value" ? 1 : 8))
+      out.push(l.key + ":" + x.value);
+  }
+  return out;
+}
+export async function extractLabels(
+  model: Generator,
+  text: string,
+  labels: ExtractionLabel[],
+) {
+  const properties = Object.fromEntries(
+    labels.map((l) => [
+      l.key,
+      {
+        type: "array",
+        items: {
+          type: "string",
+          ...(l.values ? { enum: l.values.map((x) => x.value) } : {}),
+        },
+        description: l.description,
+      },
+    ]),
+  );
+  const result = await model.json<Record<string, unknown>>(
+    boundary,
+    quote(text),
+    {
+      schema: { type: "object", properties },
+      maxTokens: 512,
+      temperature: 0.1,
+      timeoutMs: 25000,
+    },
+  );
+  const tags: string[] = [];
+  for (const l of labels) {
+    const a = result[l.key];
+    if (!l.tag || !Array.isArray(a)) continue;
+    for (const v of a)
+      if (
+        typeof v === "string" &&
+        v.length <= 100 &&
+        (l.values
+          ? l.values.some((x) => x.value === v)
+          : normTag(text).includes(normTag(v)))
+      )
+        tags.push(l.key + ":" + v);
+  }
+  return tags;
+}

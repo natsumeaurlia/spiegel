@@ -1,0 +1,326 @@
+import type { SpiegelDeps, JobsApi, Settings, Statement } from "./types";
+import { sql, stmt, raw, read, write, day, bounded, check } from "./driver";
+import { columns, type Row, safeTerms } from "./policy";
+import { now, indexStatements } from "./store";
+import { settings, reserve, timed } from "./settings";
+import { extractLabels } from "./text";
+import { settleAccepting, nightly } from "./dreaming";
+type Target = "vector" | "blob" | "agent_memory";
+type Pending = {
+  id: number;
+  attempts: number;
+  generation: number;
+  target_id: string;
+  task: string;
+};
+type Removal = {
+  id: number;
+  target: Target;
+  ref: string;
+  part: string;
+  attempts: number;
+};
+const retry = (time: number, n: number) => time + 60000 * (5 << Math.min(n, 8));
+async function remove(d: SpiegelDeps, r: Removal) {
+  if (r.target === "vector") {
+    check(d.vectors);
+    await d.vectors.delete([r.ref]);
+  } else if (r.target === "blob") {
+    check(d.blobs);
+    await d.blobs.delete(r.ref);
+  } else {
+    check(d.agentMemory);
+    await d.agentMemory.delete([r.ref], r.part);
+  }
+  await d.db.batch([
+    stmt("delete.done", sql`DELETE FROM sp_external_deletes WHERE id=${r.id}`),
+    stmt("blob.done", sql`DELETE FROM sp_blob_intents WHERE blob_key=${r.ref}`),
+  ]);
+}
+export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
+  const target = await d.privacy.outbound(m, s);
+  if (
+    !target ||
+    !s.enabled ||
+    !s.consent_at ||
+    m.status !== "approved" ||
+    m.owner_suspended ||
+    !["clean", "redacted"].includes(m.privacy_state) ||
+    ["digest", "dream"].includes(m.origin)
+  )
+    return;
+  const id = `sp-m${m.id}-v${m.version}-g${m.scope_generation}`,
+    part = d.scope.partitionOf(m.scope_key);
+  const body = [target.title, target.body].filter(Boolean).join("\n");
+  async function send(
+    kind: Target,
+    field: "vector_id" | "blob_key" | "external_memory_id",
+    ref: string,
+    operation: () => Promise<void>,
+  ) {
+    if (m[field] === ref) return;
+    const intent = sql`target=${kind} AND ref=${ref}`;
+    const staging = [
+      stmt(
+        "delete.stage",
+        sql`INSERT OR IGNORE INTO sp_external_deletes(target,ref,part,run_after) VALUES(${kind},${ref},${part},${now(d) + 300000})`,
+      ),
+    ];
+    if (kind === "blob")
+      staging.push(
+        stmt(
+          "blob.stage",
+          sql`INSERT OR IGNORE INTO sp_blob_intents(blob_key,memory_id,memory_version) VALUES(${ref},${m.id},${m.version})`,
+        ),
+      );
+    await d.db.batch(staging);
+    try {
+      await operation();
+      const col = raw(field);
+      const res = await d.db.batch([
+        stmt(
+          "copy.commit",
+          sql`UPDATE sp_memories SET ${col}=${ref},sync_state='synced' WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} AND status='approved' AND privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=sp_memories.owner_ref AND state='suspended') AND EXISTS(SELECT 1 FROM sp_settings WHERE enabled=1 AND consent_generation=${s.consent_generation} AND consent_at IS NOT NULL AND ${raw(kind + "_enabled")}=1)`,
+        ),
+        stmt(
+          "copy.release",
+          sql`DELETE FROM sp_external_deletes WHERE ${intent} AND EXISTS(SELECT 1 FROM sp_memories WHERE id=${m.id} AND ${col}=${ref})`,
+        ),
+      ]);
+      if (!res[0].changes) throw Error("STALE_COPY");
+      if (kind === "blob")
+        await write(
+          d.db,
+          stmt(
+            "blob.written",
+            sql`UPDATE sp_blob_intents SET state='written' WHERE blob_key=${ref}`,
+          ),
+        );
+    } catch (error) {
+      await write(
+        d.db,
+        stmt(
+          "copy.cancel",
+          sql`UPDATE sp_external_deletes SET run_after=0 WHERE ${intent}`,
+        ),
+      );
+      throw error;
+    }
+  }
+  if (d.blobs && s.blob_enabled)
+    await send("blob", "blob_key", encodeURIComponent(part) + "/" + id, () =>
+      timed(
+        d.blobs!.put(encodeURIComponent(part) + "/" + id, body, {
+          version: String(m.version),
+        }),
+        8000,
+      ),
+    );
+  if (d.embedder && d.vectors && s.ai_enabled && s.vector_enabled)
+    await send("vector", "vector_id", id, async () => {
+      check(await reserve(d.db, s, now(d), false, body.length), "BUDGET");
+      const [values] = await timed(
+        d.embedder!.embed([target.body], "document", {
+          titles: [target.title],
+        }),
+        8000,
+      );
+      await timed(d.vectors!.upsert([{ id, values, partition: part }]), 6000);
+    });
+  if (d.agentMemory && s.agent_memory_enabled)
+    await send("agent_memory", "external_memory_id", id, async () => {
+      check(await reserve(d.db, s, now(d), false, body.length), "BUDGET");
+      await timed(d.agentMemory!.put(id, body, part), 8000);
+    });
+}
+export async function lease<T>(
+  d: SpiegelDeps,
+  key: string,
+  duration: number,
+  work: () => Promise<T>,
+  busy: T,
+) {
+  const owner = crypto.randomUUID(),
+    time = now(d);
+  const lock = await write(
+    d.db,
+    stmt(
+      "job.acquire",
+      sql`INSERT INTO sp_queue_locks(name,holder,expires_at) VALUES(${key},${owner},${time + duration}) ON CONFLICT(name) DO UPDATE SET holder=excluded.holder,expires_at=excluded.expires_at WHERE expires_at<=${time}`,
+    ),
+  );
+  if (!lock.changes) return busy;
+  try {
+    return await work();
+  } finally {
+    await write(
+      d.db,
+      stmt(
+        "job.release",
+        sql`DELETE FROM sp_queue_locks WHERE name=${key} AND holder=${owner}`,
+      ),
+    );
+  }
+}
+export async function reindex(d: SpiegelDeps, m: Row, s: Settings) {
+  const where = sql`m.id=${m.id} AND m.version=${m.version} AND m.scope_generation=${m.scope_generation}`;
+  const labels = JSON.parse(
+    (
+      await read<{ labels_json: string }>(
+        d.db,
+        stmt(
+          "scope.labels",
+          sql`SELECT labels_json FROM sp_scopes WHERE scope_key=${m.scope_key} AND ingest_level=2 LIMIT 1`,
+        ),
+      )
+    )[0]?.labels_json ?? "[]",
+  );
+  const content =
+    labels.length && d.generator ? await d.privacy.outbound(m, s) : null;
+  let llm: string[] = [];
+  if (
+    content &&
+    d.generator &&
+    (await reserve(d.db, s, now(d), false, content.body.length))
+  )
+    llm = await extractLabels(d.generator, content.body, labels);
+  const t = await safeTerms(d.privacy);
+  check(t, "PRIVACY_HOLD");
+  await d.db.batch(
+    indexStatements(d, t, where, m, JSON.parse(m.tags_json), labels, llm),
+  );
+}
+export function jobs(d: SpiegelDeps): JobsApi {
+  const db = d.db;
+  async function expire(opts: { limit?: number } = {}) {
+    const r = await write(
+      db,
+      stmt(
+        "expire",
+        sql`DELETE FROM sp_memories WHERE id IN (SELECT id FROM sp_memories WHERE expires_at<=${now(d)} ORDER BY expires_at LIMIT ${bounded(opts.limit, 15, 100)})`,
+      ),
+    );
+    return { expired: r.changes };
+  }
+  return {
+    expire,
+    nightly(opts) {
+      return lease(d, "nightly", 120000, () => nightly(d, opts), {
+        proposals: 0,
+        cards: 0,
+        digests: 0,
+        edges: 0,
+      });
+    },
+    async queue(opts = {}) {
+      return lease(
+        d,
+        "queue",
+        60000,
+        async () => {
+          const time = now(d),
+            end = time + Math.min(opts.budgetMs ?? 20000, 20000),
+            limit = bounded(opts.limit, 15, 100);
+          let done = 0,
+            failed = 0;
+          for (const task of [
+            () => expire({ limit }),
+            () => settleAccepting(d),
+            () =>
+              write(
+                db,
+                stmt(
+                  "digest.stale",
+                  sql`DELETE FROM sp_memories WHERE id IN (SELECT b.digest_id FROM sp_digest_members b LEFT JOIN sp_memories m ON m.id=b.memory_id WHERE m.id IS NULL OR m.status<>'approved' OR m.version<>b.memory_version OR m.expires_at<=${time} OR m.valid_until<=${time} LIMIT ${limit})`,
+                ),
+              ),
+          ]) {
+            try {
+              await task();
+            } catch {
+              failed++;
+            }
+          }
+          const deletes = await read<Removal>(
+            db,
+            stmt(
+              "delete.due",
+              sql`SELECT * FROM sp_external_deletes WHERE state='pending' AND run_after<=${time} ORDER BY run_after,id LIMIT ${limit}`,
+            ),
+          );
+          for (const r of deletes) {
+            if (now(d) >= end) break;
+            try {
+              await remove(d, r);
+              done++;
+            } catch {
+              failed++;
+              await write(
+                db,
+                stmt(
+                  "delete.retry",
+                  sql`UPDATE sp_external_deletes SET attempts=attempts+1,state=iif(attempts>=9,'exhausted','pending'),run_after=${retry(time, r.attempts)} WHERE id=${r.id}`,
+                ),
+              );
+            }
+          }
+          const s = await settings(d);
+          const pending = await read<Pending>(
+            db,
+            stmt(
+              "queue.due",
+              sql`SELECT * FROM sp_queue WHERE state='pending' AND run_after<=${time} ORDER BY run_after,id LIMIT ${Math.max(0, limit - deletes.length)}`,
+            ),
+          );
+          for (const x of pending) {
+            if (now(d) >= end) break;
+            const guard = sql`id=${x.id} AND generation=${x.generation}`;
+            try {
+              const m = (
+                await read<Row>(
+                  db,
+                  stmt(
+                    "queue.target",
+                    sql`SELECT ${columns} FROM sp_memories m WHERE m.id=${x.target_id} AND m.scope_generation=${x.generation} AND m.status='approved' AND m.privacy_state IN ('clean','redacted') LIMIT 1`,
+                  ),
+                )
+              )[0];
+              if (m && !m.owner_suspended) {
+                if (x.task === "ingest") await reindex(d, m, s);
+                await syncCopies(d, m, s);
+              }
+              await write(
+                db,
+                stmt("queue.done", sql`DELETE FROM sp_queue WHERE ${guard}`),
+              );
+              done++;
+            } catch {
+              failed++;
+              await write(
+                db,
+                stmt(
+                  "queue.retry",
+                  sql`UPDATE sp_queue SET attempts=attempts+1,run_after=${retry(time, x.attempts)},state=iif(attempts>=9,'failed','pending') WHERE ${guard}`,
+                ),
+              );
+            }
+          }
+          const log: Statement[] = [
+            stmt(
+              "queue.last",
+              sql`UPDATE sp_consolidation_state SET health_json=json_set(health_json,'$.queue',${time}) WHERE id=1`,
+            ),
+            stmt(
+              "budget.expire",
+              sql`DELETE FROM sp_auth_failures WHERE window_start<${time - 86400000}`,
+            ),
+          ];
+          await db.batch(log);
+          return { done, failed };
+        },
+        { done: 0, failed: 0 },
+      );
+    },
+  };
+}
+export const today = (d: SpiegelDeps) => day(now(d));

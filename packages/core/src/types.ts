@@ -1,0 +1,859 @@
+export interface SpiegelDeps {
+  db: SqlDriver;
+  scope: ScopePolicy;
+  privacy: PrivacyPolicy;
+  clock?: () => number;
+  embedder?: Embedder;
+  vectors?: VectorIndex;
+  reranker?: Reranker;
+  generator?: Generator;
+  blobs?: BlobStore;
+  agentMemory?: AgentMemoryPort;
+  proposals?: ProposalSink;
+  config?: Partial<SpiegelConfig>;
+}
+
+export interface Spiegel {
+  retain(p: Principal, input: RetainInput): Promise<RetainResult>;
+  revise(p: Principal, id: number, patch: RevisePatch): Promise<MemoryView>;
+  decide(
+    p: Principal,
+    id: number,
+    action: "approve" | "reject" | "retire" | "revoke",
+    opts?: DecideOptions,
+  ): Promise<MemoryView>;
+  forget(
+    p: Principal,
+    target: { id: number } | { sourceRef: string },
+  ): Promise<{ removed: number }>;
+  get(p: Principal, id: number): Promise<MemoryView | null>;
+  list(
+    p: Principal,
+    req: ListRequest,
+  ): Promise<{ items: MemoryView[]; next_cursor: string | null }>;
+  revisions(p: Principal, id: number): Promise<RevisionView[]>;
+  tags(
+    p: Principal,
+    req: { key?: string; q?: string; limit?: number },
+  ): Promise<TagView[]>;
+  reportUse(
+    p: Principal,
+    input: { ids: number[]; event: "viewed" | "used" },
+  ): Promise<void>;
+  recall(p: Principal, req: RecallRequest): Promise<RecallResult>;
+  brief(p: Principal, req: BriefRequest): Promise<BriefResult>;
+  graph(p: Principal, req: GraphRequest): Promise<GraphView>;
+  review(p: Principal, req: ReviewRequest): Promise<ReviewQueue>;
+  decideEdge(
+    p: Principal,
+    id: number,
+    action: "accept" | "reject",
+  ): Promise<void>;
+  decideProposal(
+    p: Principal,
+    id: number,
+    action: "accept" | "dismiss",
+  ): Promise<ProposalView>;
+  skills: SkillsApi;
+  admin: AdminApi;
+  jobs: JobsApi;
+  protect: ProtectApi;
+}
+
+export interface SqlDriver {
+  all<T>(sql: string, binds?: readonly SqlValue[]): Promise<T[]>;
+  run(
+    sql: string,
+    binds?: readonly SqlValue[],
+  ): Promise<{ changes: number; lastRowId: number }>;
+
+  batch(statements: readonly Statement[]): Promise<BatchResult[]>;
+}
+
+export interface Principal {
+  ref: string;
+  kind: "owner" | "member" | "agent" | "link";
+  scopeKeys?: readonly string[];
+  grants?: readonly string[];
+}
+
+export interface ScopePolicy<P extends Principal = Principal> {
+  readable(p: P, alias: string): SqlFragment;
+
+  sourceReadable(p: P, alias: string): SqlFragment;
+
+  manageable(p: P, alias: string): SqlFragment;
+
+  writable(p: P, scopeKey: string, input: RetainInput): Promise<WriteDecision>;
+
+  partitionOf(scopeKey: string): string;
+}
+
+export interface WriteDecision {
+  allowed: boolean;
+  status: "proposed" | "approved";
+  forceScope?: string;
+  ownerRef?: string | null;
+  reason?: string;
+}
+
+export interface PrivacyPolicy {
+  terms(): Promise<PrivacyTerms>;
+
+  redact(text: string, terms: PrivacyTerms): RedactResult;
+
+  outbound(
+    memory: MemoryRow,
+    settings: Settings,
+  ): Promise<{ title: string; body: string } | null>;
+}
+
+export interface Embedder {
+  model: string;
+  dims: number;
+  embed(
+    texts: string[],
+    role: "query" | "document",
+    opts?: { titles?: string[] },
+  ): Promise<Float32Array[]>;
+}
+export interface VectorIndex {
+  upsert(items: VectorItem[]): Promise<void>;
+  query(
+    values: Float32Array,
+    opts: { partition: string; topK: number },
+  ): Promise<{ id: string; score: number }[]>;
+  delete(ids: string[], partition?: string): Promise<void>;
+}
+export interface Reranker {
+  model: string;
+  rank(query: string, texts: string[]): Promise<number[]>;
+}
+export interface Generator {
+  model: string;
+  json<T>(system: string, user: string, opts: GenerateOptions): Promise<T>;
+}
+export interface BlobStore {
+  put(key: string, body: string, meta: Record<string, string>): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+export interface ProposalSink {
+  create(
+    proposal: ProposalView,
+    idempotencyKey: string,
+  ): Promise<{ ref: string }>;
+  find(idempotencyKey: string): Promise<{ ref: string } | null>;
+}
+
+export interface RetainInput {
+  scope: string;
+  body: string;
+  title?: string;
+  kind?: MemoryKind;
+  canonicalName?: string;
+  aliases?: string[];
+  tags?: string[];
+  lifecycle?: "current" | "historical" | "open_question";
+  occurred?: { start?: TimeInput; end?: TimeInput };
+  mentionedAt?: TimeInput;
+  valid?: { from?: TimeInput; until?: TimeInput };
+  supersedes?: number[];
+  source?: {
+    ref: string;
+    seq?: number;
+    type?: string;
+    version?: string;
+    visibilityKey?: string | null;
+  };
+  chunk?: "auto" | "none";
+  labels?: ExtractionLabel[];
+  status?: "proposed" | "approved";
+  confirmPrivacy?: boolean;
+  idempotencyKey?: string;
+}
+
+export interface RecallRequest {
+  query: string;
+  referenceTime?: TimeInput;
+  timeZone?: string;
+  scope?: string[];
+  filter?: TagFilter;
+  focus?: "open" | "named";
+  limit?: number;
+  rerank?: "off" | "auto" | "on";
+  abstain?: "calibrated" | "off";
+  include?: { historical?: boolean; superseded?: boolean };
+  asOf?: TimeInput;
+  dedupe?: "source" | "none";
+  explain?: boolean;
+}
+
+export interface RecallResult {
+  memories: RecalledMemory[];
+  open_questions: RecalledMemory[];
+  grounded: boolean;
+  abstained: null | "no_candidates" | "gate" | "no_tag_match" | "privacy_hold";
+  match_confidence: "strong" | "weak" | "none";
+  independent_evidence_count: number;
+  strategy: "hybrid" | "identifier" | "time";
+  time_intent: TimeIntent | null;
+  degraded: {
+    dense: boolean;
+    rerank: boolean;
+    agent_memory: boolean;
+    graph: boolean;
+    privacy_hold: boolean;
+  };
+  explain?: RecallExplain;
+}
+
+export type SqlValue = string | number | null | Uint8Array;
+export interface SqlFragment {
+  sql: string;
+  binds: readonly SqlValue[];
+}
+export interface Statement extends SqlFragment {
+  name: string;
+}
+export interface BatchResult {
+  rows: unknown[];
+  changes: number;
+  lastRowId: number;
+}
+export type TimeInput = number | string;
+
+export type MemoryKind =
+  | "rule"
+  | "denial"
+  | "decision"
+  | "exception"
+  | "observation"
+  | "handoff"
+  | "fact"
+  | "preference"
+  | "digest"
+  | "card";
+export type MemoryStatus =
+  "proposed" | "approved" | "rejected" | "retired" | "revoked";
+export type Lifecycle =
+  "current" | "historical" | "open_question" | "superseded";
+export type MemoryOrigin =
+  "user" | "agent" | "source" | "ai" | "import" | "digest" | "dream";
+export type Authority = "stated" | "candidate" | "observed";
+
+export type MemoryRow = Omit<
+  MemoryView,
+  "scope" | "aliases" | "tags" | "pinned" | "sources" | "is_internal"
+> & {
+  scope_key: string;
+  aliases: string;
+  pinned: number;
+  is_internal: number;
+  owner_ref: string | null;
+  source_fingerprint: string | null;
+  scope_generation: number;
+  vector_id: string | null;
+  blob_key: string | null;
+  external_memory_id: string | null;
+  content_hash: string;
+  injection_approved_hash: string | null;
+  sync_state: string;
+  owner_suspended?: number;
+};
+
+export interface MemoryView {
+  id: number;
+  version: number;
+  scope: string;
+  is_internal: boolean;
+  kind: MemoryKind;
+  status: MemoryStatus;
+  lifecycle: Lifecycle;
+  authority: Authority;
+  origin: MemoryOrigin;
+  title: string;
+  body: string;
+  canonical_name: string | null;
+  aliases: string[];
+  tags: string[];
+  lang: string | null;
+  occurred_start: number | null;
+  occurred_end: number | null;
+  mentioned_at: number | null;
+  valid_from: number | null;
+  valid_until: number | null;
+  superseded_by: number | null;
+  expires_at: number | null;
+  source_ref: string | null;
+  source_seq: number | null;
+  sources: {
+    type: string;
+    ref: string;
+    version: string | null;
+    cited: boolean;
+  }[];
+  privacy_state: "unchecked" | "clean" | "redacted" | "held";
+  pinned: boolean;
+  proposed_by: string | null;
+  approved_by: string | null;
+  created_at: number;
+  updated_at: number;
+  approved_at: number | null;
+}
+
+export interface RecalledMemory extends MemoryView {
+  score: number;
+  evidence: "identity" | "lexical" | "dense" | "joint" | "graph" | "rerank";
+  match_legs: string[];
+  denied_by: number[];
+  conflicts: number[];
+  supporting: { id: number; excerpt: string }[];
+  injection_warning: boolean;
+}
+
+export interface RevisionView {
+  version: number;
+  title: string;
+  body: string;
+  kind: MemoryKind;
+  lifecycle: Lifecycle;
+  tags: string[];
+  occurred_start: number | null;
+  occurred_end: number | null;
+  mentioned_at: number | null;
+  valid_from: number | null;
+  valid_until: number | null;
+  edited_by: string | null;
+  created_at: number;
+  closed_at: number | null;
+}
+export interface TagView {
+  key: string;
+  value: string;
+  display: string;
+  count: number;
+}
+export interface ListRequest {
+  scope?: string[];
+  status?: MemoryStatus;
+  kind?: MemoryKind;
+  lifecycle?: Lifecycle;
+  filter?: TagFilter;
+  cursor?: string;
+  limit?: number;
+}
+
+export interface RetainResult {
+  memories: {
+    id: number;
+    version: number;
+    status: MemoryStatus;
+    scope: string;
+  }[];
+  created: number;
+  unchanged: number;
+  privacy_state: "clean" | "redacted" | "held";
+  injection_review: boolean;
+  forced_scope: string | null;
+  queued: string[];
+}
+
+export interface RevisePatch {
+  title?: string;
+  body?: string;
+  kind?: MemoryKind;
+  canonicalName?: string | null;
+  aliases?: string[];
+  tags?: string[];
+  lifecycle?: "current" | "historical" | "open_question";
+  occurred?: { start?: TimeInput | null; end?: TimeInput | null };
+  mentionedAt?: TimeInput | null;
+  valid?: { from?: TimeInput | null; until?: TimeInput | null };
+  expiresAt?: TimeInput | null;
+  pinned?: boolean;
+  expectedVersion?: number;
+  confirmPrivacy?: boolean;
+}
+export interface DecideOptions {
+  reason?: string;
+  expectedVersion?: number;
+  confirmPrivacy?: boolean;
+  confirmInjection?: boolean;
+  supersedes?: number[];
+}
+
+export interface BriefRequest {
+  scope?: string[];
+  topic?: string;
+  tokens?: number;
+  referenceTime?: TimeInput;
+  timeZone?: string;
+  include?: { skills?: boolean; cards?: boolean; recent?: boolean };
+}
+export interface BriefResult {
+  text: string;
+  segments: { name: string; stable: boolean; chars: number; ids: number[] }[];
+  cache: { stable_chars: number; stable_hash: string; epoch: number };
+}
+
+export interface GraphRequest {
+  scope?: string[];
+  relations?: string[];
+  center?: number;
+  include?: {
+    entities?: boolean;
+    sources?: boolean;
+    skills?: boolean;
+    proposed?: boolean;
+  };
+  limit?: number;
+}
+export interface GraphView {
+  nodes: {
+    id: string;
+    type: "memory" | "entity" | "source" | "skill" | "scope";
+    label: string;
+    kind?: string;
+    scope?: string;
+    status?: MemoryStatus;
+    lifecycle?: Lifecycle;
+    uses: number;
+    mentioned_at?: number | null;
+    occurred_start?: number | null;
+  }[];
+  edges: {
+    source: string;
+    target: string;
+    relation: string;
+    state: "accepted" | "proposed";
+    weight: number;
+  }[];
+  truncated: boolean;
+  scopes: { key: string; label: string }[];
+}
+
+export interface ReviewRequest {
+  scope?: string[];
+  types?: ReviewItem["type"][];
+  cursor?: string;
+  limit?: number;
+}
+export type ReviewItem =
+  | {
+      type: "memory";
+      reason: "proposed" | "privacy_hold" | "injection" | "source_missing";
+      memory: MemoryView;
+    }
+  | {
+      type: "edge";
+      id: number;
+      relation: string;
+      from: MemoryView;
+      to: MemoryView;
+      note: string | null;
+      confidence: number | null;
+    }
+  | { type: "proposal"; proposal: ProposalView };
+export interface ReviewQueue {
+  items: ReviewItem[];
+  next_cursor: string | null;
+  counts: Record<string, number>;
+}
+
+export interface ProposalView {
+  id: number;
+  scope: string;
+  is_internal: boolean;
+  kind: "task";
+  title: string;
+  body: string;
+  state: "proposed" | "accepting" | "accepted" | "dismissed" | "failed_accept";
+  stands: boolean;
+  sources: { memory_id: number; memory_version: number; cited: boolean }[];
+  result_ref: string | null;
+  created_at: number;
+}
+
+export interface SkillView {
+  id: number;
+  scope: string;
+  name: string;
+  title: string;
+  status: "draft" | "active" | "archived";
+  current_version: number | null;
+  version?: {
+    version: number;
+    description: string;
+    body: string;
+    origin: "user" | "ai";
+    has_internal: boolean;
+    state: "proposed" | "approved" | "rejected" | "superseded";
+    sources: { memory_id: number; memory_version: number }[];
+  };
+}
+export interface SkillsApi {
+  list(
+    p: Principal,
+    req?: { scope?: string[]; status?: SkillView["status"] },
+  ): Promise<SkillView[]>;
+  get(p: Principal, id: number, version?: number): Promise<SkillView | null>;
+  propose(
+    p: Principal,
+    input: {
+      scope: string;
+      name: string;
+      title: string;
+      description: string;
+      body: string;
+      sources?: number[];
+    },
+  ): Promise<SkillView>;
+  decide(
+    p: Principal,
+    id: number,
+    version: number,
+    action: "approve" | "reject",
+  ): Promise<SkillView>;
+  report(
+    p: Principal,
+    id: number,
+    version: number,
+    outcome: "success" | "failure" | "partial",
+    note?: string,
+  ): Promise<void>;
+}
+
+export interface AdminApi {
+  overview(p: Principal): Promise<{
+    counts: Record<string, number>;
+    bindings: Record<string, "ok" | "missing" | "error">;
+    last_cron: { queue: number | null; nightly: number | null };
+  }>;
+  health(p: Principal): Promise<Health>;
+  stats(
+    p: Principal,
+    days: number,
+  ): Promise<{
+    days: { day: string; counts: Record<string, number> }[];
+    legs: { leg: string; found: number; kept: number }[];
+    top: { id: number; title: string; used: number }[];
+  }>;
+  settings(p: Principal): Promise<Settings>;
+  updateSettings(p: Principal, patch: Partial<Settings>): Promise<Settings>;
+  processNow(
+    p: Principal,
+    opts?: { limit?: number },
+  ): Promise<{ done: number; failed: number }>;
+  backfill(
+    p: Principal,
+    what: "tags" | "entities" | "copies" | "fts",
+    opts?: { cursor?: string; limit?: number },
+  ): Promise<{ done: number; next_cursor: string | null }>;
+}
+export interface Health {
+  fallback_rate: number | null;
+  empty_result_rate: number | null;
+  retrieval_error_rate: number | null;
+  usefulness_rate: number | null;
+  staleness_rate: number | null;
+  conflict_rate: number | null;
+  write_queue_lag_seconds: number;
+  used_count: number;
+  retrieved_count: number;
+  exhausted_external_deletes: number;
+  counted_at: number | null;
+}
+
+export interface JobsApi {
+  queue(opts?: {
+    limit?: number;
+    budgetMs?: number;
+  }): Promise<{ done: number; failed: number }>;
+  nightly(opts?: { scopes?: number; budgetMs?: number }): Promise<{
+    edges: number;
+    digests: number;
+    cards: number;
+    proposals: number;
+  }>;
+  expire(opts?: { limit?: number }): Promise<{ expired: number }>;
+}
+
+export type SourceChange =
+  | {
+      kind: "restricted";
+      sourceType: string;
+      sourceRef: string;
+      visibilityKey: string;
+      internalScope: string;
+    }
+  | {
+      kind: "widened";
+      sourceType: string;
+      sourceRef: string;
+      visibilityKey: string | null;
+    }
+  | { kind: "changed"; sourceType: string; sourceRef: string; version: string }
+  | { kind: "deleted"; sourceType: string; sourceRef: string };
+
+export interface ProtectApi {
+  source(change: SourceChange): Statement[];
+
+  principal(ref: string, action: "suspend" | "resume"): Promise<void>;
+
+  scope(change: {
+    scopeKey: string;
+    kind: "restricted" | "removed";
+  }): Statement[];
+}
+
+export interface PrivacyTerms {
+  names: string[];
+  privateTerms: string[];
+}
+export interface RedactResult {
+  text: string;
+  state: "clean" | "redacted" | "held";
+  findings: { rule: string; start: number; end: number }[];
+}
+export interface GenerateOptions {
+  schema: object;
+  maxTokens: number;
+  temperature?: number;
+  timeoutMs?: number;
+}
+export interface VectorItem {
+  id: string;
+  values: Float32Array;
+  partition: string;
+}
+export interface AgentMemoryPort {
+  put(id: string, text: string, partition: string): Promise<void>;
+  search(
+    query: string,
+    opts: { partition: string; topK: number },
+  ): Promise<{ id: string }[]>;
+  delete(ids: string[], partition?: string): Promise<void>;
+}
+export type Ports = Pick<
+  SpiegelDeps,
+  | "embedder"
+  | "vectors"
+  | "reranker"
+  | "generator"
+  | "blobs"
+  | "agentMemory"
+  | "proposals"
+  | "clock"
+  | "config"
+>;
+
+export interface Settings {
+  enabled: boolean;
+  ai_enabled: boolean;
+  vector_enabled: boolean;
+  blob_enabled: boolean;
+  agent_memory_enabled: boolean;
+  rerank_mode: "off" | "auto" | "on";
+  consent_at: number | null;
+  consent_by: string | null;
+  consent_generation: number;
+  daily_calls: number;
+  daily_tokens: number;
+  search_daily_calls: number;
+  search_daily_tokens: number;
+  config: SpiegelConfig;
+}
+
+export interface SpiegelConfig {
+  rrf: { k: number; w: Record<string, number> };
+  fusion: {
+    beta: number;
+    a: Record<string, number>;
+    normalization: "minmax" | "zscore";
+  };
+  gate: {
+    listK: number;
+    bodyShare: number;
+    zStrong: number;
+    zModerate: number;
+    alphaStrong: number;
+    J: number;
+    moderateRank: number;
+    rareIdf: number;
+    rareDfMax: number | null;
+    logitAccept: number | null;
+    logitFloor: number | null;
+    /** Reject a reranked candidate whose logit trails the best logit by more than this. */
+    logitMargin: number | null;
+    /** Minimum logit for candidates admitted only by dense, joint or graph evidence. */
+    logitWeak: number | null;
+  };
+  fuzzy: { minWord: number; maxEdits: number; prefix: number };
+  identity: { w: { canonical: number; alias: number; fuzzy: number } };
+  graph: {
+    d: number;
+    T: number;
+    qe: number;
+    idfMin: number;
+    dfExpandMax: number;
+    rescue: { z: number; dfMax: number; idfMin: number };
+  };
+  select: { perSource: number; pool: number };
+  mmr: { lambda: number };
+  rerank: {
+    max: number;
+    tokens: number;
+    excerptChars: number;
+    closeGap: number;
+    weight: number;
+    floor: number;
+    breaker: number;
+  };
+  decay: Record<string, number>;
+  time: {
+    soft: {
+      weekDays: number;
+      monthDays: number;
+      yearDays: number;
+      recentDays: number;
+    };
+    timeZone: string;
+    weekStart: 0 | 1;
+  };
+  brief: { tokens: number; shares: Record<string, number> };
+  calibration: Record<string, object>;
+  fts5vocab: boolean;
+}
+
+export interface RecallExplain {
+  query: {
+    ident_terms: string[];
+    body_terms: string[];
+    name_candidates: string[];
+    time_intent: TimeIntent | null;
+  };
+  tags: {
+    resolved: {
+      tag: string;
+      via: "exact" | "fuzzy";
+      vocab: string;
+      guards: string[];
+    }[];
+    fuzzy_truncated: boolean;
+  };
+  results: {
+    id: number;
+    legs: { leg: string; rank: number; raw: number; norm: number }[];
+    rrf: number;
+    convex: number;
+    beta: number;
+    decay: number;
+    lifecycle_factor: number;
+    score: number;
+    rule: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | null;
+    rerank_logit: number | null;
+    excerpt_windows: [number, number][];
+  }[];
+  gate: {
+    regime: "body" | "tail" | "none";
+    list_k: number;
+    n: number;
+    sigma: number | null;
+    strong_prefix: number;
+    logit_accept: number | null;
+    logit_floor: number | null;
+    abstained: string | null;
+  };
+  graph: {
+    seeds: number[];
+    nodes: number;
+    nonzeros: number;
+    mass: { id: number; g: number }[];
+    paths: { to: number; via: string; from: number; share: number }[];
+  };
+  timings: { stage: string; ms: number }[];
+  d1_round_trips: number;
+}
+
+export interface MentionRow {
+  norm: string;
+  df: number;
+  from_query: 0 | 1;
+  memory_id: number;
+  weight: number;
+}
+export interface TypedEdge {
+  a: number;
+  b: number;
+  relation: string;
+}
+export interface GraphOptions {
+  n: number;
+  idfMin: number;
+  relationWeights: Record<string, number>;
+  maxNodes: number;
+  maxEdges: number;
+}
+export interface NodeIndex {
+  memoryNode: Map<number, number>;
+  entityNode: Map<string, number>;
+  nodes: ({ memory: number } | { entity: string })[];
+}
+
+export interface TasklogPrincipal extends Principal {
+  userId: number;
+  connector?: { grantId: number; projectId: number };
+}
+
+export interface SpiegelRpcStub {
+  recall(claim: PrincipalClaim, req: RecallRequest): Promise<RecallResult>;
+  retain(claim: PrincipalClaim, input: RetainInput): Promise<RetainResult>;
+  brief(claim: PrincipalClaim, req: BriefRequest): Promise<BriefResult>;
+  protectSource(change: SourceChange): Promise<void>;
+  protectPrincipal(ref: string, action: "suspend" | "resume"): Promise<void>;
+  forgetSource(sourceRef: string): Promise<{ removed: number }>;
+}
+export interface TasklogRemote {
+  recall(user: TasklogPrincipal, req: RecallRequest): Promise<RecallResult>;
+  retain(user: TasklogPrincipal, input: RetainInput): Promise<RetainResult>;
+  brief(user: TasklogPrincipal, req: BriefRequest): Promise<BriefResult>;
+  protectSource(change: SourceChange): Promise<void>;
+  protectPrincipal(ref: string, action: "suspend" | "resume"): Promise<void>;
+  forgetSource(sourceRef: string): Promise<{ removed: number }>;
+}
+
+export interface TagFilter {
+  all?: string[];
+  any?: string[][];
+  none?: string[];
+  narrow?: string[];
+  narrow_any?: { tags: string[]; resolve?: "exact" | "fuzzy" }[];
+  fallback?: { widen?: boolean; minScore?: number };
+}
+
+export interface ExtractionLabel {
+  key: string;
+  type: "value" | "multi-values" | "text" | "multi-text";
+  optional?: boolean;
+  tag?: boolean;
+  description?: string;
+  values?: { value: string; description?: string }[];
+}
+
+export interface TimeIntent {
+  cleanedQuery: string;
+  window: { from: number | null; to: number | null } | null;
+  hard: boolean;
+  asOf: number | null;
+  axis: "occurred" | "mentioned" | "valid";
+  order: "asc" | "desc" | null;
+  history: boolean;
+  granularity: "day" | "week" | "month" | "quarter" | "year" | "instant" | null;
+  release: { tag: string; edge: "since" | "until" | "at" } | null;
+  matched: { text: string; start: number; end: number; rule: string }[];
+}
+
+export interface PrincipalClaim extends Principal {
+  scopeKeys: string[];
+  grants: string[];
+}

@@ -1,0 +1,731 @@
+import type {
+  SpiegelDeps,
+  Principal,
+  RetainInput,
+  RetainResult,
+  RevisePatch,
+  DecideOptions,
+  MemoryStatus,
+  MemoryOrigin,
+  Statement,
+  SqlFragment,
+  ListRequest,
+  RevisionView,
+  MemoryView,
+  ProtectApi,
+  SourceChange,
+  TagView,
+  PrivacyTerms,
+} from "./types";
+import {
+  and,
+  sql,
+  raw,
+  stmt,
+  ids,
+  read,
+  write,
+  bounded,
+  ms,
+  hash,
+  check,
+} from "./driver";
+import {
+  visible,
+  columns,
+  view,
+  safeTerms,
+  scrub,
+  internal,
+  type Row,
+} from "./policy";
+import { tagParts, trigrams, fuzzyWord, tagPlan } from "./tags";
+import {
+  identifiers,
+  identTokens,
+  bodyTokens,
+  language,
+  lifecycleOf,
+  extractRules,
+  namesOf,
+  unique,
+  normTag,
+  queryTerms,
+} from "./text";
+import { detectInstructionInjection } from "./poisoning";
+import { splitSession } from "./sessions";
+import { parseTimeIntent } from "./time";
+export const now = (d: SpiegelDeps) => (d.clock ?? Date.now)();
+export const scopeClause = (scope?: string[]) =>
+  scope ? sql`m.scope_key IN ${ids(scope)}` : raw("1");
+export const clean = raw("m.privacy_state IN ('clean','redacted')");
+const reset = raw(
+  "vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1",
+);
+const put = (name: string, s: SqlFragment) => stmt(name, s, "write");
+const revision = (where: SqlFragment, tags: string[], editor: string) =>
+  put(
+    "revision.append",
+    sql`INSERT INTO sp_memory_revisions(memory_id,version,title,body,canonical_name,aliases,tags_json,kind,lifecycle,occurred_start,occurred_end,mentioned_at,valid_from,valid_until,content_hash,privacy_state,edited_by,created_at)
+ SELECT m.id,m.version,title,body,canonical_name,aliases,${JSON.stringify(tags)},kind,lifecycle,occurred_start,occurred_end,mentioned_at,valid_from,valid_until,content_hash,privacy_state,${editor},updated_at FROM sp_memories m WHERE ${where}`,
+  );
+export const enqueue = (where: SqlFragment, task = "sync") =>
+  put(
+    "queue." + task,
+    sql`INSERT INTO sp_queue(task,target_type,target_id,generation)
+ SELECT ${task},'memory',m.id,m.scope_generation FROM sp_memories m WHERE ${where} AND m.status='approved' AND ${clean} AND (EXISTS(SELECT 1 FROM sp_settings WHERE consent_at IS NOT NULL AND enabled=1) OR ${task}='ingest') ON CONFLICT(task,target_type,target_id) DO UPDATE SET state='pending',generation=excluded.generation,attempts=0,run_after=0`,
+  );
+function prepare(
+  d: SpiegelDeps,
+  t: PrivacyTerms | null,
+  i: RetainInput | RevisePatch,
+) {
+  const parts = [
+    i.title ?? "",
+    i.body ?? "",
+    i.canonicalName ?? "",
+    ...(i.aliases ?? []),
+    ...(i.tags ?? []),
+  ];
+  check(
+    parts.every((x) => typeof x === "string" && x.length <= 20000) &&
+      !!i.body?.trim() &&
+      (i.tags?.length ?? 0) <= 64 &&
+      (i.aliases?.length ?? 0) <= 32,
+  );
+  const values = parts.map((s) => scrub(d.privacy, t, s));
+  const state = values.some((x) => x.state === "held")
+    ? "held"
+    : values.some((x) => x.state === "redacted")
+      ? "redacted"
+      : "clean";
+  const [title, body, name] = values.map((r) => r.text.trim());
+  const aliases = values
+    .slice(3, 3 + (i.aliases?.length ?? 0))
+    .filter((r) => r.state === "clean" && r.text.length <= 110)
+    .map((r) => r.text);
+  const tags = values
+    .slice(3 + (i.aliases?.length ?? 0))
+    .filter((r) => r.state === "clean")
+    .map((r) => r.text);
+  tags.forEach(tagParts);
+  const kind = i.kind ?? "observation";
+  check(
+    [
+      "rule",
+      "denial",
+      "decision",
+      "exception",
+      "observation",
+      "handoff",
+      "fact",
+      "preference",
+      "card",
+      "digest",
+    ].includes(kind),
+  );
+  check(name.length <= 110 && title.length <= 1024);
+  const text = title + "\n" + body,
+    lang = language(text);
+  const injection = detectInstructionInjection(
+    [text, name, ...aliases, ...tags].join("\n"),
+  );
+  const stamp = ms(i.mentionedAt);
+  const intent =
+    stamp !== null && !i.occurred ? parseTimeIntent(body, stamp) : null;
+  const span = intent?.matched.length === 1 ? intent.window : null;
+  const lifecycle =
+    i.lifecycle ??
+    (i.body && i.body.length < 800 ? lifecycleOf(body) : "current");
+  const fields = {
+    title,
+    body,
+    kind,
+    canonical_name: values[2].state === "clean" && name ? name : null,
+    aliases: JSON.stringify(aliases),
+    lang,
+    privacy_state: state,
+    lifecycle,
+    occurred_start: ms(i.occurred?.start) ?? span?.from ?? null,
+    occurred_end: ms(i.occurred?.end) ?? span?.to ?? null,
+    mentioned_at: stamp,
+    valid_from: ms(i.valid?.from),
+    valid_until: ms(i.valid?.until),
+  };
+  check(
+    !fields.valid_until ||
+      !fields.valid_from ||
+      fields.valid_until > fields.valid_from,
+  );
+  return { fields, tags, injection, state } as const;
+}
+export function indexStatements(
+  d: SpiegelDeps,
+  terms: PrivacyTerms | null,
+  where: SqlFragment,
+  m: Pick<
+    MemoryView,
+    "body" | "title" | "lang" | "kind" | "canonical_name" | "lifecycle"
+  > & { aliases: string },
+  tags: string[],
+  labels: RetainInput["labels"] = [],
+  llm: string[] = [],
+) {
+  const text = m.title + "\n" + m.body,
+    given = namesOf(text),
+    safe = (n: string) => !!n && scrub(d.privacy, terms, n).state === "clean";
+  const canonical = [m.canonical_name || given.canonical].filter(safe),
+    aliases = unique([...JSON.parse(m.aliases), ...given.aliases]).filter(safe);
+  const names = identifiers(text).filter(safe);
+  const ident = identTokens([
+    ...canonical,
+    ...canonical,
+    ...canonical,
+    ...aliases,
+    ...aliases,
+    ...names,
+  ]).join(" ");
+  const body = bodyTokens(text, m.lang ?? undefined);
+  const items = new Map<string, unknown>();
+  function add(tag: string, role = "value", origin = "system") {
+    if (!normTag(tag.slice(tag.indexOf(":") + 1))) return;
+    const { key, norm, display } = tagParts(tag),
+      id = key + ":" + norm;
+    if (!items.has(id) && norm.length > 0)
+      items.set(id, [
+        key,
+        norm,
+        display,
+        norm.slice(0, 2),
+        norm.length,
+        +fuzzyWord(norm),
+        role,
+        origin,
+      ]);
+  }
+  canonical.forEach((n) => add("name:" + n, "canonical"));
+  aliases.forEach((n) => add("name:" + n, "alias"));
+  add("state:" + m.lifecycle);
+  add("kind:" + m.kind);
+  add("lang:" + (m.lang ?? "und"));
+  tags.forEach((v) => add(v, "value", "user"));
+  for (const tag of llm)
+    if (scrub(d.privacy, terms, tag).state === "clean")
+      add(tag, "value", "llm");
+  for (const tag of extractRules(text, labels))
+    if (scrub(d.privacy, terms, tag).state === "clean")
+      add(tag, "value", "rule");
+  // Identifiers that a body only mentions stay in ident_tokens and entities. They become names only when the caller
+  // asks for a name label, which is the rule extractor standing in for a model.
+  if (labels.some((l) => l.key === "name" && l.tag))
+    for (const n of names.slice(0, 16)) add("name:" + n, "alias", "rule");
+  const data = JSON.stringify([...items.values()]);
+  const counts = new Map<string, number>();
+  for (const t of body)
+    if (t.length >= 4 && !/^\d+$/.test(t))
+      counts.set(t, (counts.get(t) ?? 0) + 1);
+  const words = queryTerms(
+    [...counts.keys()]
+      .sort((a, b) => counts.get(b)! - counts.get(a)! || b.length - a.length)
+      .slice(0, 24)
+      .join(" "),
+  ).body.slice(0, 8);
+  const entities = unique(
+    [...canonical, ...names.slice(0, 8), ...words].map(normTag),
+  )
+    .filter((x) => x.length > 1 && scrub(d.privacy, terms, x).state === "clean")
+    .slice(0, 16);
+  const valid = and(where, raw("m.status='approved'"), clean);
+  const tris = [...(items.values() as IterableIterator<string[]>)].flatMap(
+    (x) => (x[5] ? trigrams(x[1]).map((t) => [x[0], x[1], t]) : []),
+  );
+  const result = [
+    put(
+      "fts.store",
+      sql`INSERT OR REPLACE INTO sp_memory_fts(rowid,ident_tokens,body_tokens) SELECT m.id,${ident},${body.join(" ")} FROM sp_memories m WHERE ${valid}`,
+    ),
+    put(
+      "vocab.store",
+      sql`INSERT OR IGNORE INTO sp_tag_vocab(scope_key,key,norm,display,prefix2,len,fuzzy) SELECT m.scope_key,j.value->>0,j.value->>1,j.value->>2,j.value->>3,j.value->>4,j.value->>5 FROM sp_memories m CROSS JOIN json_each(${data}) j WHERE ${valid}`,
+    ),
+    put(
+      "tags.store",
+      sql`INSERT OR IGNORE INTO sp_memory_tags(memory_id,vocab_id,role,origin) SELECT m.id,v.id,j.value->>6,j.value->>7 FROM sp_memories m CROSS JOIN json_each(${data}) j CROSS JOIN sp_tag_vocab v ON v.scope_key=m.scope_key AND v.key=j.value->>0 AND v.norm=j.value->>1 WHERE ${valid}`,
+    ),
+    put(
+      "entity.store",
+      sql`INSERT OR IGNORE INTO sp_entities(scope_key,norm,display) SELECT m.scope_key,j.value,j.value FROM sp_memories m CROSS JOIN json_each(${JSON.stringify(entities)}) j WHERE ${valid}`,
+    ),
+    put(
+      "mentions.store",
+      sql`INSERT OR IGNORE INTO sp_entity_mentions(entity_id,memory_id) SELECT e.id,m.id FROM sp_memories m CROSS JOIN json_each(${JSON.stringify(entities)}) j CROSS JOIN sp_entities e ON e.scope_key=m.scope_key AND e.norm=j.value WHERE ${valid}`,
+    ),
+  ];
+  for (let i = 0; i < tris.length; i += 350)
+    result.push(
+      put(
+        "trigrams.store",
+        sql`INSERT OR IGNORE INTO sp_tag_trigrams(tri,vocab_id) SELECT j.value->>2,v.id FROM sp_memories m CROSS JOIN json_each(${JSON.stringify(tris.slice(i, i + 350))}) j CROSS JOIN sp_tag_vocab v ON v.scope_key=m.scope_key AND v.key=j.value->>0 AND v.norm=j.value->>1 WHERE ${valid}`,
+      ),
+    );
+  if (canonical.length && aliases.length)
+    result.push(
+      put(
+        "aliases.store",
+        sql`INSERT OR IGNORE INTO sp_entity_aliases(entity_id,norm) SELECT e.id,j.value FROM sp_memories m CROSS JOIN sp_entities e ON e.scope_key=m.scope_key AND e.norm=${normTag(canonical[0])} CROSS JOIN json_each(${JSON.stringify(aliases.map(normTag))}) j WHERE ${valid}`,
+      ),
+    );
+  return result;
+}
+function successor(where: SqlFragment, previous: number[], time: number) {
+  check(previous.length <= 64 && previous.every(Number.isSafeInteger));
+  if (!previous.length) return [];
+  return [
+    put(
+      "supersedes.link",
+      sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,relation) SELECT m.id,b.id,'supersedes' FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND m.status='approved' AND b.status='approved' AND b.id IN ${ids(previous)}`,
+    ),
+    put(
+      "supersedes.close",
+      sql`UPDATE sp_memories AS b SET lifecycle='superseded',valid_until=coalesce(m.valid_from,${time}),superseded_by=m.id FROM sp_memories m JOIN sp_edges e ON e.src_id=m.id WHERE ${where} AND e.relation='supersedes' AND b.id=e.dst_id AND m.scope_key=b.scope_key`,
+    ),
+  ];
+}
+export function store(d: SpiegelDeps) {
+  const db = d.db;
+  async function row(
+    p: Principal,
+    id: number,
+    mode: "visible" | "manage" = "visible",
+  ) {
+    return (
+      await read<Row>(
+        db,
+        stmt(
+          "memory." + mode,
+          sql`SELECT ${columns} FROM sp_memories m WHERE m.id=${id} AND ${visible(d, p, "m", mode)} LIMIT 1`,
+          mode === "visible" ? "visible" : "review",
+        ),
+      )
+    )[0];
+  }
+  async function retain(
+    p: Principal,
+    i: RetainInput,
+    derived?: { origin: MemoryOrigin; fingerprint: string; members: Row[] },
+  ): Promise<RetainResult> {
+    check(
+      typeof i.scope === "string" &&
+        i.scope.length > 0 &&
+        i.scope.length <= 64 &&
+        !i.scope.startsWith("!") &&
+        typeof i.body === "string" &&
+        (!i.source || (typeof i.source.ref === "string" && !!i.source.ref)),
+    );
+    if (i.chunk === "auto" && i.body.length > 1200) {
+      const chunks = splitSession(i.body);
+      const ref = i.source?.ref ?? crypto.randomUUID();
+      let out: RetainResult | undefined;
+      for (const [idx, body] of chunks.entries()) {
+        if (!body.trim()) continue;
+        const x = await retain(p, {
+          ...i,
+          chunk: "none",
+          body,
+          source: { ...i.source, ref, seq: idx },
+          idempotencyKey: i.idempotencyKey
+            ? i.idempotencyKey + ":" + idx
+            : undefined,
+        });
+        if (!out) out = x;
+        else {
+          out.created += x.created;
+          out.unchanged += x.unchanged;
+          out.memories.push(...x.memories);
+          out.injection_review ||= x.injection_review;
+        }
+      }
+      check(out);
+      return out;
+    }
+    const decision = await d.scope.writable(p, i.scope, i);
+    check(decision.allowed, "FORBIDDEN");
+    const key = decision.forceScope ?? i.scope,
+      time = now(d),
+      terms = await safeTerms(d.privacy);
+    const { fields: f, tags, injection, state } = prepare(d, terms, i);
+    const status: MemoryStatus =
+      injection ||
+      (state === "held" && (!i.confirmPrivacy || !terms)) ||
+      derived
+        ? "proposed"
+        : decision.status;
+    const content = await hash(JSON.stringify([f, tags]));
+    const fp =
+      derived?.fingerprint ??
+      (await hash(
+        JSON.stringify([
+          key,
+          p.ref,
+          i.idempotencyKey ??
+            (i.source ? [i.source, content] : crypto.randomUUID()),
+        ]),
+      ));
+    const source = i.source,
+      owner = decision.ownerRef ?? null;
+    const origin =
+      derived?.origin ??
+      (p.kind === "agent" ? "agent" : source ? "source" : "user");
+    const where = sql`m.source_fingerprint=${fp}`;
+    const fields = Object.keys(f),
+      values = Object.values(f);
+    const marker = crypto.randomUUID();
+    const pinned = derived
+      ? sql`(SELECT count(*) FROM json_each(${JSON.stringify(derived.members.map((x) => [x.id, x.version]))}) j CROSS JOIN sp_memories b ON b.id=j.value->>0 AND b.version=j.value->>1 WHERE b.status='approved' AND b.scope_key=${key} AND (b.valid_until IS NULL OR b.valid_until>${time}) AND (b.valid_from IS NULL OR b.valid_from<=${time}))=${derived.members.length}`
+      : raw("1");
+    const insert = sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(fields.join(","))})
+ SELECT ${marker},${key},${+internal(key)},coalesce((SELECT owner_ref FROM sp_scopes WHERE scope_key=${key}),${owner}),${origin},${status === "proposed" ? "candidate" : "stated"},${status},${content},${fp},${source?.ref ?? null},${source?.seq ?? null},${p.ref},${status === "approved" ? p.ref : null},${status === "approved" ? time : null},${time},${time},${raw(fields.map(() => "?").join(","), ...values)}
+ WHERE ${pinned} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
+    const fresh = and(where, sql`m.sync_error=${marker}`);
+    const ss = [
+      put(
+        "scope.create",
+        sql`INSERT OR IGNORE INTO sp_scopes(scope_key,kind,is_internal,owner_ref) VALUES(${key},${key === "space" ? "space" : key.startsWith("user:") ? "personal" : key.startsWith("agent:") ? "agent" : internal(key) ? "project_internal" : "project"},${+internal(key)},${owner})`,
+      ),
+      put("memory.insert", insert),
+      revision(fresh, tags, p.ref),
+    ];
+    if (source)
+      ss.push(
+        put(
+          "source.attach",
+          sql`INSERT INTO sp_memory_sources(memory_id,source_type,source_ref,source_version,visibility_key,cited) SELECT m.id,${source.type ?? "document"},${source.ref},${source.version ?? null},${source.visibilityKey ?? null},1 FROM sp_memories m WHERE ${fresh}`,
+        ),
+      );
+    if (derived) {
+      const members = derived.members.map((x) => [x.id, x.version]);
+      ss.push(
+        put(
+          "digest.pin",
+          sql`INSERT INTO sp_digest_members(digest_id,memory_id,memory_version) SELECT m.id,j.value->>0,j.value->>1 FROM sp_memories m CROSS JOIN json_each(${JSON.stringify(members)}) j WHERE ${fresh}`,
+        ),
+        put(
+          "digest.sources",
+          sql`INSERT OR IGNORE INTO sp_memory_sources(memory_id,source_type,source_ref,source_version,visibility_key) SELECT m.id,s.source_type,s.source_ref,s.source_version,s.visibility_key FROM sp_memories m CROSS JOIN sp_memory_sources s WHERE ${fresh} AND s.memory_id IN ${ids(members.map((x) => x[0]))}`,
+        ),
+      );
+    }
+    if (status === "approved" && state !== "held")
+      ss.push(
+        ...indexStatements(d, terms, fresh, f, tags, i.labels),
+        ...successor(fresh, i.supersedes ?? [], time),
+        enqueue(fresh),
+      );
+    ss.push(
+      put(
+        "memory.finish",
+        sql`UPDATE sp_memories AS m SET sync_error=NULL WHERE ${fresh}`,
+      ),
+      stmt(
+        "memory.receipt",
+        sql`SELECT id,version,status,scope_key scope FROM sp_memories m WHERE ${where} AND scope_key=${key} LIMIT 1`,
+        "write",
+      ),
+    );
+    const results = await db.batch(ss),
+      memories = results.at(-1)!.rows as RetainResult["memories"],
+      created = results[1].rows.length;
+    check(memories.length, "FORBIDDEN");
+    return {
+      memories,
+      created,
+      unchanged: 1 - created,
+      privacy_state: state,
+      injection_review: injection,
+      forced_scope: decision.forceScope ?? null,
+      queued: [],
+    };
+  }
+  async function revise(p: Principal, id: number, patch: RevisePatch) {
+    const old = await row(p, id, "manage");
+    check(old, "FORBIDDEN");
+    check(old.version === (patch.expectedVersion ?? old.version), "CONFLICT");
+    const t = await safeTerms(d.privacy),
+      o = view(old);
+    const {
+      fields: f,
+      tags,
+      injection,
+      state,
+    } = prepare(d, t, {
+      ...patch,
+      title: patch.title ?? o.title,
+      body: patch.body ?? o.body,
+      kind: patch.kind ?? o.kind,
+      canonicalName:
+        patch.canonicalName === undefined
+          ? o.canonical_name
+          : patch.canonicalName,
+      aliases: patch.aliases ?? o.aliases,
+      tags: patch.tags ?? o.tags,
+      lifecycle:
+        patch.lifecycle ??
+        (old.lifecycle === "superseded" ? "historical" : old.lifecycle),
+      valid: { from: old.valid_from, until: old.valid_until, ...patch.valid },
+      occurred: {
+        start: old.occurred_start,
+        end: old.occurred_end,
+        ...patch.occurred,
+      },
+      mentionedAt:
+        patch.mentionedAt === undefined ? old.mentioned_at : patch.mentionedAt,
+    });
+    const content = await hash(JSON.stringify([f, tags])),
+      time = now(d),
+      status =
+        (injection && old.injection_approved_hash !== content) ||
+        state === "held"
+          ? "proposed"
+          : old.status;
+    const where = sql`m.id=${id} AND m.version=${old.version + 1} AND m.content_hash=${content}`;
+    const guard = and(
+      sql`m.id=${id} AND m.version=${old.version}`,
+      visible(d, p, "m", "manage"),
+    );
+    const result = await db.batch([
+      put(
+        "memory.edit",
+        sql`UPDATE sp_memories AS m SET ${raw(
+          Object.keys(f)
+            .map((k) => k + "=?")
+            .join(","),
+          ...Object.values(f),
+        )},content_hash=${content},status=${status},version=version+1,updated_at=${time},expires_at=${patch.expiresAt === undefined ? old.expires_at : ms(patch.expiresAt)},pinned=${Number(patch.pinned ?? old.pinned)},${reset} WHERE ${guard} RETURNING id`,
+      ),
+      put(
+        "revision.close",
+        sql`UPDATE sp_memory_revisions SET closed_at=${time} WHERE memory_id=${id} AND version=${old.version} AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where})`,
+      ),
+      revision(where, tags, p.ref),
+      ...indexStatements(d, t, where, f, tags),
+      enqueue(where),
+    ]);
+    check(result[0].rows.length, "CONFLICT");
+    return view((await row(p, id, "manage"))!);
+  }
+  async function decide(
+    p: Principal,
+    id: number,
+    action: "approve" | "reject" | "retire" | "revoke",
+    opts: DecideOptions = {},
+  ) {
+    const m = await row(p, id, "manage");
+    check(m, "FORBIDDEN");
+    check(m.version === (opts.expectedVersion ?? m.version), "CONFLICT");
+    const status = (
+      {
+        approve: "approved",
+        reject: "rejected",
+        retire: "retired",
+        revoke: "revoked",
+      } as const
+    )[action];
+    check(typeof status === "string");
+    const v = view(m),
+      time = now(d);
+    if (status === "approved") {
+      check(m.privacy_state !== "held" || opts.confirmPrivacy, "PRIVACY_HOLD");
+      check(
+        !v.injection_warning ||
+          opts.confirmInjection ||
+          m.injection_approved_hash === m.content_hash,
+        "INJECTION_REVIEW",
+      );
+    }
+    const where = and(
+      sql`m.id=${id} AND m.version=${m.version}`,
+      visible(d, p, "m", "manage"),
+    );
+    const ss = [
+      put(
+        "memory.decide",
+        sql`UPDATE sp_memories AS m SET status=${status},approved_by=${status === "approved" ? p.ref : null},approved_at=${status === "approved" ? time : null},injection_approved_hash=${opts.confirmInjection ? m.content_hash : m.injection_approved_hash},updated_at=${time},${reset} WHERE ${where} AND m.status=${m.status} RETURNING id`,
+      ),
+    ];
+    if (status === "approved")
+      ss.push(
+        ...indexStatements(d, await safeTerms(d.privacy), where, m, v.tags),
+        ...successor(where, opts.supersedes ?? [], time),
+        enqueue(where),
+      );
+    check((await db.batch(ss))[0].rows.length, "CONFLICT");
+    return view((await row(p, id, "manage"))!);
+  }
+  async function list(p: Principal, req: ListRequest = {}) {
+    const limit = bounded(req.limit, 50, 200),
+      mode = req.status === "proposed" ? "review" : "visible";
+    const clauses = [visible(d, p, "m", mode), scopeClause(req.scope)];
+    if (req.kind) clauses.push(sql`m.kind=${req.kind}`);
+    if (req.status) clauses.push(sql`m.status=${req.status}`);
+    if (req.lifecycle) clauses.push(sql`m.lifecycle=${req.lifecycle}`);
+    if (req.cursor) {
+      const [time, id] = req.cursor.split(":").map(Number);
+      check(Number.isSafeInteger(time) && Number.isSafeInteger(id));
+      clauses.push(sql`(m.updated_at,m.id)<(${time},${id})`);
+    }
+    if (req.filter) {
+      const plan = tagPlan(d, p, [], req.filter, false, req.scope);
+      clauses.push(
+        plan.resolve((await db.batch(plan.statements)).map((x) => x.rows))
+          .predicate,
+      );
+    }
+    const a = await read<Row>(
+      db,
+      stmt(
+        "memory.list",
+        sql`SELECT ${columns} FROM sp_memories m WHERE ${and(...clauses)} ORDER BY m.updated_at DESC,m.id DESC LIMIT ${limit + 1}`,
+        mode,
+      ),
+    );
+    return {
+      items: a.slice(0, limit).map(view),
+      next_cursor:
+        a.length > limit
+          ? a[limit - 1].updated_at + ":" + a[limit - 1].id
+          : null,
+    };
+  }
+  async function forget(
+    p: Principal,
+    target: { id: number } | { sourceRef: string },
+  ) {
+    const where =
+      "id" in target
+        ? sql`m.id=${target.id}`
+        : sql`m.source_ref=${target.sourceRef}`;
+    const { changes } = await write(
+      db,
+      put(
+        "memory.forget",
+        sql`DELETE FROM sp_memories AS m WHERE ${where} AND ${visible(d, p, "m", "manage")}`,
+      ),
+    );
+    return { removed: changes };
+  }
+  async function revisions(p: Principal, id: number) {
+    return (
+      await read<RevisionView & { tags_json: string }>(
+        db,
+        stmt(
+          "revision.list",
+          sql`SELECT r.version,r.title,r.body,r.kind,r.lifecycle,r.tags_json,r.occurred_start,r.occurred_end,r.mentioned_at,r.valid_from,r.valid_until,r.edited_by,r.created_at,r.closed_at FROM sp_memories m CROSS JOIN sp_memory_revisions r ON r.memory_id=m.id WHERE m.id=${id} AND ${visible(d, p)} AND r.privacy_state IN ('redacted','clean') ORDER BY r.version DESC LIMIT 200`,
+          "visible",
+        ),
+      )
+    ).map(({ tags_json, ...r }) => ({ ...r, tags: JSON.parse(tags_json) }));
+  }
+  async function tags(
+    p: Principal,
+    req: { key?: string; q?: string; limit?: number },
+  ) {
+    return read<TagView>(
+      db,
+      stmt(
+        "tags.list",
+        sql`SELECT v.key,v.norm value,v.display,count(*) count FROM sp_tag_vocab v CROSS JOIN sp_memory_tags t ON t.vocab_id=v.id CROSS JOIN sp_memories m ON m.id=t.memory_id WHERE ${visible(d, p)} AND ${req.key ? sql`v.key=${req.key}` : raw("1")} AND instr(v.norm,${normTag(req.q ?? "")})>0 GROUP BY v.key,v.norm ORDER BY count DESC LIMIT ${bounded(req.limit, 50, 200)}`,
+        "visible",
+      ),
+    );
+  }
+  return {
+    retain,
+    revise,
+    decide,
+    list,
+    forget,
+    revisions,
+    tags,
+    async get(p: Principal, id: number) {
+      const m = await row(p, id);
+      return m ? view(m) : null;
+    },
+    row,
+  };
+}
+export function protect(d: SpiegelDeps): ProtectApi {
+  function source(c: SourceChange) {
+    const match = sql`source_type=${c.sourceType} AND source_ref=${c.sourceRef}`;
+    const where = sql`m.id IN (SELECT memory_id FROM sp_memory_sources WHERE ${match})`;
+    if (c.kind === "changed")
+      return [
+        put(
+          "source.changed",
+          sql`UPDATE sp_memories AS m SET status='proposed',${reset} WHERE ${where} AND m.origin IN ('source','ai') AND EXISTS(SELECT 1 FROM sp_memory_sources WHERE memory_id=m.id AND ${match} AND source_version IS NOT ${c.version})`,
+        ),
+      ];
+    const ss: Statement[] = [
+      put(
+        "source.visibility",
+        sql`UPDATE sp_memory_sources SET visibility_key=${c.kind === "deleted" ? "!deleted" : c.visibilityKey} WHERE ${match} AND visibility_key IS NOT '!deleted'`,
+      ),
+    ];
+    if (c.kind === "deleted")
+      ss.push(
+        put(
+          "source.delete",
+          sql`UPDATE sp_memories AS m SET status=CASE WHEN origin IN ('source','ai') THEN 'revoked' ELSE 'proposed' END,${reset} WHERE ${where}`,
+        ),
+      );
+    if (c.kind === "restricted") {
+      ss.push(
+        put(
+          "scope.restrict",
+          sql`INSERT OR IGNORE INTO sp_scopes(scope_key,kind,is_internal) VALUES(${c.internalScope},'project_internal',1)`,
+        ),
+        put(
+          "source.revoke",
+          sql`UPDATE sp_memories AS m SET status='revoked',${reset} WHERE ${where} AND (origin='agent' OR scope_key LIKE 'agent:%' OR scope_key LIKE 'bot-%')`,
+        ),
+        put(
+          "source.restrict",
+          sql`UPDATE sp_memories AS m SET scope_key=${c.internalScope},is_internal=1,${reset} WHERE ${where} AND origin IN ('source','ai') AND status<>'revoked'`,
+        ),
+        enqueue(where, "ingest"),
+      );
+    }
+    return ss;
+  }
+  return {
+    source,
+    scope(c) {
+      return [
+        put(
+          "scope.suspend",
+          sql`UPDATE sp_memories SET ${reset},status=${c.kind === "removed" ? "revoked" : "proposed"} WHERE scope_key=${c.scopeKey}`,
+        ),
+      ];
+    },
+    async principal(ref, action) {
+      const ss = [
+        put(
+          "principal.create",
+          sql`INSERT OR IGNORE INTO sp_principals(ref,kind) VALUES(${ref},'member')`,
+        ),
+        put(
+          "principal.state",
+          sql`UPDATE sp_principals SET state=${action === "suspend" ? "suspended" : "active"} WHERE ref=${ref}`,
+        ),
+      ];
+      if (action === "resume")
+        ss.push(
+          put(
+            "principal.resume",
+            sql`UPDATE sp_memories SET scope_generation=scope_generation+1 WHERE owner_ref=${ref}`,
+          ),
+          enqueue(sql`m.owner_ref=${ref}`),
+        );
+      await d.db.batch(ss);
+    },
+  };
+}

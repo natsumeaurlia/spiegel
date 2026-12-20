@@ -1,0 +1,177 @@
+import type { SpiegelConfig, RecallExplain } from "../types";
+import { fold } from "../text";
+export type Hit = { id: number; score: number; divisor?: number };
+export type Legs = Record<string, Hit[]>;
+export type Detail = RecallExplain["results"][number];
+export const enoughShare = (n: number) => Math.min(0.5, 1 / Math.sqrt(n));
+export function median(a: number[]) {
+  if (!a.length) return 0;
+  const v = [...a].sort((x, y) => x - y);
+  return (v[v.length >> 1] + v[(v.length - 1) >> 1]) / 2;
+}
+export function mad(a: number[]) {
+  const center = median(a);
+  return { center, sigma: 1.4826 * median(a.map((x) => Math.abs(x - center))) };
+}
+export function classifyDense(
+  scores: number[],
+  n: number,
+  c: SpiegelConfig["gate"],
+) {
+  const k = scores.length,
+    regime = k === 0 ? "none" : k >= n * c.bodyShare ? "body" : "tail";
+  let sigma = 0,
+    strong = 0,
+    moderate = 0;
+  if (regime === "body") {
+    const stats = mad(scores);
+    sigma = stats.sigma;
+    if (sigma >= 1e-4)
+      for (const [i, s] of scores.entries()) {
+        const z = (s - stats.center) / sigma;
+        if (z >= c.zStrong && k >= 8) strong = i + 1;
+        if (z >= c.zModerate) moderate = i + 1;
+      }
+  } else if (regime === "tail") {
+    const gap = scores.slice(1).map((s, i) => (i + 1) * (scores[i] - s));
+    sigma = median(gap.slice(Math.ceil(k / 3) - 1)) / Math.LN2;
+    if (sigma > 0 && k >= 8)
+      gap.slice(0, c.J).forEach((g, i) => {
+        if (Math.exp(-g / sigma) <= c.alphaStrong / c.J) strong = i + 1;
+      });
+    moderate = Math.max(strong, c.moderateRank);
+  }
+  return { regime, sigma, strong, moderate } as const;
+}
+export function fuse(legs: Legs, c: SpiegelConfig) {
+  const map = new Map<number, Detail>();
+  let wr = 0,
+    wc = 0;
+  for (const [leg, hits] of Object.entries(legs)) {
+    if (!hits.length) continue;
+    const w = c.rrf.w[leg],
+      a = c.fusion.a[leg],
+      k = c.rrf.k;
+    wr += w / (k + 1);
+    wc += a;
+    const values = hits.map((h) => h.score),
+      lo = leg === "dense" ? Math.min(...values) : 0,
+      hi = Math.max(...values),
+      z = c.fusion.normalization === "zscore" ? mad(values) : null;
+    for (const [i, h] of hits.entries()) {
+      const item: Detail = map.get(h.id) ?? {
+        id: h.id,
+        legs: [],
+        rrf: 0,
+        convex: 0,
+        beta: c.fusion.beta,
+        decay: 1,
+        lifecycle_factor: 1,
+        score: 0,
+        rule: null,
+        rerank_logit: null,
+        excerpt_windows: [],
+      };
+      const rank = i + 1,
+        norm = z?.sigma
+          ? Math.min(1, Math.max(0, 0.5 + (h.score - z.center) / z.sigma / 8))
+          : hi === lo
+            ? 1
+            : (h.score - lo) / (hi - lo);
+      item.legs.push({ leg, rank, raw: h.score, norm });
+      item.rrf += w / (k + rank / (h.divisor ?? 1));
+      item.convex += a * norm;
+      map.set(h.id, item);
+    }
+  }
+  for (const x of map.values()) {
+    x.rrf /= wr || 1;
+    x.convex /= wc || 1;
+    x.score = (1 - x.beta) * x.rrf + x.beta * x.convex;
+  }
+  return [...map.values()].sort((a, b) => b.score - a.score || a.id - b.id);
+}
+export function excerptWindows(
+  text: string,
+  units: string[],
+  options: {
+    chars?: number;
+    windows?: number;
+    minGap?: number;
+    weights?: Map<string, number>;
+  } = {},
+) {
+  const { chars = 600, windows = 1, minGap = 300, weights } = options;
+  const s = fold(text),
+    hits: [number, string][] = [];
+  for (const u of units)
+    for (let i = s.indexOf(u); u && i >= 0; i = s.indexOf(u, i + u.length))
+      hits.push([i, u]);
+  hits.sort((a, b) => a[0] - b[0]);
+  const spans: [number, number][] = [];
+  for (let round = 0; round < windows; round++) {
+    let start = 0,
+      best = 0,
+      sum = 0,
+      lo = 0;
+    const count = new Map<string, number>();
+    for (const [at, w] of hits) {
+      if (!count.get(w)) sum += weights?.get(w) ?? 1;
+      count.set(w, (count.get(w) ?? 0) + 1);
+      while (at - hits[lo][0] > chars - 100) {
+        const x = hits[lo++][1];
+        count.set(x, count.get(x)! - 1);
+        if (!count.get(x)) sum -= weights?.get(x) ?? 1;
+      }
+      const p = Math.max(0, Math.min(hits[lo][0] - 100, text.length - chars));
+      if (
+        sum > best &&
+        spans.every(([a, b]) => p >= b + minGap || p + chars + minGap <= a)
+      ) {
+        best = sum;
+        start = p;
+      }
+    }
+    if (round && !best) break;
+    spans.push([start, Math.min(text.length, start + chars)]);
+  }
+  return spans;
+}
+export function excerpt(text: string, units: string[]) {
+  return text.slice(...excerptWindows(text, units)[0]);
+}
+export const idf = (n: number, df: number) =>
+  Math.log((n + 1) / (Math.min(n, df) + 0.5));
+export function mmr<
+  T extends { score: number; words: Set<string>; rule: string | null },
+>(ranked: T[], lambda: number, limit: number) {
+  const chosen: T[] = [],
+    pool = [...ranked],
+    penalty = new Map<T, number>();
+  while (pool.length && chosen.length < limit) {
+    let pos = 0,
+      best = -Infinity;
+    for (const [i, item] of pool.entries()) {
+      const v = lambda * item.score - (1 - lambda) * (penalty.get(item) ?? 0);
+      if (v > best) {
+        best = v;
+        pos = i;
+      }
+      if (!i && item.rule === "R1") break;
+    }
+    const item = pool.splice(pos, 1)[0];
+    chosen.push(item);
+    for (const other of pool) {
+      let overlap = 0;
+      for (const w of item.words) if (other.words.has(w)) overlap++;
+      penalty.set(
+        other,
+        Math.max(
+          penalty.get(other) ?? 0,
+          overlap / (item.words.size + other.words.size - overlap || 1),
+        ),
+      );
+    }
+  }
+  return chosen;
+}

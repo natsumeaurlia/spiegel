@@ -1,0 +1,689 @@
+import type {
+  SpiegelDeps,
+  Principal,
+  GraphRequest,
+  GraphView,
+  AdminApi,
+  SkillsApi,
+  SkillView,
+  BriefRequest,
+  BriefResult,
+  MemoryView,
+  Spiegel,
+} from "./types";
+import {
+  and,
+  raw,
+  sql,
+  stmt,
+  ids,
+  read,
+  write,
+  hash,
+  check,
+  day,
+  bounded,
+} from "./driver";
+import { now, store, scopeClause, clean, enqueue, protect } from "./store";
+import {
+  visible,
+  columns,
+  view,
+  keys,
+  can,
+  boundary,
+  quote,
+  type Row,
+  safeTerms,
+  scrub,
+} from "./policy";
+import { detectInstructionInjection } from "./poisoning";
+import { jobs, reindex } from "./queue";
+import { review, decideEdge, decideProposal } from "./dreaming";
+import { settings } from "./settings";
+import { recall } from "./recall/pipeline";
+export function skills(d: SpiegelDeps): SkillsApi {
+  const db = d.db;
+  async function list(
+    p: Principal,
+    req: { scope?: string[]; status?: SkillView["status"] } = {},
+    id?: number,
+    version?: number,
+  ) {
+    const manager = can(p, "write:approved") && p.kind !== "agent";
+    const scope = keys(p).filter((x) => !req.scope || req.scope.includes(x));
+    const rows = await read<SkillView & { version_json: string }>(
+      db,
+      stmt(
+        "skills.list",
+        sql`SELECT k.id,k.scope_key scope,k.name,k.title,k.status,k.current_version,json_object('version',v.version,'description',v.description,'body',v.body,'origin',v.origin,'has_internal',json(iif(v.has_internal,'true','false')),'state',v.state,'sources',json((SELECT json_group_array(json_object('memory_id',x.memory_id,'memory_version',x.memory_version)) FROM sp_skill_sources x WHERE x.version_id=v.id))) version_json FROM sp_skills k CROSS JOIN sp_skill_versions v ON v.skill_id=k.id
+ WHERE k.scope_key IN ${ids(scope)} AND ${id ? sql`k.id=${id}` : raw("1")} AND ${req.status ? sql`k.status=${req.status}` : raw("1")} AND ${manager ? (version ? sql`v.version=${version}` : raw("v.version=(SELECT max(version) FROM sp_skill_versions WHERE skill_id=k.id)")) : raw("v.state='approved' AND v.version=k.current_version AND k.status='active'")}
+ AND NOT EXISTS(SELECT 1 FROM sp_skill_sources a LEFT JOIN sp_memories m ON m.id=a.memory_id WHERE a.version_id=v.id AND (m.id IS NULL OR m.version<>a.memory_version OR NOT (${visible(d, p)}))) ORDER BY k.id DESC LIMIT 100`,
+        "visible",
+      ),
+    );
+    return rows.map(({ version_json, ...x }) => ({
+      ...x,
+      version: JSON.parse(version_json),
+    }));
+  }
+  const get = async (p: Principal, id: number, v?: number) =>
+    (await list(p, {}, id, v))[0] ?? null;
+  return {
+    list: (p, req) => list(p, req),
+    get,
+    async propose(p, i) {
+      check(
+        can(p, "write:approved") &&
+          p.kind !== "agent" &&
+          keys(p).includes(i.scope),
+        "FORBIDDEN",
+      );
+      const t = await safeTerms(d.privacy);
+      const text = [i.name, i.title, i.description, i.body].join("\n");
+      check(
+        text.length <= 20000 && scrub(d.privacy, t, text).state === "clean",
+        "PRIVACY_HOLD",
+      );
+      check(!detectInstructionInjection(text), "INJECTION_REVIEW");
+      const pins = [];
+      for (const id of i.sources ?? []) {
+        const m = await store(d).get(p, id);
+        check(
+          m && m.scope === i.scope && m.privacy_state !== "held",
+          "FORBIDDEN",
+        );
+        pins.push([m.id, m.version]);
+      }
+      const k = sql`scope_key=${i.scope} AND name=${i.name}`;
+      const [, v] = await db.batch([
+        stmt(
+          "skill.create",
+          sql`INSERT OR IGNORE INTO sp_skills(scope_key,name,title,created_by) VALUES(${i.scope},${i.name},${i.title},${p.ref})`,
+        ),
+        stmt(
+          "skill.append",
+          sql`INSERT INTO sp_skill_versions(skill_id,version,description,body,origin,state,content_hash,created_by) SELECT id,coalesce((SELECT max(version) FROM sp_skill_versions v WHERE v.skill_id=k.id),0)+1,${i.description},${i.body},'user','proposed',${await hash(text)},${p.ref} FROM sp_skills k WHERE ${k} RETURNING skill_id,version`,
+        ),
+        stmt(
+          "skill.pin",
+          sql`INSERT INTO sp_skill_sources(version_id,memory_id,memory_version) SELECT (SELECT v.id FROM sp_skills k CROSS JOIN sp_skill_versions v ON v.skill_id=k.id WHERE ${k} ORDER BY v.version DESC LIMIT 1),value->>0,value->>1 FROM json_each(${JSON.stringify(pins)})`,
+        ),
+      ]);
+      const a = v.rows[0] as { skill_id: number; version: number };
+      return (await get(p, a.skill_id, a.version))!;
+    },
+    async decide(p, id, version, action) {
+      const k = await get(p, id, version);
+      check(
+        k?.version?.state === "proposed" &&
+          can(p, "write:approved") &&
+          p.kind !== "agent",
+        "FORBIDDEN",
+      );
+      const ss = [
+        stmt(
+          "skill.decide",
+          sql`UPDATE sp_skill_versions SET state=${action === "approve" ? "approved" : "rejected"},approved_by=${p.ref} WHERE skill_id=${id} AND version=${version} AND state='proposed'`,
+        ),
+      ];
+      if (action === "approve")
+        ss.push(
+          stmt(
+            "skill.supersede",
+            sql`UPDATE sp_skill_versions SET state='superseded' WHERE skill_id=${id} AND version<>${version} AND state='approved' AND EXISTS(SELECT 1 FROM sp_skill_versions WHERE skill_id=${id} AND version=${version} AND state='approved')`,
+          ),
+          stmt(
+            "skill.activate",
+            sql`UPDATE sp_skills SET current_version=${version},status='active' WHERE id=${id} AND EXISTS(SELECT 1 FROM sp_skill_versions WHERE skill_id=${id} AND version=${version} AND state='approved')`,
+          ),
+        );
+      check((await db.batch(ss))[0].changes, "CONFLICT");
+      return (await get(p, id, version))!;
+    },
+    async report(p, id, version, outcome) {
+      check(
+        ["success", "failure", "partial"].includes(outcome) &&
+          (await get(p, id, version))?.version?.version === version,
+        "FORBIDDEN",
+      );
+      await write(
+        db,
+        stmt(
+          "skill.feedback",
+          sql`INSERT INTO sp_skill_feedback(skill_id,version,outcome) VALUES(${id},${version},${outcome})`,
+        ),
+      );
+    },
+  };
+}
+export async function brief(
+  d: SpiegelDeps,
+  p: Principal,
+  r: BriefRequest,
+): Promise<BriefResult> {
+  const s = await settings(d),
+    segments: BriefResult["segments"] = [];
+  const max =
+    Math.max(200, Math.min(r.tokens ?? s.config.brief.tokens, 8000)) * 3;
+  const rows = await read<Row>(
+    d.db,
+    stmt(
+      "brief.approved",
+      sql`SELECT ${columns} FROM sp_memories m WHERE ${visible(d, p)} AND ${scopeClause(r.scope)} AND ${clean} AND (m.valid_from IS NULL OR m.valid_from<=${now(d)}) AND (m.valid_until IS NULL OR m.valid_until>${now(d)}) AND m.lifecycle='current' ORDER BY m.id LIMIT 400`,
+      "visible",
+    ),
+  );
+  const records = rows.map(view);
+  let text = boundary + "\n";
+  function append(
+    name: string,
+    m: Pick<MemoryView, "title" | "id" | "body">[],
+    stable = false,
+  ) {
+    const begin = text.length,
+      ids: number[] = [];
+    for (const x of m) {
+      const line = `- [m${x.id}] ${quote(x.title + ": " + x.body.slice(0, 300))}\n`;
+      if (text.length + line.length > max * (stable ? 0.6 : 1)) break;
+      ids.push(x.id);
+      text += line;
+    }
+    if (ids.length)
+      segments.push({ name, stable, chars: text.length - begin, ids });
+  }
+  const ordered = ["rule", "denial", "decision"];
+  for (const k of ordered)
+    append(
+      k,
+      records.filter(
+        (x) => x.kind === k && (x.approved_at ?? 0) <= s.brief_epoch_at,
+      ),
+      true,
+    );
+  append(
+    "append",
+    records.filter(
+      (x) =>
+        ordered.includes(x.kind) && (x.approved_at ?? 0) > s.brief_epoch_at,
+    ),
+    true,
+  );
+  const cache = {
+    stable_chars: text.length,
+    stable_hash: await hash(text),
+    epoch: s.brief_epoch,
+  };
+  append(
+    "exception",
+    records.filter((x) => x.kind === "exception"),
+  );
+  append(
+    "index",
+    records
+      .filter((x) => x.canonical_name)
+      .map((x) => ({ ...x, body: x.canonical_name! })),
+  );
+  if (r.include?.recent !== false)
+    append(
+      "recent",
+      records
+        .filter((x) => !ordered.includes(x.kind) && x.kind !== "card")
+        .slice(-10)
+        .reverse(),
+    );
+  if (r.include?.cards !== false)
+    append(
+      "card",
+      records.filter((x) => x.kind === "card"),
+    );
+  if (r.topic)
+    append(
+      "topic",
+      (
+        await recall(
+          {
+            ...d,
+            embedder: undefined,
+            vectors: undefined,
+            reranker: undefined,
+            agentMemory: undefined,
+          },
+          p,
+          {
+            query: r.topic,
+            scope: r.scope,
+            referenceTime: r.referenceTime,
+            timeZone: r.timeZone,
+          },
+        )
+      ).memories,
+    );
+  if (r.include?.skills !== false)
+    append(
+      "skills",
+      (await skills(d).list(p, { status: "active", scope: r.scope }))
+        .filter((x) => x.version?.state === "approved")
+        .map((x) => ({ ...x, body: x.version!.description })),
+    );
+  return { text, segments, cache };
+}
+export async function graph(
+  d: SpiegelDeps,
+  p: Principal,
+  r: GraphRequest,
+): Promise<GraphView> {
+  const max = bounded(r.limit, 200, 400),
+    nodes: GraphView["nodes"] = [],
+    edges: GraphView["edges"] = [];
+  const records = (
+    await store(d).list(p, { scope: r.scope, limit: Math.min(max, 200) })
+  ).items.filter((x) => x.privacy_state !== "held");
+  const use = ids(records.map((x) => x.id)),
+    mem = (n: number) => "m" + n;
+  const [mentions, links, stats] = await d.db.batch([
+    stmt(
+      "graph.mentions",
+      sql`SELECT e.id,e.display,e.scope_key,t.memory_id FROM sp_entity_mentions t CROSS JOIN sp_entities e ON e.id=t.entity_id CROSS JOIN sp_memories m ON m.id=t.memory_id WHERE t.memory_id IN ${use} AND ${visible(d, p)} ORDER BY e.df DESC LIMIT 2000`,
+      "visible",
+    ),
+    stmt(
+      "graph.links",
+      sql`SELECT src_id,dst_id,relation,state FROM sp_edges e CROSS JOIN sp_memories m ON m.id=e.src_id CROSS JOIN sp_memories n ON n.id=e.dst_id WHERE src_id IN ${use} AND dst_id IN ${use} AND (e.src_version IS NULL OR m.version=e.src_version) AND (e.dst_version IS NULL OR n.version=e.dst_version) AND (e.state='accepted' OR (e.state='proposed' AND ${+(!!r.include?.proposed && can(p, "write:approved"))})) AND ${visible(d, p)} AND ${visible(d, p, "n")} LIMIT 1000`,
+      "visible",
+    ),
+    stmt(
+      "graph.uses",
+      sql`SELECT target_id id,sum(count) n FROM sp_usage WHERE target_type='memory' AND event='used' AND target_id IN ${use} GROUP BY target_id LIMIT 400`,
+    ),
+  ]);
+  const usage = new Map(
+    (stats.rows as { id: number; n: number }[]).map((x) => [x.id, x.n]),
+  );
+  const added = new Set<string>();
+  function add(x: GraphView["nodes"][number]) {
+    if (!added.has(x.id)) {
+      nodes.push(x);
+      added.add(x.id);
+    }
+  }
+  function edge(
+    a: string,
+    b: string,
+    relation: string,
+    state: "accepted" | "proposed" = "accepted",
+  ) {
+    if (!r.relations || r.relations.includes(relation))
+      edges.push({ source: a, target: b, relation, state, weight: 1 });
+  }
+  const sources = new Map<string, string>();
+  for (const m of records) {
+    add({
+      id: mem(m.id),
+      type: "memory",
+      label: m.title || m.canonical_name || m.body.slice(0, 72),
+      kind: m.kind,
+      status: m.status,
+      lifecycle: m.lifecycle,
+      scope: m.scope,
+      uses: usage.get(m.id) ?? 0,
+      occurred_start: m.occurred_start,
+      mentioned_at: m.mentioned_at,
+    });
+  }
+  for (const m of records) {
+    const id = "c:" + m.scope;
+    add({ id, type: "scope", label: m.scope, uses: 0 });
+    edge(mem(m.id), id, "scope");
+    if (r.include?.sources !== false)
+      for (const s of m.sources) {
+        const key = s.type + ":" + s.ref;
+        const src = sources.get(key) ?? "s" + sources.size;
+        sources.set(key, src);
+        add({ id: src, type: "source", label: key, uses: 0 });
+        edge(mem(m.id), src, "evidenced_by");
+      }
+    const next = records.find(
+      (x) =>
+        m.source_ref &&
+        m.source_ref === x.source_ref &&
+        x.source_seq === (m.source_seq ?? 0) + 1,
+    );
+    if (next) edge(mem(m.id), mem(next.id), "temporal_next");
+  }
+  if (r.include?.entities !== false)
+    for (const x of mentions.rows as {
+      id: number;
+      display: string;
+      memory_id: number;
+      scope_key: string;
+    }[]) {
+      add({
+        id: "e" + x.id,
+        type: "entity",
+        label: x.display,
+        scope: x.scope_key,
+        uses: 0,
+      });
+      edge(mem(x.memory_id), "e" + x.id, "mention");
+    }
+  for (const x of links.rows as {
+    src_id: number;
+    dst_id: number;
+    relation: string;
+    state: "accepted" | "proposed";
+  }[])
+    edge(mem(x.src_id), mem(x.dst_id), x.relation, x.state);
+  if (r.include?.skills !== false)
+    for (const k of await skills(d).list(p, {
+      scope: r.scope,
+      status: "active",
+    })) {
+      add({
+        id: "k" + k.id,
+        type: "skill",
+        label: k.title,
+        scope: k.scope,
+        uses: 0,
+      });
+      for (const x of k.version?.sources ?? [])
+        edge("k" + k.id, mem(x.memory_id), "derived_from");
+    }
+  const center = r.center ? mem(r.center) : null;
+  const shown = nodes
+    .filter(
+      (x) =>
+        !center ||
+        x.id === center ||
+        edges.some(
+          (e) =>
+            (e.source === center && e.target === x.id) ||
+            (e.target === center && e.source === x.id),
+        ),
+    )
+    .slice(0, max);
+  const set = new Set(shown.map((x) => x.id));
+  return {
+    nodes: shown,
+    edges: edges.filter((x) => set.has(x.source) && set.has(x.target)),
+    truncated: nodes.length > max || records.length >= 200,
+    scopes: keys(p).map((key) => ({ key, label: key })),
+  };
+}
+function admin(d: SpiegelDeps): AdminApi {
+  const db = d.db,
+    requireAdmin = (p: Principal) => check(can(p, "admin"), "FORBIDDEN");
+  async function state() {
+    return JSON.parse(
+      (
+        await read<{ health_json: string }>(
+          db,
+          stmt(
+            "admin.state",
+            raw(
+              "SELECT health_json FROM sp_consolidation_state WHERE id=1 LIMIT 1",
+            ),
+          ),
+        )
+      )[0].health_json,
+    );
+  }
+  return {
+    async settings(p) {
+      requireAdmin(p);
+      return settings(d);
+    },
+    async updateSettings(p, patch) {
+      requireAdmin(p);
+      const prev = await settings(d);
+      const fields = [
+        "enabled",
+        "ai_enabled",
+        "blob_enabled",
+        "vector_enabled",
+        "agent_memory_enabled",
+        "daily_calls",
+        "daily_tokens",
+        "search_daily_calls",
+        "search_daily_tokens",
+        "rerank_mode",
+      ] as const;
+      const changes = [],
+        values = [];
+      for (const k of fields) {
+        if (patch[k] === undefined) continue;
+        const v = patch[k];
+        check(
+          k === "rerank_mode"
+            ? ["off", "on", "auto"].includes(String(v))
+            : k.endsWith("enabled")
+              ? typeof v === "boolean"
+              : Number.isSafeInteger(v) && Number(v) >= 0,
+        );
+        changes.push(k + "=?");
+        values.push(typeof v === "boolean" ? +v : v!);
+      }
+      const consent =
+        patch.consent_at !== undefined ? !!patch.consent_at : !!prev.consent_at;
+      const rotate =
+        !!prev.consent_at !== consent ||
+        fields.some(
+          (k) =>
+            k.endsWith("enabled") &&
+            patch[k] !== undefined &&
+            patch[k] !== prev[k],
+        );
+      if (rotate) {
+        changes.push(
+          "consent_generation=consent_generation+1",
+          "consent_at=?",
+          "consent_by=?",
+        );
+        values.push(consent ? now(d) : null, consent ? p.ref : null);
+      }
+      check(changes.length);
+      const list = [
+        stmt(
+          "admin.settings",
+          sql`UPDATE sp_settings SET ${raw(changes.join(","), ...values)} WHERE id=1 AND consent_generation=${prev.consent_generation}`,
+        ),
+        stmt(
+          "audit.settings",
+          sql`INSERT INTO sp_audit_log(actor_ref,action) VALUES(${p.ref},'settings.update')`,
+        ),
+      ];
+      if (rotate) {
+        list.push(
+          stmt(
+            "copies.revoke",
+            raw(
+              "UPDATE sp_memories SET vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE status='approved'",
+            ),
+          ),
+        );
+        if (consent) list.push(enqueue(raw("1")));
+      }
+      const [updated] = await db.batch(list);
+      check(updated.changes, "CONFLICT");
+      return settings(d);
+    },
+    async overview(p) {
+      requireAdmin(p);
+      const counts = await read<{ status: string; n: number }>(
+        db,
+        stmt(
+          "admin.overview",
+          sql`SELECT status,count(*) n FROM sp_memories m WHERE ${visible(d, p, "m", "manage")} GROUP BY status LIMIT 10`,
+          "review",
+        ),
+      );
+      const h = await state();
+      return {
+        counts: Object.fromEntries(counts.map((x) => [x.status, x.n])),
+        bindings: {
+          DB: "ok",
+          VECTORIZE: d.vectors ? "ok" : "missing",
+          AI: d.embedder ? "ok" : "missing",
+          R2: d.blobs ? "ok" : "missing",
+          AGENT_MEMORY: d.agentMemory ? "ok" : "missing",
+        },
+        last_cron: { queue: h.queue ?? null, nightly: h.nightly ?? null },
+      };
+    },
+    async health(p) {
+      check(can(p, "read"), "FORBIDDEN");
+      const time = now(d),
+        since = day(time - 6 * 86400000),
+        h = await state();
+      const [a, b, c] = await db.batch([
+        stmt(
+          "health.search",
+          sql`SELECT sum(search_total) total,sum(search_fallback) fallback,sum(search_empty) empty,sum(search_error) errors FROM sp_budget WHERE day>=${since}`,
+        ),
+        stmt(
+          "health.usage",
+          sql`SELECT sum(iif(event='used',count,0)) used,sum(iif(event='retrieved',count,0)) retrieved FROM sp_usage WHERE target_type='memory' AND day>=${since} AND event IN ('used','retrieved')`,
+        ),
+        stmt(
+          "health.queue",
+          sql`SELECT (SELECT count(*) FROM sp_external_deletes WHERE state='exhausted') exhausted,(SELECT min(run_after) FROM sp_queue WHERE state='pending') job,(SELECT min(run_after) FROM sp_external_deletes WHERE state='pending') removal`,
+        ),
+      ]);
+      const x = a.rows[0] as Record<string, number>,
+        y = b.rows[0] as Record<string, number>,
+        z = c.rows[0] as Record<string, number>;
+      const ratio = (n: number, total: number) => (total ? n / total : null);
+      return {
+        fallback_rate: ratio(x.fallback, x.total),
+        empty_result_rate: ratio(x.empty, x.total),
+        retrieval_error_rate: ratio(x.errors, x.total),
+        usefulness_rate: ratio(Math.min(y.used, y.retrieved), y.retrieved),
+        staleness_rate: ratio(h.stale, h.approved),
+        conflict_rate: ratio(h.conflicted, h.approved),
+        write_queue_lag_seconds: Math.max(
+          0,
+          (time - Math.min(z.job ?? time, z.removal ?? time)) / 1000,
+        ),
+        used_count: y.used ?? 0,
+        retrieved_count: y.retrieved ?? 0,
+        exhausted_external_deletes: z.exhausted,
+        counted_at: h.counted_at ?? null,
+      };
+    },
+    async stats(p, days) {
+      check(can(p, "read"), "FORBIDDEN");
+      const since = day(now(d) - (bounded(days, 7, 365) - 1) * 86400000);
+      const usage = await read<{ day: string; event: string; n: number }>(
+        db,
+        stmt(
+          "stats.days",
+          sql`SELECT day,event,sum(count) n FROM sp_usage WHERE day>=${since} GROUP BY day,event UNION ALL SELECT day,'search',search_total FROM sp_budget WHERE day>=${since} ORDER BY day DESC LIMIT 4000`,
+        ),
+      );
+      const grouped: Record<string, Record<string, number>> = {};
+      for (const x of usage) (grouped[x.day] ??= {})[x.event] = x.n;
+      return {
+        days: Object.entries(grouped).map(([day, counts]) => ({ day, counts })),
+        legs: await read<{ leg: string; found: number; kept: number }>(
+          db,
+          stmt(
+            "stats.legs",
+            sql`SELECT leg,sum(found) found,sum(kept) kept FROM sp_leg_stats WHERE day>=${since} GROUP BY leg LIMIT 32`,
+          ),
+        ),
+        top: await read<{ id: number; title: string; used: number }>(
+          db,
+          stmt(
+            "stats.top",
+            sql`SELECT m.id,m.title,sum(u.count) used FROM sp_usage u CROSS JOIN sp_memories m ON m.id=u.target_id WHERE u.event='used' AND u.target_type='memory' AND u.day>=${since} AND ${visible(d, p)} GROUP BY m.id ORDER BY used DESC LIMIT 10`,
+            "visible",
+          ),
+        ),
+      };
+    },
+    async processNow(p, opts) {
+      requireAdmin(p);
+      return jobs(d).queue(opts);
+    },
+    async backfill(p, what, opts = {}) {
+      requireAdmin(p);
+      const limit = bounded(opts.limit, 15, 100),
+        s = await settings(d);
+      const rows = await read<Row>(
+        db,
+        stmt(
+          "admin.backfill",
+          sql`SELECT ${columns} FROM sp_memories m WHERE ${visible(d, p)} AND ${clean} AND m.id>${Number(opts.cursor ?? 0)} ORDER BY m.id LIMIT ${limit}`,
+          "visible",
+        ),
+      );
+      for (const m of rows)
+        if (what === "copies") await write(db, enqueue(sql`m.id=${m.id}`));
+        else await reindex(d, m, s);
+      return {
+        done: rows.length,
+        next_cursor: rows.length === limit ? String(rows.at(-1)!.id) : null,
+      };
+    },
+  };
+}
+export function createSpiegel(d: SpiegelDeps): Spiegel {
+  const s = store(d);
+  return {
+    retain: (p, i) => s.retain(p, i),
+    revise: s.revise,
+    decide: s.decide,
+    get: s.get,
+    list: s.list,
+    forget: s.forget,
+    revisions: s.revisions,
+    tags: s.tags,
+    async recall(p, r) {
+      try {
+        return await recall(d, p, r);
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          !["INVALID_INPUT", "FORBIDDEN"].includes(error.message)
+        ) {
+          try {
+            await write(
+              d.db,
+              stmt(
+                "usage.error",
+                sql`INSERT INTO sp_budget(day,search_total,search_error) VALUES(${day(now(d))},1,1) ON CONFLICT(day) DO UPDATE SET search_total=search_total+1,search_error=search_error+1`,
+              ),
+            );
+          } catch {
+            /* Preserve the retrieval failure if the database is unavailable. */
+          }
+        }
+        throw error;
+      }
+    },
+    brief: (p, r) => brief(d, p, r),
+    graph: (p, r) => graph(d, p, r),
+    review: (p, r) => review(d, p, r),
+    decideEdge: (p, id, a) => decideEdge(d, p, id, a),
+    decideProposal: (p, id, a) => decideProposal(d, p, id, a),
+    admin: admin(d),
+    protect: protect(d),
+    jobs: jobs(d),
+    skills: skills(d),
+    async reportUse(p, i) {
+      check(
+        ["viewed", "used"].includes(i.event) &&
+          Array.isArray(i.ids) &&
+          i.ids.length <= 100,
+      );
+      await write(
+        d.db,
+        stmt(
+          "usage.report",
+          sql`INSERT INTO sp_usage(target_type,target_id,day,event,count) SELECT 'memory',m.id,${day(now(d))},${i.event},1 FROM sp_memories m WHERE ${and(visible(d, p), sql`m.id IN ${ids(i.ids)}`)} ON CONFLICT DO UPDATE SET count=count+1`,
+          "visible",
+        ),
+      );
+    },
+  };
+}

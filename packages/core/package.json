@@ -1,0 +1,11 @@
+{
+  "name": "@natsumeaurlia/spiegel-core",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./sqlite": "./src/drivers/sqlite.ts",
+    "./testing": "./src/testing/index.ts"
+  }
+}

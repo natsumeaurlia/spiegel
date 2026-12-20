@@ -1,0 +1,165 @@
+import type { SpiegelConfig, Settings, SqlDriver, SpiegelDeps } from "./types";
+import { sql, stmt, read, write, day } from "./driver";
+export const defaults: SpiegelConfig = {
+  rrf: {
+    k: 10,
+    w: {
+      ident: 1.2,
+      body_strict: 1,
+      body_loose: 0.5,
+      tag: 1.2,
+      temporal: 1,
+      dense: 1,
+      agent_memory: 0.7,
+      graph: 0.25,
+    },
+  },
+  fusion: {
+    beta: 0.5,
+    a: {
+      ident: 0.2,
+      body_strict: 0.2,
+      body_loose: 0.05,
+      tag: 0.15,
+      temporal: 0.1,
+      dense: 0.25,
+      agent_memory: 0,
+      graph: 0.05,
+    },
+    normalization: "minmax",
+  },
+  gate: {
+    listK: 50,
+    bodyShare: 0.5,
+    zStrong: 3.5,
+    zModerate: 2,
+    alphaStrong: 0.05,
+    J: 10,
+    moderateRank: 15,
+    rareIdf: Math.log(4),
+    rareDfMax: null,
+    logitAccept: null,
+    logitFloor: null,
+    logitMargin: null,
+    logitWeak: null,
+  },
+  fuzzy: { minWord: 4, maxEdits: 1, prefix: 2 },
+  identity: { w: { canonical: 1, alias: 0.85, fuzzy: 0.6 } },
+  graph: {
+    d: 0.5,
+    T: 4,
+    qe: 0.5,
+    idfMin: 0.7,
+    dfExpandMax: 200,
+    rescue: { z: 2.5, dfMax: 20, idfMin: Math.log(8) },
+  },
+  select: { perSource: 3, pool: 60 },
+  mmr: { lambda: 0.7 },
+  rerank: {
+    max: 30,
+    tokens: 12000,
+    excerptChars: 600,
+    closeGap: 0.15,
+    weight: 0.5,
+    floor: 0.5,
+    breaker: 3,
+  },
+  decay: { rule: 1, denial: 1, observation: 0.8, handoff: 0.7 },
+  time: {
+    soft: { weekDays: 3, monthDays: 15, yearDays: 183, recentDays: 14 },
+    timeZone: "UTC",
+    weekStart: 1,
+  },
+  brief: {
+    tokens: 1500,
+    shares: {
+      rule: 0.25,
+      denial: 0.15,
+      decision: 0.2,
+      exception: 0.1,
+      index: 0.05,
+      recent: 0.1,
+      card: 0.05,
+      topic: 0.05,
+      skills: 0.05,
+    },
+  },
+  calibration: {
+    "bge-reranker-base": { accept: 1.791015625, floor: -10.1953125, margin: 6 },
+  },
+  fts5vocab: true,
+};
+export type SettingsRow = Omit<Settings, "config"> & {
+  config_json: string;
+  brief_epoch: number;
+  brief_epoch_at: number;
+  rerank_paused_until: number | null;
+  rerank_failures: number;
+};
+export function unpack(r: SettingsRow, d: SpiegelDeps) {
+  const { config_json, ...x } = r;
+  return {
+    ...x,
+    enabled: !!r.enabled,
+    ai_enabled: !!r.ai_enabled,
+    vector_enabled: !!r.vector_enabled,
+    blob_enabled: !!r.blob_enabled,
+    agent_memory_enabled: !!r.agent_memory_enabled,
+    config: {
+      ...defaults,
+      ...JSON.parse(config_json),
+      ...d.config,
+    } as SpiegelConfig,
+  };
+}
+export const settingsStatement = () =>
+  stmt("settings", sql`SELECT * FROM sp_settings WHERE id=1 LIMIT 1`);
+export async function settings(d: SpiegelDeps) {
+  return unpack((await read<SettingsRow>(d.db, settingsStatement()))[0], d);
+}
+export async function reserve(
+  db: SqlDriver,
+  s: Settings,
+  time: number,
+  search: boolean,
+  tokens: number,
+  calls = 1,
+) {
+  if (!s.enabled || !s.consent_at || !s.ai_enabled) return false;
+  const k = day(time);
+  const x = search
+    ? sql`UPDATE sp_budget SET search_calls=search_calls+${calls},search_tokens=search_tokens+${tokens} WHERE day=${k} AND search_calls+${calls}<=${s.search_daily_calls} AND search_tokens+${tokens}<=${s.search_daily_tokens}`
+    : sql`UPDATE sp_budget SET calls=calls+${calls},tokens=tokens+${tokens} WHERE day=${k} AND calls+${calls}<=${s.daily_calls} AND tokens+${tokens}<=${s.daily_tokens}`;
+  const res = await db.batch([
+    stmt("budget.open", sql`INSERT OR IGNORE INTO sp_budget(day) VALUES(${k})`),
+    stmt(
+      "budget.reserve",
+      sql`${x} AND EXISTS(SELECT 1 FROM sp_settings WHERE enabled=1 AND consent_generation=${s.consent_generation} AND consent_at IS NOT NULL AND ai_enabled=1)`,
+    ),
+  ]);
+  return res[1].changes === 1;
+}
+export async function breaker(db: SqlDriver, time: number, ok: boolean) {
+  await write(
+    db,
+    stmt(
+      "rerank.breaker",
+      ok
+        ? sql`UPDATE sp_settings SET rerank_failures=0,rerank_paused_until=NULL WHERE id=1`
+        : sql`UPDATE sp_settings SET rerank_failures=rerank_failures+1,rerank_paused_until=CASE WHEN rerank_failures>=2 THEN ${time + 900000} END WHERE id=1`,
+    ),
+  );
+}
+export async function timed<T>(p: Promise<T>, ms: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error("TIMEOUT")), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
