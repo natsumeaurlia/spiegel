@@ -1,0 +1,37 @@
+{
+  "name": "spiegel",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-03-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "binding": "ASSETS",
+    "directory": "dashboard",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/mcp"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "spiegel",
+      "migrations_dir": "migrations",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "triggers": {
+    "crons": ["*/5 * * * *", "0 18 * * *"]
+  },
+  "vars": {
+    "SPIEGEL_GENERATION_MODEL": "@cf/google/gemma-4-26b-a4b-it",
+    "SPIEGEL_EMBEDDING_MODEL": "@cf/google/embeddinggemma-2",
+    "SPIEGEL_RERANK_MODEL": "@cf/baai/bge-reranker-base"
+  },
+  "secrets": {
+    "required": ["SETUP_TOKEN"]
+  },
+  "observability": {
+    "enabled": true
+  }
+}

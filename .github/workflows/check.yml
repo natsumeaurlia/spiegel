@@ -1,0 +1,23 @@
+name: check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: sudo apt-get install -y sqlite3
+      - run: bun install --frozen-lockfile
+      - run: bun run quality
+      - run: bun test
+      - run: bun run scripts/sql-limits.ts
+      - run: bun run scripts/no-benchmark-strings.ts
+      - run: bun run build
+      - run: bun audit --audit-level high

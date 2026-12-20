@@ -1,0 +1,139 @@
+import {
+  readFileSync,
+  mkdtempSync,
+  writeFileSync,
+  rmSync,
+  mkdirSync,
+} from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { vocabSQL } from "../packages/core/src/schema";
+const dir = mkdtempSync(join(tmpdir(), "spiegel-"));
+const capture = join(dir, "sql.jsonl");
+const records = new Map<string, { name: string; visibility: string }>();
+function run(args: string[], input?: string) {
+  const p = Bun.spawnSync(args, {
+    env: { ...process.env, SQL_CAPTURE: capture },
+    stdin: input ? Buffer.from(input) : "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (p.exitCode)
+    throw Error(
+      p.stderr.toString().slice(-3000) + p.stdout.toString().slice(-500),
+    );
+  return p.stdout.toString().trim();
+}
+try {
+  run([
+    "bun",
+    "test",
+    "packages/core/tests",
+    "packages/tasklog-plugin/tests",
+    "packages/worker/tests/api.test.ts",
+    "benchmarks/jp",
+  ]);
+  for (const line of readFileSync(capture, "utf8").trim().split("\n"))
+    for (const [sql, info] of JSON.parse(line)) records.set(sql, info);
+  const names = new Set([...records.values()].map((x) => x.name));
+  for (const n of [
+    "auth.owner",
+    "graph.G1",
+    "graph.G2",
+    "tags.store",
+    "memory.edit",
+    "recall.recheck",
+    "skill.pin",
+    "night.propose",
+    "delete.stage",
+    "leg.dense",
+  ])
+    if (!names.has(n)) throw Error("Missing statement " + n);
+  const ddl = readFileSync("packages/core/migrations/0001_init.sql", "utf8");
+  const limits =
+    ".bail on\n.limit expr_depth 70\n.limit variable_number 100\n.limit compound_select 5\n";
+  const explain = [...records.keys()]
+    .map((s) => "EXPLAIN " + s + ";")
+    .join("\n");
+  run(
+    ["sqlite3", ":memory:"],
+    limits +
+      ".output /dev/null\nPRAGMA foreign_keys=ON;\n" +
+      ddl +
+      "\n" +
+      vocabSQL +
+      ";\n" +
+      explain,
+  );
+  const rows = JSON.parse(
+    run(["python3", "scripts/prepare.py"], JSON.stringify([...records])),
+  ) as [string, number, number, string][];
+  const groups = new Map<
+    string,
+    { count: number; depth: number; vars: number; access: string }
+  >();
+  for (const [name, depth, vars, access] of rows) {
+    const group = groups.get(name) ?? { count: 0, depth: 0, vars: 0, access };
+    group.count++;
+    group.depth = Math.max(group.depth, depth);
+    group.vars = Math.max(group.vars, vars);
+    groups.set(name, group);
+  }
+  const plans = join(dir, "plans.json");
+  writeFileSync(
+    plans,
+    JSON.stringify(
+      [...records].filter(([, x]) => ["graph.G1", "graph.G2"].includes(x.name)),
+    ),
+  );
+  const probe = run([
+    "node",
+    "--experimental-strip-types",
+    "scripts/d1.mjs",
+    plans,
+  ]);
+  const maxDepth = Math.max(...rows.map((r) => r[1])),
+    maxVars = Math.max(...rows.map((r) => r[2]));
+  const header = `# SQL limits
+
+The local SQLite shell and a separate Python SQLite connection compiled ${rows.length} distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was ${maxDepth} and the largest parameter count was ${maxVars}. The migration also ran with these limits.
+
+The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
+
+## Miniflare D1
+
+A1 checks vocabulary availability, A2 checks JSON joins and membership, A12 checks cascading removal and A14 checks indexed loop order. Plans below include the actual graph statements.
+
+\`\`\`text
+${probe}
+\`\`\`
+
+## Registry
+
+| Statement | Shapes | Depth | Binds | Access |
+| --- | ---: | ---: | ---: | --- |
+`;
+  const table = [...groups]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(
+      ([k, v]) =>
+        `| ${k} | ${v.count} | ${v.depth} | ${v.vars} | ${v.access} |`,
+    )
+    .join("\n");
+  mkdirSync("docs", { recursive: true });
+  writeFileSync(
+    "docs/sql-limits.md",
+    header.replaceAll("\\" + String.fromCharCode(96), String.fromCharCode(96)) +
+      table +
+      "\n",
+  );
+  console.log({
+    statements: rows.length,
+    groups: groups.size,
+    maxDepth,
+    maxVars,
+  });
+} finally {
+  rmSync(dir, { recursive: true, force: true });
+}

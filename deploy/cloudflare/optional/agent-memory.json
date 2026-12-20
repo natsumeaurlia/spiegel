@@ -1,0 +1,3 @@
+{
+  "agent_memory": [{ "binding": "AGENT_MEMORY", "namespace": "spiegel-memory" }]
+}

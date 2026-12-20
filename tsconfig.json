@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2023"],
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
@@ -15,13 +15,6 @@
     "skipLibCheck": true,
     "types": ["bun", "node"]
   },
-  "include": [
-    "packages/*/src",
-    "packages/*/tests",
-    "benchmarks"
-  ],
-  "exclude": [
-    "node_modules",
-    "**/dist"
-  ]
+  "include": ["packages/*/src", "packages/*/tests", "benchmarks"],
+  "exclude": ["node_modules", "**/dist"]
 }

@@ -13,13 +13,14 @@
     "fmt": "bun fmt",
     "fmt:check": "bun fmt --check",
     "lint": "oxlint",
-    "check": "bun check",
+    "check": "bun check && tsc --noEmit",
     "test": "bun test",
-    "build:dashboard": "bun --cwd packages/dashboard run build",
-    "build:worker": "bun --cwd packages/worker run build",
-    "build:cli": "bun --cwd packages/cli run build",
+    "build:dashboard": "bun run --cwd packages/dashboard build",
+    "build:worker": "bun run --cwd packages/worker build",
+    "build:cli": "bun run --cwd packages/cli build",
     "build": "bun run build:dashboard && bun run build:worker && bun run build:cli",
-    "quality": "bun run fmt:check && bun run lint && bun run check"
+    "quality": "bun run fmt:check && bun run lint && bun run check",
+    "dev": "node scripts/worker.mjs --serve"
   },
   "repository": {
     "type": "git",
@@ -37,5 +38,15 @@
     "hybrid-search",
     "hipporag",
     "temporal-knowledge-graph"
-  ]
+  ],
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "miniflare": "4",
+    "oxlint": "^1.98.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
+    "wrangler": "^4.176.0"
+  }
 }
