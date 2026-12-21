@@ -119,7 +119,10 @@ async function open() {
   try {
     scopes = (await api<GraphView>("graph?limit=1")).scopes;
   } catch (e) {
-    if (e instanceof Error && e.message === "UNAUTHORIZED")
+    if (
+      e instanceof Error &&
+      ["UNAUTHORIZED", "RATE_LIMIT"].includes(e.message)
+    )
       return login("login");
     throw e;
   }

@@ -144,6 +144,8 @@ export async function verifyToken(
   value: string,
   ip: string,
 ): Promise<Principal & { tokenId: number }> {
+  // A request with no credentials is not a guess, so it neither touches D1 nor fills the shared bucket.
+  if (!value) throw Error("UNAUTHORIZED");
   const count = await open(db, [
     [ip, TOKEN_FAILURES],
     ["token", Infinity],

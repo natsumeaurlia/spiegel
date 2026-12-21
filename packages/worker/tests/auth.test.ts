@@ -123,4 +123,18 @@ test("wrong tokens from many addresses stop writing at a shared limit", async ()
   expect(await fails(verifyToken(db, "wrong", "ip:x"))).toBe("RATE_LIMIT");
   expect((await failures())[0].n).toBe(before);
   expect(await fails(verifyToken(db, token, "ip:y"))).toBe("ok");
+  expect(await fails(verifyToken(db, "", "ip:z"))).toBe("UNAUTHORIZED");
+});
+test("requests without credentials are not counted", async () => {
+  const { db, token } = await base();
+  for (let i = 0; i < 70; i++)
+    expect(await fails(verifyToken(db, "", "ip:" + (i % 3)))).toBe(
+      "UNAUTHORIZED",
+    );
+  const rows = await read<{ n: number }>(
+    db,
+    stmt("t", sql`SELECT count(*) n FROM sp_auth_failures`),
+  );
+  expect(rows[0].n).toBe(0);
+  expect(await fails(verifyToken(db, token, "ip:0"))).toBe("ok");
 });

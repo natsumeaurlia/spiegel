@@ -13,7 +13,7 @@ This page describes what Spiegel protects, how, and where the limits are. Report
 ## Rate limits
 
 - Failed setup or recovery attempts: six per minute per client address and sixty per minute across all addresses. Once a bucket is full, the next attempt is refused with 429 before the secret is compared, even if it is correct, until the minute passes. During a flood from many addresses this also blocks a legitimate recovery for that minute.
-- Failed token checks: ten per minute per client address, also checked before the comparison. Across all addresses, sixty wrong tokens a minute are counted in D1; past that, wrong tokens get 429 without a write until the minute passes, and valid tokens still pass.
+- Failed token checks: ten per minute per client address, also checked before the comparison. Across all addresses, sixty wrong tokens a minute are counted in D1; past that, wrong tokens get 429 without a write until the minute passes, and valid tokens still pass. While that shared count is full, wrong tokens are not added to the per-address count either, so one address can try more than ten in that minute; tokens carry 256 random bits, so this does not make guessing practical. Requests without credentials get 401 and are not counted.
 - Authenticated requests: 120 per minute per token. Each Worker isolate counts in memory and adds to the shared D1 counter in steps of 30, so most requests write nothing and the shared limit is approximate across isolates.
 
 ## Requests
