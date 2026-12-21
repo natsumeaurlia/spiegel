@@ -1,6 +1,6 @@
 import type { SqlDriver } from "./types.ts";
 import { stmt, raw } from "./driver.ts";
-import { initialSchema, hardeningSchema } from "./migration.ts";
+import { initialSchema, hardeningSchema, indexSchema } from "./migration.ts";
 export const vocabSQL =
   "CREATE VIRTUAL TABLE IF NOT EXISTS sp_memory_fts_vocab USING fts5vocab(sp_memory_fts, 'row')";
 const applied = async (db: SqlDriver, name: string) =>
@@ -9,16 +9,18 @@ const applied = async (db: SqlDriver, name: string) =>
 export async function ensureSchema(db: SqlDriver) {
   await db.run(initialSchema[0]);
   if (!(await applied(db, "0001_init"))) await initial(db);
-  if (!(await applied(db, "0002_hardening")))
-    await db.batch([
-      ...hardeningSchema.map((s, i) => stmt("schema.0002." + i, raw(s))),
-      stmt(
-        "schema.commit",
-        raw(
-          "INSERT OR IGNORE INTO sp_migrations(name) VALUES('0002_hardening')",
+  for (const [name, list] of [
+    ["0002_hardening", hardeningSchema],
+    ["0003_indexes", indexSchema],
+  ] as const)
+    if (!(await applied(db, name)))
+      await db.batch([
+        ...list.map((s, i) => stmt(`schema.${name.slice(0, 4)}.${i}`, raw(s))),
+        stmt(
+          "schema.commit",
+          raw("INSERT OR IGNORE INTO sp_migrations(name) VALUES(?)", name),
         ),
-      ),
-    ]);
+      ]);
 }
 async function initial(db: SqlDriver) {
   for (let i = 1; i < initialSchema.length; i += 32)

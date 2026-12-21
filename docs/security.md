@@ -5,10 +5,10 @@ This page describes what Spiegel protects, how, and where the limits are. Report
 ## Credentials
 
 - The `SETUP_TOKEN` secret creates the owner credential once (`POST /api/setup`) and can recover it (`POST /api/recover`). The Worker refuses a secret shorter than 32 characters. Recovery revokes every token, including agent tokens and dashboard sessions, and issues a new owner token.
-- Owner and agent tokens are random values. D1 stores only their hashes. A token carries grants (`read`, `write`, `write:approved`, `admin` for the owner) and scope keys. A token's expiry must be a future time in milliseconds and its label at most 128 characters.
+- Owner and agent tokens are random values. D1 stores only their hashes. A token carries grants (`read`, `write`, `write:approved`, `admin` for the owner) and scope keys. A token's expiry must be a future time in milliseconds and its label at most 128 characters. Sign-in refuses a stored expiry that is not an integer, and migration 0003 revokes such tokens written before 0002.
 - Agent tokens are limited to scopes the owner can see. Memories written by an agent are always proposals that need the owner's approval. Writes through `/mcp` are proposals even with the owner token.
-- The dashboard exchanges the pasted token for a separate session token in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie. The session lasts 12 hours, never longer than the pasted token, and signing out revokes it. Revoking the pasted token also revokes the sessions made from it.
-- Creating and revoking tokens, setup, recovery, settings, consent, decisions, forgetting, source and principal protection, export and import are written to `sp_audit_log` without memory text.
+- The dashboard exchanges the pasted token for a separate session token in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie. The session lasts 12 hours, never longer than the pasted token, and signing out revokes it. Revoking the pasted token also revokes the sessions made from it. A session token cannot sign in for another session. Each principal keeps its 20 newest sessions and older ones are revoked. The five-minute cron deletes ended sessions. Signing out clears the cookie even when its session no longer verifies, after the same origin check as other cookie requests.
+- Creating and revoking tokens, setup, recovery, settings, consent, decisions, forgetting, source and principal protection, export and import are written to `sp_audit_log` without memory text. The import entry counts the rows stored, also when a later row fails.
 
 ## Rate limits
 

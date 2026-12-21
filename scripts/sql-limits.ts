@@ -50,7 +50,7 @@ try {
     "leg.dense",
   ])
     if (!names.has(n)) throw Error("Missing statement " + n);
-  const ddl = ["0001_init.sql", "0002_hardening.sql"]
+  const ddl = ["0001_init.sql", "0002_hardening.sql", "0003_indexes.sql"]
     .map((f) => readFileSync("packages/core/migrations/" + f, "utf8"))
     .join("\n");
   const limits =
@@ -94,6 +94,7 @@ try {
           "sweep.next",
           "proposal.orphaned",
           "budget.expire",
+          "expire",
         ].includes(x.name),
       ),
     ),

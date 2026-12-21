@@ -66,11 +66,11 @@ curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/tokens \
 
 ## Export and import
 
-`GET /api/export` returns up to 100 approved memories per page as NDJSON, with the next cursor in `X-Next-Cursor`. Each line carries the scope, text, names, tags, times, lifecycle, the internal flag and the source with its sequence number and visibility key, so `POST /api/import` restores the same audience. A memory that one line cannot carry is left out and counted in `X-Skipped`: held memories, memories with more than one source (summaries and cards) and memories whose internal flag was set by a source change rather than by the scope name. Revisions, review state, usage, edges and external copies are not exported.
+`GET /api/export` returns up to 100 approved memories per page as NDJSON, with the next cursor in `X-Next-Cursor`. Each line carries the scope, text, names, tags, times, lifecycle, the internal flag and the source with its sequence number and visibility key, so `POST /api/import` restores the same audience. Import checks every row before storing the first: each must be an object with a string `scope` and `body`, and an `internal` flag, when present, must match the scope name. A row that fails while being stored stops the import with the rows before it kept and counted in the audit log. A memory that one line cannot carry is left out and counted in `X-Skipped`: held memories, memories with more than one source (summaries and cards) and memories whose internal flag was set by a source change rather than by the scope name. Revisions, review state, usage, edges and external copies are not exported.
 
 ## Scheduled work
 
-`wrangler.jsonc` registers two cron triggers. The five-minute trigger drains the copy queue, retries pending work and sweeps stale summaries and orphaned task proposals 200 at a time. The daily trigger runs nightly consolidation for `night.scopes` scopes (4 by default); `GET /api/health` reports `night_cycle_days`, the days one pass over all scopes takes.
+`wrangler.jsonc` registers two cron triggers. The five-minute trigger drains the copy queue, retries pending work and sweeps stale summaries and orphaned task proposals 200 at a time, and deletes ended dashboard sessions. The daily trigger runs nightly consolidation for `night.scopes` scopes (4 by default); `GET /api/health` reports `night_cycle_days`, the days one pass over all scopes takes.
 
 An external copy whose deletion failed ten times is marked exhausted and shown in health. Retry those with `POST /api/sync` and `{"retryExhausted": true}`.
 

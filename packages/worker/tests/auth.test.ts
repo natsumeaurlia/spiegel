@@ -1,7 +1,15 @@
 import { Database } from "bun:sqlite";
 import { test, expect } from "bun:test";
-import { ensureSchema, read, sql, stmt } from "@natsumeaurlia/spiegel-core";
+import {
+  ensureSchema,
+  hash,
+  read,
+  sql,
+  stmt,
+  write,
+} from "@natsumeaurlia/spiegel-core";
 import { sqlite } from "../../core/src/drivers/sqlite";
+import { initialSchema } from "../../core/src/migration";
 import {
   setup,
   verifyToken,
@@ -9,6 +17,8 @@ import {
   revoke,
   session,
   signOut,
+  pruneSessions,
+  token,
 } from "../src/auth";
 const secret = "s".repeat(32);
 async function base() {
@@ -137,4 +147,54 @@ test("requests without credentials are not counted", async () => {
   );
   expect(rows[0].n).toBe(0);
   expect(await fails(verifyToken(db, token, "ip:0"))).toBe("ok");
+});
+test("a text expiry written before 0002 is revoked once by 0003 and refused by verify", async () => {
+  const db = sqlite(new Database(":memory:"));
+  for (const s of initialSchema) await db.run(s);
+  await db.run("INSERT INTO sp_migrations(name) VALUES('0001_init')");
+  await db.run("INSERT INTO sp_principals(ref,kind) VALUES('owner','owner')");
+  const value = token("agent");
+  await db.run(
+    "INSERT INTO sp_tokens(principal_id,token_hash,grants,scope_keys,expires_at) VALUES(1,?,'[]','[]','2099-01-01T00:00:00Z')",
+    [await hash(value)],
+  );
+  const revoked = async () =>
+    (
+      await db.all<{ r: number | null }>("SELECT revoked_at r FROM sp_tokens")
+    )[0].r;
+  await ensureSchema(db);
+  expect(await revoked()).toBeGreaterThan(0);
+  await db.run("UPDATE sp_tokens SET revoked_at=NULL");
+  expect(await fails(verifyToken(db, value, "ip:a"))).toBe("UNAUTHORIZED");
+  await ensureSchema(db);
+  expect(await revoked()).toBeNull();
+  expect(
+    await db.all("SELECT name FROM sp_migrations WHERE name='0003_indexes'"),
+  ).toHaveLength(1);
+});
+test("a session cannot make another, and a principal keeps its 20 newest", async () => {
+  const { db, owner } = await base();
+  const cookies = [];
+  for (let i = 0; i < 22; i++) cookies.push(await session(db, owner.tokenId));
+  const newest = await verifyToken(db, cookies[21], "ip:a");
+  expect(await fails(session(db, newest.tokenId))).toBe("FORBIDDEN");
+  const states = [];
+  for (const c of cookies) states.push(await fails(verifyToken(db, c, "ip:a")));
+  expect(states).toEqual([
+    "UNAUTHORIZED",
+    "UNAUTHORIZED",
+    ...Array(20).fill("ok"),
+  ]);
+});
+test("the sweep removes ended dashboard sessions and keeps live ones", async () => {
+  const { db, owner } = await base();
+  const live = await session(db, owner.tokenId);
+  await signOut(db, await session(db, owner.tokenId));
+  await write(db, pruneSessions());
+  const rows = await read<{ n: number }>(
+    db,
+    stmt("t", sql`SELECT count(*) n FROM sp_tokens WHERE label='dashboard'`),
+  );
+  expect(rows[0].n).toBe(1);
+  expect(await fails(verifyToken(db, live, "ip:a"))).toBe("ok");
 });

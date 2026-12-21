@@ -162,6 +162,25 @@ if (serve) {
     );
     await call("/api/tokens/" + issued.id, null, token, {}, "DELETE");
     assert.equal(await viaCookie(), 401);
+    // A session cannot make another. A stale cookie is still cleared on sign out, behind the same origin check.
+    assert.equal(
+      (await request("/api/session", { token: Cookie.slice(8) })).status,
+      403,
+    );
+    const signOut = (extra) =>
+      request(
+        "/api/session",
+        null,
+        null,
+        { Cookie: agentCookie, ...extra },
+        "DELETE",
+      );
+    const stale = await signOut({ Origin: url, "X-Spiegel": "1" });
+    assert.equal(stale.status, 401);
+    assert.match(stale.headers.get("set-cookie"), /^spiegel=; .*Max-Age=0$/);
+    const forged = await signOut({});
+    assert.equal(forged.status, 403);
+    assert.equal(forged.headers.get("set-cookie"), null);
     assert.equal(
       (await request("/api/tokens", { expiresAt: "2099-01-01" }, token)).status,
       400,
@@ -236,6 +255,54 @@ if (serve) {
     assert.equal(after.skipped, before.skipped + 2);
     assert.ok(
       !after.lines.some((x) => [line.body, copy.body].includes(x.body)),
+    );
+    // Import checks every row before storing the first, and audits the rows stored when a later one fails.
+    assert.equal((await request("/api/import", [null], token)).status, 400);
+    for (const second of [
+      { scope: "space", body: "Import second row", internal: true },
+      { scope: "space", body: "Import second row", source: { ref: "" } },
+    ])
+      assert.equal(
+        (
+          await request(
+            "/api/import",
+            [{ scope: "space", body: "Import first row" }, second],
+            token,
+          )
+        ).status,
+        400,
+      );
+    const column = async (query) =>
+      (await raw.prepare(query).raw()).map((x) => x[0]);
+    assert.deepEqual(
+      await column(
+        "SELECT target FROM sp_audit_log WHERE action='import' ORDER BY id",
+      ),
+      ["1", "1"],
+    );
+    assert.deepEqual(
+      await column("SELECT body FROM sp_memories WHERE body LIKE 'Import %'"),
+      ["Import first row"],
+    );
+    // The five-minute cron removes ended dashboard sessions.
+    const ended =
+      "SELECT count(*) FROM sp_tokens WHERE label='dashboard' AND revoked_at IS NOT NULL";
+    const extra = (await request("/api/session", { token })).headers
+      .get("set-cookie")
+      .split(";")[0];
+    await call(
+      "/api/session",
+      null,
+      null,
+      { Cookie: extra, Origin: url, "X-Spiegel": "1" },
+      "DELETE",
+    );
+    assert.deepEqual(await column(ended), [1]);
+    await (await mf.getWorker()).scheduled({ cron: "*/5 * * * *" });
+    assert.deepEqual(await column(ended), [0]);
+    assert.equal(
+      (await request("/api/tags", null, null, { Cookie })).status,
+      200,
     );
     assert.equal((await request("/mcp", null, token)).status, 405);
     const rpc = {

@@ -103,3 +103,8 @@ export const hardeningSchema = [
   "CREATE TRIGGER IF NOT EXISTS sp_tokens_expiry_update BEFORE UPDATE OF expires_at ON sp_tokens\nWHEN NEW.expires_at IS NOT NULL AND typeof(NEW.expires_at) <> 'integer'\nBEGIN\n SELECT RAISE(ABORT,'expires_at must be milliseconds');\nEND;",
   "CREATE TRIGGER IF NOT EXISTS sp_proposal_material_deleted AFTER DELETE ON sp_memories\nWHEN EXISTS (SELECT 1 FROM sp_proposal_sources WHERE memory_id = OLD.id)\nBEGIN\n DELETE FROM sp_proposals WHERE state IN ('proposed','failed_accept')\n  AND id IN (SELECT proposal_id FROM sp_proposal_sources WHERE memory_id = OLD.id);\n UPDATE sp_proposals SET title = '', body = ''\n  WHERE id IN (SELECT proposal_id FROM sp_proposal_sources WHERE memory_id = OLD.id);\nEND;",
 ];
+// Generated from migrations/0003_indexes.sql.
+export const indexSchema = [
+  "CREATE INDEX IF NOT EXISTS idx_sp_pair_reads_target ON sp_pair_reads(target_id);",
+  "UPDATE sp_tokens SET revoked_at = CAST(strftime('%s','now') AS INTEGER) * 1000\nWHERE expires_at IS NOT NULL AND typeof(expires_at) <> 'integer' AND revoked_at IS NULL;",
+];

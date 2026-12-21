@@ -30,6 +30,7 @@ import {
   revoke,
   session as signIn,
   signOut,
+  pruneSessions,
   audit,
 } from "./auth";
 import { mcp } from "./mcp";
@@ -62,10 +63,23 @@ const codes: Record<string, number> = {
   TOO_LARGE: 413,
   UNSUPPORTED: 415,
 };
-const json = (value: unknown, headers: Record<string, string> = {}) =>
+const json = (
+  value: unknown,
+  headers: Record<string, string> = {},
+  status = 200,
+) =>
   Response.json(value, {
+    status,
     headers: { "Cache-Control": "no-store", ...headers },
   });
+function failure(err: unknown, headers?: Record<string, string>) {
+  const reason = err instanceof Error ? err.message : "";
+  const code = Object.hasOwn(codes, reason) ? reason : "INTERNAL_ERROR";
+  return json({ error: { code, message: code } }, headers, codes[code] ?? 500);
+}
+const cookie = (value: string, age: number) => ({
+  "Set-Cookie": `spiegel=${value}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${age}`,
+});
 function valid(value: unknown, depth = 0) {
   check(depth <= 12);
   if (value && typeof value === "object") {
@@ -145,27 +159,30 @@ async function route(r: Request, e: Env) {
     );
   const session = path === "/api/session",
     bearer = r.headers.get("Authorization")?.match(/^Bearer (\S+)$/i)?.[1];
-  const cookie = r.headers
-    .get("Cookie")
-    ?.match(/(?:^|;\s*)spiegel=([^;]+)/)?.[1];
+  const sent = r.headers.get("Cookie")?.match(/(?:^|;\s*)spiegel=([^;]+)/)?.[1];
   const value =
     bearer ??
-    (session && method === "POST" ? b.token : path === "/mcp" ? "" : cookie);
+    (session && method === "POST" ? b.token : path === "/mcp" ? "" : sent);
   if (!bearer && method !== "GET" && (!session || method !== "POST"))
     check(
       origin === u.origin && r.headers.get("X-Spiegel") === "1",
       "FORBIDDEN",
     );
-  const p = await verifyToken(db, typeof value === "string" ? value : "", ip);
-  // The cookie holds its own short-lived token, so signing out revokes it without touching the pasted one.
-  if (session && method === "DELETE" && cookie) await signOut(db, cookie);
-  if (session && ["POST", "DELETE"].includes(method))
-    return json(
-      { ok: true },
-      {
-        "Set-Cookie": `spiegel=${method === "POST" ? await signIn(db, p.tokenId) : ""}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${method === "POST" ? 43200 : 0}`,
-      },
-    );
+  const verify = () =>
+    verifyToken(db, typeof value === "string" ? value : "", ip);
+  if (session && method === "DELETE") {
+    // The cookie holds its own short-lived token, so signing out revokes it without touching the pasted one. A cookie that no longer verifies is cleared all the same.
+    try {
+      await verify();
+      if (sent) await signOut(db, sent);
+    } catch (error) {
+      return failure(error, cookie("", 0));
+    }
+    return json({ ok: true }, cookie("", 0));
+  }
+  const p = await verify();
+  if (session && method === "POST")
+    return json({ ok: true }, cookie(await signIn(db, p.tokenId), 43200));
   if (path === "/mcp") {
     const version = r.headers.get("MCP-Protocol-Version");
     check(
@@ -438,12 +455,25 @@ async function route(r: Request, e: Env) {
     case "POST /api/import": {
       admin();
       check(Array.isArray(b) && b.length <= 100);
+      // Every row is checked before the first is stored, and the audit counts the rows stored even when one fails.
+      const rows = (b as unknown[]).map((x) => {
+        check(!!x && typeof x === "object" && !Array.isArray(x));
+        const { internal: flag, ...i } = x as RetainInput & {
+          internal?: unknown;
+        };
+        check(
+          typeof i.scope === "string" &&
+            typeof i.body === "string" &&
+            (flag === undefined || flag === internal(i.scope)),
+        );
+        return i;
+      });
       const results = [];
-      for (const { internal: flag, ...i } of b) {
-        check(flag === undefined || flag === internal(i.scope));
-        results.push(await api.retain(p, i));
+      try {
+        for (const i of rows) results.push(await api.retain(p, i));
+      } finally {
+        await write(db, audit(p.ref, "import", results.length));
       }
-      await write(db, audit(p.ref, "import", results.length));
       return json(results);
     }
     default:
@@ -458,21 +488,13 @@ export default {
         response.headers.set("Cache-Control", "no-store");
       return response;
     } catch (err) {
-      const reason = err instanceof Error ? err.message : "";
-      const code = Object.hasOwn(codes, reason) ? reason : "INTERNAL_ERROR";
-      return Response.json(
-        { error: { code, message: code } },
-        {
-          status: codes[code] ?? 500,
-          headers: { "Cache-Control": "no-store" },
-        },
-      );
+      return failure(err);
     }
   },
   async scheduled(controller: { cron: string }, e: Env) {
-    const { api } = await open(e);
+    const { api, db } = await open(e);
     if (controller.cron === "0 18 * * *") await api.jobs.nightly();
-    else await api.jobs.queue();
+    else await Promise.all([api.jobs.queue(), write(db, pruneSessions())]);
   },
 };
 function claim(p: PrincipalClaim): Principal {

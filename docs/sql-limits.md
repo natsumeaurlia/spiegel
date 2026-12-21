@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 329 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 66 and the largest parameter count was 42. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 334 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 66 and the largest parameter count was 42. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -9,6 +9,7 @@ The harness captures statement shapes exercised by the SDK, HTTP, contract and b
 A1 checks vocabulary availability, A2 checks JSON joins and membership, A12 checks cascading removal and A14 checks indexed loop order. Plans below include the actual graph statements.
 
 ```text
+A0 0001_init 0002_hardening 0003_indexes
 A1 {"fts5vocab":true}
 A2 JOIN and IN passed
 A12 FK cascade and pruning passed
@@ -18,8 +19,9 @@ A14 [
 ]
 graph.G1 SEARCH em USING COVERING INDEX idx_sp_entity_mentions_memory (memory_id=?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH e USING INDEX idx_sp_entities_norm (norm=? AND scope_key=?) -> SEARCH em USING PRIMARY KEY (entity_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 graph.G2 SEARCH x USING INDEX idx_sp_edges_src (src_id=? AND state=?) -> SEARCH ma USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH mb USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH x USING INDEX idx_sp_edges_dst (dst_id=? AND state=?) -> SEARCH ma USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH mb USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH n USING INDEX idx_sp_memories_source (source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+expire SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target (target_id=?) -> SEARCH sp_pair_reads USING PRIMARY KEY (memory_id=?)
 sweep.next SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH q USING INTEGER PRIMARY KEY (rowid>?)
-digest.stale SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH b USING PRIMARY KEY (digest_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+digest.stale SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH b USING PRIMARY KEY (digest_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target (target_id=?) -> SEARCH sp_pair_reads USING PRIMARY KEY (memory_id=?)
 proposal.orphaned SEARCH q USING INTEGER PRIMARY KEY (rowid>?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 optimize available
@@ -48,7 +50,7 @@ optimize available
 | auth.ready            |      1 |     3 |     0 | system  |
 | auth.revoke           |      1 |     2 |     1 | system  |
 | auth.setup            |      1 |     2 |     1 | system  |
-| auth.verify           |      1 |     7 |     2 | system  |
+| auth.verify           |      1 |     8 |     2 | system  |
 | blob.done             |      1 |     2 |     1 | system  |
 | blob.stage            |      1 |     1 |     3 | system  |
 | blob.written          |      1 |     2 |     1 | system  |
@@ -99,6 +101,7 @@ optimize available
 | memory.listed         |      1 |    37 |     8 | visible |
 | memory.manage         |      1 |    37 |     8 | review  |
 | memory.receipt        |      1 |     4 |     2 | write   |
+| memory.refs           |      1 |     2 |     1 | system  |
 | memory.visible        |      1 |    37 |     8 | visible |
 | mentions.store        |      4 |    40 |    10 | write   |
 | night.cursor          |      1 |     2 |     0 | system  |
@@ -142,6 +145,8 @@ optimize available
 | schema.0002.1         |      1 |     5 |     0 | system  |
 | schema.0002.2         |      1 |     5 |     0 | system  |
 | schema.0002.3         |      1 |     5 |     0 | system  |
+| schema.0003.0         |      1 |     1 |     0 | system  |
+| schema.0003.1         |      1 |     5 |     0 | system  |
 | schema.1              |      1 |     2 |     0 | system  |
 | schema.10             |      1 |     1 |     0 | system  |
 | schema.11             |      1 |     1 |     0 | system  |
@@ -236,15 +241,17 @@ optimize available
 | schema.92             |      1 |     7 |     0 | system  |
 | schema.93             |      1 |     2 |     0 | system  |
 | schema.94             |      1 |     4 |     0 | system  |
-| schema.commit         |      2 |     1 |     0 | system  |
+| schema.commit         |      2 |     1 |     1 | system  |
 | schema.vocab          |      1 |     3 |     1 | system  |
 | scope.count           |      1 |     3 |     1 | system  |
 | scope.create          |      1 |     1 |     4 | write   |
 | scope.labels          |      1 |     3 |     1 | system  |
 | scope.restrict        |      1 |     1 |     1 | write   |
 | scope.suspend         |      1 |    10 |     2 | write   |
+| session.cap           |      1 |    13 |     2 | system  |
 | session.issue         |      1 |     5 |     4 | system  |
 | session.prune         |      1 |     4 |     1 | system  |
+| session.revoke        |      1 |     4 |     2 | system  |
 | settings              |      1 |     2 |     0 | system  |
 | skill.activate        |      1 |    10 |     4 | system  |
 | skill.append          |      1 |     9 |     6 | system  |

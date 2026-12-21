@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   initialSchema,
   hardeningSchema,
+  indexSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -31,6 +32,20 @@ try {
     hardeningSchema.join("").replace(/\s/g, ""),
     file("0002_hardening.sql"),
   );
+  assert.equal(
+    indexSchema.join("").replace(/\s/g, ""),
+    file("0003_indexes.sql"),
+  );
+  // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
+  for (const s of [...hardeningSchema, ...indexSchema]) await db.run(s);
+  const migrations = await db.all(
+    "SELECT name FROM sp_migrations ORDER BY name",
+  );
+  assert.deepEqual(
+    migrations.map((x) => x.name),
+    ["0001_init", "0002_hardening", "0003_indexes"],
+  );
+  console.log("A0", migrations.map((x) => x.name).join(" "));
   await assert.rejects(
     db.all("SELECT " + Array(120).fill("1").join("+")),
     /depth|too large/i,
@@ -76,6 +91,7 @@ try {
       "sweep.next": "SEARCH g",
       "proposal.orphaned": "SEARCH q",
       "budget.expire": "SEARCH sp_auth_failures",
+      expire: "SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target",
     };
     const checked = new Set();
     for (const [sql, { name }] of JSON.parse(
@@ -87,13 +103,15 @@ try {
       const steps = real
         .map((x) => x.detail)
         .filter((x) =>
-          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|n|b|g|q|sp_auth_failures) /.test(
+          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|n|b|g|q|sp_auth_failures|sp_pair_reads) /.test(
             x,
           ),
         );
       assert(
         !steps.some((x) =>
-          /^SCAN (?:m|ma|mb|em|e|x|n|b|g|q|sp_auth_failures)\b/.test(x),
+          /^SCAN (?:m|ma|mb|em|e|x|n|b|g|q|sp_auth_failures|sp_pair_reads)\b/.test(
+            x,
+          ),
         ),
         name + JSON.stringify(steps),
       );

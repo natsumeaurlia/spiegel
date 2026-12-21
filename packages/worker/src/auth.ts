@@ -163,7 +163,7 @@ export async function verifyToken(
       db,
       stmt(
         "auth.verify",
-        sql`SELECT p.ref,p.kind,t.id,t.scope_keys,t.grants,t.token_hash FROM sp_tokens t CROSS JOIN sp_principals p ON p.id=t.principal_id WHERE t.token_hash=${digest} AND p.state='active' AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>${Date.now()}) LIMIT 1`,
+        sql`SELECT p.ref,p.kind,t.id,t.scope_keys,t.grants,t.token_hash FROM sp_tokens t CROSS JOIN sp_principals p ON p.id=t.principal_id WHERE t.token_hash=${digest} AND p.state='active' AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR (typeof(t.expires_at)='integer' AND t.expires_at>${Date.now()})) LIMIT 1`,
       ),
     )
   )[0];
@@ -265,20 +265,27 @@ export async function revoke(db: SqlDriver, p: Principal, id: number) {
   ]);
   return r;
 }
-/** A short-lived token for the dashboard cookie, revoked when the user signs out. */
+export const pruneSessions = () =>
+  stmt(
+    "session.prune",
+    sql`DELETE FROM sp_tokens WHERE label='dashboard' AND (revoked_at IS NOT NULL OR expires_at<=${Date.now()})`,
+  );
+/** A short-lived token for the dashboard cookie, revoked when the user signs out. A principal keeps its 20 newest. */
 export async function session(db: SqlDriver, tokenId: number) {
   const value = token("session"),
     time = Date.now();
-  await db.batch([
-    stmt(
-      "session.prune",
-      sql`DELETE FROM sp_tokens WHERE label='dashboard' AND (revoked_at IS NOT NULL OR expires_at<=${time})`,
-    ),
+  const [, issued] = await db.batch([
+    pruneSessions(),
     stmt(
       "session.issue",
-      sql`INSERT INTO sp_tokens(principal_id,token_hash,grants,scope_keys,label,expires_at) SELECT principal_id,${await hash(value)},grants,scope_keys,'dashboard',min(coalesce(expires_at,${time + 43200000}),${time + 43200000}) FROM sp_tokens WHERE id=${tokenId}`,
+      sql`INSERT INTO sp_tokens(principal_id,token_hash,grants,scope_keys,label,expires_at) SELECT principal_id,${await hash(value)},grants,scope_keys,'dashboard',min(coalesce(expires_at,${time + 43200000}),${time + 43200000}) FROM sp_tokens WHERE id=${tokenId} AND label IS NOT 'dashboard' RETURNING id`,
+    ),
+    stmt(
+      "session.cap",
+      sql`UPDATE sp_tokens SET revoked_at=${time} WHERE id IN (SELECT id FROM sp_tokens WHERE label='dashboard' AND revoked_at IS NULL AND principal_id=(SELECT principal_id FROM sp_tokens WHERE id=${tokenId}) ORDER BY id DESC LIMIT -1 OFFSET 20)`,
     ),
   ]);
+  check(issued.rows.length > 0, "FORBIDDEN");
   return value;
 }
 export async function signOut(db: SqlDriver, value: string) {
