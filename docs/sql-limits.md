@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 466 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 66 and the largest parameter count was 42. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 492 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 66 and the largest parameter count was 42. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -9,7 +9,7 @@ The harness captures statement shapes exercised by the SDK, HTTP, contract and b
 A1 checks vocabulary availability, A2 checks JSON joins and membership, A12 checks cascading removal and A14 checks indexed loop order. Plans below include the actual graph statements.
 
 ```text
-A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions
+A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions 0007_efficiency
 A1 {"fts5vocab":true}
 A2 JOIN and IN passed
 A12 FK cascade and pruning passed
@@ -20,6 +20,9 @@ A14 [
 stats.clear SEARCH sp_memory_stats USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INDEX idx_sp_memories_fingerprint (source_fingerprint=?)
 stats.store SEARCH m USING INDEX idx_sp_memories_fingerprint (source_fingerprint=?)
 scope.stats SEARCH sp_scope_stats USING PRIMARY KEY (scope_key=?)
+recall.vector_scopes SEARCH m EXISTS USING INDEX idx_sp_memories_vector_scope (scope_key=? AND status=?)
+recall.profile_df SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+recall.imprint SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 graph.G1 SEARCH em USING COVERING INDEX idx_sp_entity_mentions_memory (memory_id=?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH e USING INDEX idx_sp_entities_norm (norm=? AND scope_key=?) -> SEARCH em USING PRIMARY KEY (entity_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 graph.G2 SEARCH x USING INDEX idx_sp_edges_src (src_id=? AND state=?) -> SEARCH ma USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH mb USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH x USING INDEX idx_sp_edges_dst (dst_id=? AND state=?) -> SEARCH ma USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH mb USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH n USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 recall.drilldown SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH s USING PRIMARY KEY (memory_id=?)
@@ -32,8 +35,11 @@ sweep.next SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH q USING INTEGER PR
 stats.backfill SEARCH m USING INTEGER PRIMARY KEY (rowid>? AND rowid<?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?)
 digest.stale SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH b USING PRIMARY KEY (digest_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target (target_id=?) -> SEARCH sp_pair_reads USING PRIMARY KEY (memory_id=?)
 proposal.orphaned SEARCH q USING INTEGER PRIMARY KEY (rowid>?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?)
+queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 recall.frame SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 optimize available
 ```
 
@@ -71,7 +77,7 @@ optimize available
 | budget.reserve           |      2 |    12 |     8 | system  |
 | context.clear            |      1 |    11 |     3 | write   |
 | context.store            |      2 |     5 |     4 | write   |
-| copies.revoke            |      1 |     7 |     0 | system  |
+| copies.revoke            |      1 |     8 |     0 | system  |
 | copy.commit              |      2 |    13 |     5 | system  |
 | copy.release             |      3 |     8 |     4 | system  |
 | decisions.audit_memories |      1 |    38 |     8 | visible |
@@ -82,11 +88,11 @@ optimize available
 | delete.stage             |      1 |     1 |     4 | system  |
 | digest.pin               |      1 |     4 |     3 | write   |
 | digest.sources           |      1 |     6 |     3 | write   |
-| digest.stale             |      1 |    28 |     3 | system  |
+| digest.stale             |      1 |    28 |     4 | system  |
 | entity.store             |      5 |    39 |    10 | write   |
 | expire                   |      1 |    11 |     2 | system  |
 | export.sources           |      1 |     3 |     1 | system  |
-| fact.done                |      1 |     3 |     2 | system  |
+| fact.done                |      1 |     5 |     1 | system  |
 | fact.edge                |      1 |     4 |     4 | write   |
 | fact.extracted           |      1 |     4 |     3 | system  |
 | fact.finish              |      1 |     4 |     2 | write   |
@@ -109,9 +115,9 @@ optimize available
 | knn.link                 |      1 |    13 |     3 | system  |
 | knn.stale                |      1 |     5 |     4 | system  |
 | leg.agent_memory         |      1 |    40 |     9 | visible |
-| leg.body_loose           |      9 |    41 |    31 | visible |
-| leg.body_strict          |      9 |    41 |    29 | visible |
-| leg.dense                |      2 |    40 |    10 | visible |
+| leg.body_loose           |     11 |    41 |    31 | visible |
+| leg.body_strict          |     11 |    41 |    29 | visible |
+| leg.dense                |      3 |    40 |    10 | visible |
 | leg.tag                  |      7 |    41 |    29 | visible |
 | leg.temporal             |      2 |    40 |    34 | visible |
 | media.asset              |      2 |    38 |     8 | visible |
@@ -123,6 +129,8 @@ optimize available
 | media.memory             |      1 |    11 |     1 | system  |
 | media.release            |      1 |     8 |     2 | system  |
 | media.stage              |      1 |     2 |     4 | system  |
+| media.thumb              |      2 |    39 |     8 | visible |
+| media.thumbnail          |      1 |    14 |     4 | write   |
 | media.unstage            |      1 |     8 |     3 | system  |
 | media.vector             |      1 |    13 |     5 | system  |
 | memory.decide            |      1 |    38 |    15 | write   |
@@ -150,13 +158,14 @@ optimize available
 | night.status             |      1 |     2 |     0 | system  |
 | principal.create         |      1 |     1 |     1 | write   |
 | principal.resume         |      1 |     7 |     1 | write   |
-| principal.state          |      1 |     5 |     2 | write   |
+| principal.state          |      1 |     8 |     2 | write   |
 | privacy.terms            |      1 |     2 |     0 | system  |
 | profile.seen             |      1 |     8 |     1 | system  |
 | proposal.claim           |      1 |    66 |    16 | review  |
-| proposal.orphaned        |      1 |    17 |     1 | system  |
+| proposal.orphaned        |      1 |    17 |     2 | system  |
 | proposal.settle          |      1 |     3 |     4 | system  |
 | proposal.unsettled       |      1 |     3 |     1 | system  |
+| queue.defer              |      1 |     3 |     3 | system  |
 | queue.done               |      1 |     3 |     2 | system  |
 | queue.due                |      1 |     3 |     2 | system  |
 | queue.extract_facts      |      1 |    11 |     2 | write   |
@@ -164,14 +173,16 @@ optimize available
 | queue.last               |      1 |     2 |     1 | system  |
 | queue.retry              |      1 |     3 |     3 | system  |
 | queue.sync               |      7 |    40 |    11 | write   |
-| queue.target             |      1 |    11 |     2 | system  |
+| queue.target             |      1 |    11 |     1 | system  |
 | recall.companions        |      2 |    40 |    16 | visible |
-| recall.drilldown         |      8 |    42 |    32 | visible |
+| recall.drilldown         |      9 |    42 |    32 | visible |
 | recall.frame             |      2 |    41 |    10 | visible |
-| recall.linked            |      2 |    40 |    10 | visible |
-| recall.profile           |      3 |    40 |    10 | visible |
+| recall.imprint           |      4 |    40 |    11 | visible |
+| recall.linked            |      3 |    40 |    10 | visible |
 | recall.profile_cards     |      4 |    41 |    11 | visible |
-| recall.recheck           |      8 |    41 |    28 | visible |
+| recall.profile_df        |      4 |    40 |    10 | visible |
+| recall.recheck           |      9 |    41 |    28 | visible |
+| recall.vector_scopes     |      1 |    11 |     1 | system  |
 | rerank.breaker           |      2 |     3 |     1 | system  |
 | review.edge              |      1 |    60 |    18 | review  |
 | review.edges             |      1 |    41 |    15 | review  |
@@ -209,6 +220,11 @@ optimize available
 | schema.0006.6            |      1 |     2 |     0 | system  |
 | schema.0006.7            |      1 |     1 |     0 | system  |
 | schema.0006.8            |      1 |     3 |     0 | system  |
+| schema.0007.0            |      1 |     3 |     0 | system  |
+| schema.0007.1            |      1 |     7 |     0 | system  |
+| schema.0007.2            |      1 |     7 |     0 | system  |
+| schema.0007.3            |      1 |     2 |     0 | system  |
+| schema.0007.4            |      1 |     3 |     0 | system  |
 | schema.1                 |      1 |     2 |     0 | system  |
 | schema.10                |      1 |     1 |     0 | system  |
 | schema.11                |      1 |     1 |     0 | system  |
@@ -357,7 +373,7 @@ optimize available
 | supersedes.close         |      1 |     8 |     3 | write   |
 | supersedes.link          |      1 |    38 |    10 | write   |
 | sweep.cursor             |      1 |     2 |     0 | system  |
-| sweep.next               |      1 |     8 |     3 | system  |
+| sweep.next               |      1 |     8 |     7 | system  |
 | tag.exact                |      4 |    60 |     9 | visible |
 | tag.fuzzy                |      4 |    62 |     9 | visible |
 | tags.list                |      3 |    40 |    10 | visible |
@@ -373,4 +389,7 @@ optimize available
 | usage.report             |      2 |    37 |    10 | visible |
 | usage.retrieved          |      1 |     3 |     2 | system  |
 | usage.search             |      1 |     3 |     4 | system  |
+| vector.parent            |      1 |    17 |     1 | system  |
+| vector.purge             |      1 |     9 |     1 | system  |
+| vector.skip              |      1 |    17 |     2 | system  |
 | vocab.store              |      5 |    39 |    10 | write   |

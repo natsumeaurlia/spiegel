@@ -263,7 +263,8 @@ const tools = {
       turnEnd: z.boolean().optional(),
       session: sessionConfig.optional(),
     }),
-    (api, p, a) => api.sessions.append(p, a),
+    // An MCP client acts for the token holder unattended, so auto-flushed memories wait for review even with an owner token.
+    (api, p, a) => api.sessions.append(p, { ...a, status: "proposed" }),
     "write",
   ),
 };

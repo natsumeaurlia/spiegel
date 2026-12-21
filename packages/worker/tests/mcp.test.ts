@@ -354,9 +354,9 @@ test("session tools pass their arguments on and need the matching grant", async 
       { id: "m2", role: "tool", content: "output", toolCallId: "c1" },
     ],
   };
-  expect(await text(call("append_session", append))).toContain(
-    '"arguments":{"path":"a.md"}',
-  );
+  const appended = await text(call("append_session", append));
+  expect(appended).toContain('"arguments":{"path":"a.md"}');
+  expect(appended).toContain('"status":"proposed"');
   for (const bad of [
     { sessionId: "a/b" },
     { sessionId: "x".repeat(129) },

@@ -41,6 +41,7 @@ export interface SessionAppendRequest {
   sessionId: string;
   messages: SessionMessageInput[];
   turnEnd?: boolean;
+  status?: "proposed";
   /** Applied when the request creates the session. */
   session?: SessionConfigInput;
 }
@@ -159,7 +160,7 @@ export interface SessionsApi {
   flush(
     p: Principal,
     sessionId: string,
-    opts?: { scope?: string[]; force?: boolean },
+    opts?: { scope?: string[]; force?: boolean; status?: "proposed" },
   ): Promise<SessionFlushResult>;
   remove(
     p: Principal,
@@ -633,7 +634,8 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         Array.isArray(req.messages) &&
         req.messages.length > 0 &&
         req.messages.length <= 100 &&
-        (req.turnEnd === undefined || typeof req.turnEnd === "boolean"),
+        (req.turnEnd === undefined || typeof req.turnEnd === "boolean") &&
+        (req.status === undefined || req.status === "proposed"),
     );
     const config = configOf(req.session),
       input = req.messages.map(messageOf);
@@ -754,7 +756,9 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       result.lastSeq = advanced.last_seq;
       if (advanced.document_enabled && advanced.pending_turn_ends >= 10)
         try {
-          result.retained = (await flushSession(d, p, advanced)).retained;
+          result.retained = (
+            await flushSession(d, p, advanced, false, req.status)
+          ).retained;
           result.flushed = true;
         } catch {
           /* The turns are stored; the idle flush learns from them later. */
@@ -882,10 +886,13 @@ export function sessions(d: SpiegelDeps): SessionsApi {
     },
     async flush(p, sessionId, opts = {}) {
       writer(p);
-      check(opts.force === undefined || typeof opts.force === "boolean");
+      check(
+        (opts.force === undefined || typeof opts.force === "boolean") &&
+          (opts.status === undefined || opts.status === "proposed"),
+      );
       const s = await find(p, sessionId, opts.scope);
       check(s, "FORBIDDEN");
-      return flushSession(d, p, s, opts.force);
+      return flushSession(d, p, s, opts.force, opts.status);
     },
     async remove(p, sessionId, opts = {}) {
       writer(p);

@@ -150,15 +150,8 @@ function parse(text: string) {
   valid(body);
   return body;
 }
-function base64(bytes: Uint8Array) {
-  let s = "";
-  for (let i = 0; i < bytes.length; i += 32768)
-    s += String.fromCharCode(...bytes.subarray(i, i + 32768));
-  return btoa(s);
-}
-/** The one place a form part becomes an attachment, so raw bytes can replace the base64 copy here once core accepts them. */
 const fileToAttachment = async (f: File): Promise<MediaAttachmentInput> => ({
-  dataBase64: base64(new Uint8Array(await f.arrayBuffer())),
+  bytes: new Uint8Array(await f.arrayBuffer()),
   mimeType: f.type as MediaMimeType,
 });
 const rasters = ["image/png", "image/jpeg", "image/webp", "image/gif"];

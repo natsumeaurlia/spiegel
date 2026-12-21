@@ -70,7 +70,7 @@ async function setup() {
       own: (JSON.parse(row.scope_keys) as string[]).at(-1)!,
     };
   };
-  return { send, call, token, issue, raw };
+  return { send, call, token, issue, raw, env };
 }
 const say = (id: string, role: string, content: string, extra = {}) => ({
   id,
@@ -406,4 +406,59 @@ test("agents never reach internal sessions, a shared ID needs a scope and every 
     ["sessions/secret.chat/flush", { pad: long }],
   ] as const)
     expect((await call(path, { token, json }))[0]).toBe(413);
+});
+
+test("MCP append_session auto-flushes as proposed even with an owner token", async () => {
+  const { token, raw, env } = await setup();
+  const postMcp = async (i: number) => {
+    const r = await worker.fetch(
+      new Request("https://spiegel.example.invalid/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer " + token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: i,
+          method: "tools/call",
+          params: {
+            name: "spiegel_append_session",
+            arguments: {
+              scope: "space",
+              sessionId: "mcp.auto",
+              turnEnd: true,
+              messages: [
+                say("m" + i, "user", "Deployment checklist step " + i),
+              ],
+            },
+          },
+        }),
+      }),
+      env,
+    );
+    expect(r.status).toBe(200);
+    const json = (await r.json()) as {
+      result: { content: { text: string }[] };
+    };
+    const body = json.result.content[0].text.match(
+      /<memory>([\s\S]*)<\/memory>/,
+    )![1];
+    return JSON.parse(body) as {
+      flushed: boolean;
+      retained: number;
+    };
+  };
+  let last = { flushed: false, retained: 0 };
+  for (let i = 1; i <= 10; i++) last = await postMcp(i);
+  expect(last.flushed).toBe(true);
+  expect(last.retained).toBeGreaterThan(0);
+  const rows = raw
+    .query<{ status: string }, []>(
+      "SELECT status FROM sp_memories WHERE source_ref='session:mcp.auto'",
+    )
+    .all();
+  expect(rows.length).toBeGreaterThan(0);
+  expect(rows.every((x) => x.status === "proposed")).toBe(true);
+  expect(rows.some((x) => x.status === "approved")).toBe(false);
 });
