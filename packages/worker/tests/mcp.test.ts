@@ -273,7 +273,17 @@ test("every tool accepts exactly what tools/list publishes, at every depth", asy
     await mcp(api, p, { jsonrpc: "2.0", method: "tools/list" })
   ).json();
   // Every type and enum the schemas publish, with each bound and the value either side of it.
-  const pool: unknown[] = [true, false, "x", "a b", "1", "true", "open"];
+  const pool: unknown[] = [
+    true,
+    false,
+    "x",
+    "a b",
+    ".",
+    "..",
+    "1",
+    "true",
+    "open",
+  ];
   pool.push("named", "fact", "viewed", "exact", "user", "tool", "scan");
   pool.push(0, 1, 2, 3, 4, 5, 6, 20, 21, 50, 51, 100, 101, 200, 201);
   pool.push(499, 500, 4000, 4001, 32000, 32001, 36500, 36501);
@@ -358,6 +368,8 @@ test("session tools pass their arguments on and need the matching grant", async 
   expect(appended).toContain('"arguments":{"path":"a.md"}');
   expect(appended).toContain('"status":"proposed"');
   for (const bad of [
+    { sessionId: "." },
+    { sessionId: ".." },
     { sessionId: "a/b" },
     { sessionId: "x".repeat(129) },
     { messages: [{ id: "m1", role: "robot" }] },

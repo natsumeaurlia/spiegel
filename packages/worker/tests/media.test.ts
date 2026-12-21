@@ -151,7 +151,8 @@ async function setup() {
 const form = (payload: object | null, files: [string, Blob][]) => {
   const f = new FormData();
   if (payload) f.set("payload", JSON.stringify(payload));
-  for (const [name, blob] of files) f.append(name, blob, "photo");
+  for (const [name, blob] of files)
+    f.append(name, blob, blob instanceof File ? blob.name : "photo");
   return f;
 };
 type Asset = { id: number; memory_id: number; status: string; r2_key: string };
@@ -277,18 +278,33 @@ test("uploads refuse anything but up to four rasters of at most 5 MB", async () 
   const raster = new Blob([png], { type: "image/png" });
   const big = new Uint8Array(5242881);
   big.set(png);
-  for (const files of [
-    [["image", new Blob(["<svg onload='x'/>"], { type: "image/svg+xml" })]],
-    [["file", new Blob(["<html>"], { type: "text/html" })]],
-    Array(5).fill(["image", raster]),
-    [["image", new Blob([big], { type: "image/png" })]],
-    [["image", new Blob(["<svg/>"], { type: "image/png" })]],
-  ] as [string, Blob][][]) {
+  for (const [files, status, code] of [
+    [
+      [["image", new Blob(["<svg onload='x'/>"], { type: "image/svg+xml" })]],
+      415,
+      "UNSUPPORTED",
+    ],
+    [
+      [["file", new Blob(["<html>"], { type: "text/html" })]],
+      415,
+      "UNSUPPORTED",
+    ],
+    [Array(5).fill(["image", raster]), 400, "INVALID_INPUT"],
+    [[["image", new Blob([big], { type: "image/png" })]], 413, "TOO_LARGE"],
+    [
+      [["image", new File(["<svg/>"], "photo.png", { type: "image/png" })]],
+      400,
+      "INVALID_INPUT",
+    ],
+  ] as [[string, Blob][], number, string][]) {
     const res = await send("/api/retain/media", {
       token,
       body: form({ scope: "space", body: "x" }, files),
     });
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(status);
+    expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
+      code,
+    );
   }
   const text = new FormData();
   text.set("image", "https://example.com/a.png");
@@ -319,6 +335,13 @@ test("uploads refuse anything but up to four rasters of at most 5 MB", async () 
     ).status,
   ).toBe(415);
   expect(r2.size).toBe(0);
+  // Content-Type media types are matched case-insensitively per RFC 9110.
+  const upper = await send("/api/retain", {
+    token,
+    headers: { "Content-Type": "APPLICATION/JSON; charset=utf-8" },
+    body: JSON.stringify({ scope: "space", body: "Uppercase header" }),
+  });
+  expect(upper.status).toBe(200);
 });
 
 test("the 256 KB limit stays on every other route while media takes up to 8 MB", async () => {

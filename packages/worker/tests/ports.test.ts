@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { calibrationKey, defaults } from "@natsumeaurlia/spiegel-core";
-import { service, type Env } from "../src/ports";
+import { mrlSlice, service, type Env } from "../src/ports";
 const env = (extra: Partial<Env> = {}) =>
   ({
     DB: {} as Env["DB"],
@@ -442,4 +442,77 @@ test("R2 keeps image bytes with their type and returns them as written", async (
     contentType: "image/png",
   });
   expect(await blobs!.getBytes!("media/space/missing")).toBeNull();
+});
+test("mrlSlice rejects all-zero vectors at full and reduced dims and vectors validates dims, index and array shape", async () => {
+  expect(() => mrlSlice(Array(768).fill(0), 768)).toThrow("INVALID_INPUT");
+  expect(() => mrlSlice(Array(768).fill(0), 256)).toThrow("INVALID_INPUT");
+  expect([...mrlSlice([3, 4], 2)]).toEqual([3, 4]);
+  const sliced = mrlSlice([3, 4, 0, 0], 2);
+  expect(sliced.length).toBe(2);
+  expect(sliced[0]).toBeCloseTo(0.6, 5);
+  expect(sliced[1]).toBeCloseTo(0.8, 5);
+
+  let reply: unknown;
+  const { embedder } = service(
+    env({
+      SPIEGEL_EMBEDDING_DIMS: "256",
+      AI: {
+        async run() {
+          return reply;
+        },
+      },
+    }),
+  ).deps;
+  // Accepts non-768d models when embedding length >= dims (both exact 256d and 512d sliced to 256d).
+  reply = {
+    data: [
+      { index: 1, embedding: Array(512).fill(0.5) },
+      { index: 0, embedding: Array(256).fill(0.25) },
+    ],
+  };
+  const ok = await embedder!.embed(["first", "second"], "document");
+  expect(ok.map((v) => v.length)).toEqual([256, 256]);
+  expect(ok[0]![0]).toBeCloseTo(0.25, 5);
+  expect(Math.hypot(...ok[1]!)).toBeCloseTo(1, 5);
+
+  const vec = (n = 256, fill = 0.5) => Array(n).fill(fill);
+  for (const bad of [
+    {
+      data: [
+        { index: 0, embedding: vec(255) },
+        { index: 1, embedding: vec(256) },
+      ],
+    },
+    {
+      data: [
+        { index: 0, embedding: vec(256, 0) },
+        { index: 1, embedding: vec(256) },
+      ],
+    },
+    {
+      data: [
+        { index: 0, embedding: vec(256) },
+        { index: 0, embedding: vec(256) },
+      ],
+    },
+    {
+      data: [
+        { index: 1, embedding: vec(256) },
+        { index: 2, embedding: vec(256) },
+      ],
+    },
+    {
+      data: [
+        { index: 0, embedding: "bad" },
+        { index: 1, embedding: vec(256) },
+      ],
+    },
+    { data: [null, { index: 1, embedding: vec(256) }] },
+    null,
+  ]) {
+    reply = bad;
+    await expect(embedder!.embed(["a", "b"], "query")).rejects.toThrow(
+      "INVALID_INPUT",
+    );
+  }
 });

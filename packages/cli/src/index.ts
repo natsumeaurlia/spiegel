@@ -142,13 +142,17 @@ export async function main(args: string[]) {
       },
       body: form ? body : body ? JSON.stringify(body) : undefined,
     });
-    if (!r.ok)
-      throw Error(
-        "Request failed (" +
-          r.status +
-          ") " +
-          ((await r.json()) as { error?: { code: string } }).error?.code,
-      );
+    if (!r.ok) {
+      let detail = "HTTP " + r.status;
+      try {
+        const code = ((await r.json()) as { error?: { code?: string } }).error
+          ?.code;
+        if (code) detail = code;
+      } catch {
+        // Non-JSON error body (e.g. proxy/edge HTML or empty response).
+      }
+      throw Error("Request failed (" + r.status + ") " + detail);
+    }
     return r;
   }
   const call = async <T = unknown>(path: string, body?: unknown) =>
@@ -188,6 +192,8 @@ export async function main(args: string[]) {
   // A session ID becomes the source reference of what it teaches, so one that names a person never leaves the machine.
   const session = (id?: string) => {
     if (!id) throw Error("Give a session ID");
+    if (id === "." || id === ".." || !/^[a-zA-Z0-9._:@-]{1,128}$/.test(id))
+      throw Error("Invalid session ID");
     if (redactSourceRef("session:" + id, terms).state !== "clean")
       throw Error("Local privacy hold");
     return id;
@@ -211,15 +217,18 @@ export async function main(args: string[]) {
           path() +
             query({ scope: v.scope, afterSeq: v["after-seq"], limit: v.limit }),
         );
-      case "search":
+      case "search": {
+        const text = [id, ...words].filter(Boolean).join(" ").trim();
+        if (!text) throw Error("Give a search query");
         return call("sessions/search", {
-          query: scrub([id, ...words].join(" ")),
+          query: scrub(text),
           scope,
-          sessionId: v.session && session(v.session),
+          sessionId: v.session !== undefined ? session(v.session) : undefined,
           role: v.role,
           limit: count("limit"),
           contextTurns: count("context-turns"),
         });
+      }
       case "append":
         if (!v.scope || !v.role || !v.id || v.content === undefined)
           throw Error("--scope, --role, --id and --content are required");

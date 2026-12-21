@@ -90,7 +90,7 @@ const cookie = {
   sameSite: "Strict",
 } as const;
 const id = z.coerce.number().pipe(z.int().positive());
-const sid = z.string().regex(/^[a-zA-Z0-9._:@-]{1,128}$/);
+const sid = z.string().regex(/^(?!\.{1,2}$)[a-zA-Z0-9._:@-]{1,128}$/);
 const term = z.string().max(64).trim().min(1);
 // Same limits as the privacy policy reads: 4096 terms of up to 64 characters.
 const terms = z
@@ -125,7 +125,7 @@ function valid(value: unknown, depth = 0) {
   }
 }
 const type = (c: C) =>
-  c.req.header("content-type")?.split(";")[0]?.trim() ?? "";
+  c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
 const lines = (c: C) =>
   c.req.path === "/api/import" &&
   ["application/x-ndjson", "application/jsonl"].includes(type(c));
@@ -152,7 +152,7 @@ function parse(text: string) {
 }
 const fileToAttachment = async (f: File): Promise<MediaAttachmentInput> => ({
   bytes: new Uint8Array(await f.arrayBuffer()),
-  mimeType: f.type as MediaMimeType,
+  mimeType: f.type.toLowerCase() as MediaMimeType,
 });
 const rasters = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 /** A form carries a `payload` JSON field and up to four `image` or `file` parts, each a raster of at most 5 MB. */
@@ -166,17 +166,13 @@ async function upload(c: C) {
   }
   const payload = form.get("payload"),
     files = [...form.getAll("image"), ...form.getAll("file")];
-  check(
-    (payload === null || typeof payload === "string") &&
-      files.length <= 4 &&
-      files.every(
-        (f) =>
-          typeof f !== "string" &&
-          rasters.includes(f.type) &&
-          f.size > 0 &&
-          f.size <= 5242880,
-      ),
-  );
+  check((payload === null || typeof payload === "string") && files.length <= 4);
+  for (const f of files) {
+    check(typeof f !== "string");
+    check(rasters.includes(f.type.toLowerCase()), "UNSUPPORTED");
+    check(f.size <= 5242880, "TOO_LARGE");
+    check(f.size > 0);
+  }
   const body = payload ? parse(payload) : {};
   check(body.media === undefined || Array.isArray(body.media));
   const media = await Promise.all((files as File[]).map(fileToAttachment));
@@ -425,7 +421,10 @@ app.get(
 // Before the :sessionId routes, so "search" is never read as a session ID.
 app.post(
   "/api/sessions/search",
-  json((api, p, b) => api.sessions.search(p, b)),
+  json((api, p, b) => {
+    if (b?.sessionId !== undefined) sid.parse(b.sessionId);
+    return api.sessions.search(p, b);
+  }),
 );
 app.post(
   "/api/sessions/:sessionId/append",
