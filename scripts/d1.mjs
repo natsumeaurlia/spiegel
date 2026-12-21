@@ -1,7 +1,10 @@
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
-import { initialSchema } from "../packages/core/src/migration.ts";
+import {
+  initialSchema,
+  hardeningSchema,
+} from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
 const mf = new Miniflare(
@@ -16,12 +19,17 @@ try {
   const db = d1(await mf.getD1Database("DB"));
   await ensureSchema(db);
   await ensureSchema(db);
+  const file = (name) =>
+    readFileSync("packages/core/migrations/" + name, "utf8")
+      .replace(/^--.*$/gm, "")
+      .replace(/\s/g, "");
   assert.equal(
     initialSchema.join("").replace(/\s/g, ""),
-    readFileSync("packages/core/migrations/0001_init.sql", "utf8").replace(
-      /\s/g,
-      "",
-    ),
+    file("0001_init.sql"),
+  );
+  assert.equal(
+    hardeningSchema.join("").replace(/\s/g, ""),
+    file("0002_hardening.sql"),
   );
   await assert.rejects(
     db.all("SELECT " + Array(120).fill("1").join("+")),
@@ -60,6 +68,15 @@ try {
     plan.map((x) => x.detail),
   );
   if (process.argv[2]) {
+    // Each watched statement must reach its main table through an index, never a full scan.
+    const watched = {
+      "graph.G1": "SEARCH em",
+      "graph.G2": "SEARCH x",
+      "digest.stale": "SEARCH b",
+      "sweep.next": "SEARCH g",
+      "proposal.orphaned": "SEARCH q",
+      "budget.expire": "SEARCH sp_auth_failures",
+    };
     const checked = new Set();
     for (const [sql, { name }] of JSON.parse(
       readFileSync(process.argv[2], "utf8"),
@@ -69,20 +86,25 @@ try {
       const real = await db.all("EXPLAIN QUERY PLAN " + sql, binds);
       const steps = real
         .map((x) => x.detail)
-        .filter((x) => /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|n) /.test(x));
+        .filter((x) =>
+          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|n|b|g|q|sp_auth_failures) /.test(
+            x,
+          ),
+        );
       assert(
-        !steps.some((x) => /^SCAN (?:m|ma|mb|em|e|x|n) /.test(x)),
+        !steps.some((x) =>
+          /^SCAN (?:m|ma|mb|em|e|x|n|b|g|q|sp_auth_failures)\b/.test(x),
+        ),
         name + JSON.stringify(steps),
       );
       assert(
-        steps.some((x) =>
-          x.includes(name === "graph.G1" ? "SEARCH em" : "SEARCH x"),
-        ),
+        steps.some((x) => x.startsWith(watched[name])),
+        name + JSON.stringify(steps),
       );
       console.log(name, steps.join(" -> "));
       checked.add(name);
     }
-    assert.equal(checked.size, 2);
+    assert.equal(checked.size, Object.keys(watched).length);
   }
   try {
     await db.all("PRAGMA optimize");

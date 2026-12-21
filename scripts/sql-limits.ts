@@ -50,7 +50,9 @@ try {
     "leg.dense",
   ])
     if (!names.has(n)) throw Error("Missing statement " + n);
-  const ddl = readFileSync("packages/core/migrations/0001_init.sql", "utf8");
+  const ddl = ["0001_init.sql", "0002_hardening.sql"]
+    .map((f) => readFileSync("packages/core/migrations/" + f, "utf8"))
+    .join("\n");
   const limits =
     ".bail on\n.limit expr_depth 70\n.limit variable_number 100\n.limit compound_select 5\n";
   const explain = [...records.keys()]
@@ -84,7 +86,16 @@ try {
   writeFileSync(
     plans,
     JSON.stringify(
-      [...records].filter(([, x]) => ["graph.G1", "graph.G2"].includes(x.name)),
+      [...records].filter(([, x]) =>
+        [
+          "graph.G1",
+          "graph.G2",
+          "digest.stale",
+          "sweep.next",
+          "proposal.orphaned",
+          "budget.expire",
+        ].includes(x.name),
+      ),
     ),
   );
   const probe = run([
@@ -121,13 +132,20 @@ ${probe}
         `| ${k} | ${v.count} | ${v.depth} | ${v.vars} | ${v.access} |`,
     )
     .join("\n");
-  mkdirSync("docs", { recursive: true });
-  writeFileSync(
-    "docs/sql-limits.md",
-    header.replaceAll("\\" + String.fromCharCode(96), String.fromCharCode(96)) +
-      table +
-      "\n",
-  );
+  // The tracked report changes only on request, and goes through the formatter like any other file.
+  if (process.argv.includes("--write")) {
+    mkdirSync("docs", { recursive: true });
+    writeFileSync(
+      "docs/sql-limits.md",
+      header.replaceAll(
+        "\\" + String.fromCharCode(96),
+        String.fromCharCode(96),
+      ) +
+        table +
+        "\n",
+    );
+    run(["bun", "fmt", "docs/sql-limits.md"]);
+  }
   console.log({
     statements: rows.length,
     groups: groups.size,
