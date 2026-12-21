@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 304 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 66 and the largest parameter count was 42. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 305 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 66 and the largest parameter count was 42. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -27,7 +27,7 @@ optimize available
 | ------------------ | -----: | ----: | ----: | ------- |
 | admin.backfill     |      1 |    38 |     9 | visible |
 | admin.overview     |      1 |    36 |     7 | review  |
-| admin.settings     |      3 |     3 |    13 | system  |
+| admin.settings     |      4 |     3 |    13 | system  |
 | admin.state        |      1 |     2 |     0 | system  |
 | agent.create       |      1 |     1 |     1 | system  |
 | agent.scope        |      1 |     1 |     2 | system  |

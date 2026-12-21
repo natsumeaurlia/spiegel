@@ -41,20 +41,20 @@ To recompute the reranker calibration from a development run:
 benchmarks/amb/calibrate.py TAG
 ```
 
-Copy the printed values into `defaults.calibration` in `packages/core/src/settings.ts`.
+It fits the reranker's probability scale (`shift`, `temp`) on the memory benchmarks and writes `benchmarks/calibration/bge-reranker-base.json`. Copy the printed values into `defaults.calibration` in `packages/core/src/settings.ts`.
 
 ## Current development results
 
-Measured on the final configuration of the latest tuning round with `--rerank on`. The stored default for a new deployment is `rerank_mode` off; with reranking off the weak-rule margin does not apply (PrecisionMemBench text-only was 30 of 77 before the margin existed, and is 33 with `auto`). See `benchmarks/TUNING.md` for every iteration, rejected experiment and the paired bootstrap.
+Measured on the final configuration of the latest tuning round with `--rerank on`. With `--rerank auto` the results are the same within one LoCoMo question, because auto mode reranks whenever a close call or a dense, joint or graph admission needs the reranker. The stored default for a new deployment is `rerank_mode` off; without the reranker PrecisionMemBench text-only is 31 of 77 and LoCoMo R@10 0.861. See `benchmarks/TUNING.md` for every iteration, rejected experiment and the paired bootstrap.
 
-| Suite                      | Result                           |
-| -------------------------- | -------------------------------- |
-| PrecisionMemBench text     | 53 of 77, empty error 0.48       |
-| PrecisionMemBench struct   | 53 of 77, empty error 0.04       |
-| LoCoMo                     | R@5 0.825, R@10 0.856, MRR 0.789 |
-| LongMemEval                | R@5 0.953, R@10 0.963, MRR 0.928 |
-| funes-memory               | found@8 0.458                    |
-| swe-chat-zh                | found@8 0.667                    |
-| Scale ladder, 35 to 25,008 | correct 0.688 to 0.104           |
+| Suite                      | Result                                             |
+| -------------------------- | -------------------------------------------------- |
+| PrecisionMemBench text     | 53 of 77, empty error 0.44                         |
+| PrecisionMemBench struct   | 53 of 77, empty error 0.04                         |
+| LoCoMo                     | R@5 0.848, R@10 0.894, MRR 0.813                   |
+| LongMemEval                | R@5 0.963, R@10 0.973, MRR 0.965                   |
+| funes-memory               | found@8 0.625                                      |
+| swe-chat-zh                | found@8 0.700                                      |
+| Scale ladder, 35 to 25,008 | text-only correct 0.688 to 0.104, structured 0.688 |
 
 These are development numbers. They guide tuning and are not a claim about held-out performance.

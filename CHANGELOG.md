@@ -22,3 +22,8 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 - When reranking runs, candidates admitted only by dense, joint or graph evidence must have a reranker logit within the calibrated margin of the best one.
 - A query that is a single exact identifier returns the memories that contain it, even in a small corpus.
 - A hard time window that matches nothing is retried as a ranking hint.
+- Reranked results are ordered by a calibrated probability of relevance mixed with the fused score, instead of a rank-percentile multiplier.
+- Once a question has an admitted answer, reranked candidates within the calibrated band of the best logit are admitted too.
+- When no dense hit stands out, the top dense hits also seed the graph walk.
+- Every chunk of a source stays a candidate before reranking; the per-source cap (`select.perSource`) is removed.
+- Automatic reranking also runs when a candidate is admitted only by dense, joint or graph evidence.
