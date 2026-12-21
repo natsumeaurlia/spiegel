@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 621 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 634 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,7 +41,7 @@ vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 621
+checked_shapes 634
 A15 sweep_boundaries rows_read bounded passed
 optimize available
 ```
@@ -154,7 +154,7 @@ optimize available
 | memory.finish                 |      1 |     4 |     2 | write   |
 | memory.forget                 |      2 |    35 |     8 | write   |
 | memory.insert                 |      8 |    23 |    47 | write   |
-| memory.list                   |      4 |    36 |     9 | visible |
+| memory.list                   |      5 |    36 |     9 | visible |
 | memory.listed                 |      1 |    35 |     8 | visible |
 | memory.manage                 |      3 |    35 |     8 | review  |
 | memory.receipt                |      4 |    19 |    13 | write   |
@@ -173,8 +173,15 @@ optimize available
 | night.scopes                  |      1 |     3 |     2 | system  |
 | night.status                  |      1 |     2 |     0 | system  |
 | principal.create              |      1 |     1 |     1 | write   |
+| principal.create_agent        |      1 |     1 |     1 | write   |
+| principal.find                |      1 |     2 |     1 | system  |
+| principal.has_observed        |      1 |     3 |     1 | system  |
+| principal.list                |      1 |     2 |     0 | system  |
+| principal.proposed            |      1 |     3 |     0 | system  |
 | principal.resume              |      1 |     7 |     1 | write   |
 | principal.state               |      1 |    21 |     2 | write   |
+| principal.tokens              |      1 |     2 |     0 | system  |
+| principal.unconfirmed         |      1 |     3 |     0 | system  |
 | privacy.terms                 |      1 |     2 |     0 | system  |
 | profile.seen                  |      1 |     8 |     1 | system  |
 | proposal.claim                |      1 |    63 |    16 | review  |
@@ -466,3 +473,8 @@ optimize available
 | vector.purge                  |      1 |    21 |     1 | system  |
 | vector.skip                   |      1 |    21 |     2 | system  |
 | vocab.store                   |      5 |    37 |    10 | write   |
+| writes.closed_by_these        |      1 |     5 |     1 | system  |
+| writes.closed_preview         |      1 |    16 |     4 | system  |
+| writes.count                  |      1 |     6 |     4 | system  |
+| writes.kept_confirmed         |      1 |     6 |     4 | system  |
+| writes.revoke                 |      1 |    21 |    10 | write   |

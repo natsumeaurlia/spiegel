@@ -25,6 +25,7 @@ import {
   type SourceChange,
   type MemoryKind,
   type MemoryStatus,
+  type Authority,
   type MediaAttachmentInput,
   type MediaMimeType,
   type Principal,
@@ -142,6 +143,8 @@ const rows = z
         scope: z.string(),
         body: z.string(),
         internal: z.boolean().optional(),
+        authority: z.enum(["stated", "candidate", "observed"]).optional(),
+        proposedBy: z.string().max(128).nullable().optional(),
       })
       .refine(
         (r) => r.internal === undefined || r.internal === internal(r.scope),
@@ -504,6 +507,7 @@ app.get(
       ...page(c),
       kind: c.req.query("kind") as MemoryKind | undefined,
       status: c.req.query("status") as MemoryStatus | undefined,
+      authority: c.req.query("authority") as Authority | undefined,
     }),
   ),
 );
@@ -685,6 +689,26 @@ app.get(
     ),
   ),
 );
+app.get(
+  "/api/principals",
+  owner((api, p) => api.admin.principals(p)),
+);
+app.post(
+  "/api/principals/:ref/suspend",
+  owner((api, p, _, c) =>
+    api.admin.principalState(p, c.req.param("ref") ?? "", "suspend"),
+  ),
+);
+app.post(
+  "/api/principals/:ref/resume",
+  owner((api, p, _, c) =>
+    api.admin.principalState(p, c.req.param("ref") ?? "", "resume"),
+  ),
+);
+app.post(
+  "/api/revoke",
+  owner((api, p, b) => api.admin.revokeWrites(p, b)),
+);
 app.post(
   "/api/tokens",
   owner((_, p, b, c) => issue(c.var.db, p, b)),
@@ -744,6 +768,8 @@ app.get("/api/export", async (c) => {
             lifecycle:
               m.lifecycle === "superseded" ? "historical" : m.lifecycle,
             internal: m.is_internal,
+            authority: m.authority,
+            proposedBy: m.proposed_by ?? undefined,
             // The source keeps its visibility key, so an import stays as narrow as the original.
             source: s && {
               ref: s.source_ref,
@@ -772,8 +798,10 @@ app.post(
     const list = rows.parse(b);
     const results = [];
     try {
-      for (const { internal: _flag, ...i } of list)
-        results.push(await api.retain(p, i));
+      for (const { internal: _flag, authority, proposedBy, ...i } of list)
+        results.push(
+          await api.admin.importMemory(p, i, { authority, proposedBy }),
+        );
     } finally {
       await write(c.var.db, audit(p.ref, "import", results.length));
     }

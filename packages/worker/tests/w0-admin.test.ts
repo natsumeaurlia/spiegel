@@ -1,0 +1,248 @@
+import { Database } from "bun:sqlite";
+import { test, expect, mock } from "bun:test";
+import type { SqlValue } from "@natsumeaurlia/spiegel-core";
+import { sqlite } from "../../core/src/drivers/sqlite";
+import type { Env } from "../src/ports";
+
+mock.module("cloudflare:workers", () => ({ WorkerEntrypoint: class {} }));
+const { default: worker } = await import("../src/index");
+
+function makeInstance() {
+  const raw = new Database(":memory:"),
+    db = sqlite(raw);
+  const meta = (changes = 0, last_row_id = 0) => ({ changes, last_row_id });
+  const prepare = (sql: string, binds: SqlValue[] = []) => ({
+    sql,
+    binds,
+    bind: (...v: SqlValue[]) => prepare(sql, v),
+    all: async () => ({ results: await db.all(sql, binds), meta: meta() }),
+    run: async () => {
+      const r = await db.run(sql, binds);
+      return { results: [], meta: meta(r.changes, r.lastRowId) };
+    },
+  });
+  const env = {
+    DB: {
+      prepare,
+      async batch(list: ReturnType<typeof prepare>[]) {
+        return (await db.batch(list.map((x) => ({ name: "", ...x })))).map(
+          (r) => ({ results: r.rows, meta: meta(r.changes, r.lastRowId) }),
+        );
+      },
+    } as unknown as Env["DB"],
+    ASSETS: { fetch: async () => new Response("asset") },
+    SETUP_TOKEN: "s".repeat(32),
+  } as Env;
+  const req = (
+    path: string,
+    token?: string,
+    method = "GET",
+    body?: string | object,
+    contentType = "application/json",
+  ) =>
+    worker.fetch(
+      new Request("https://spiegel.example.invalid" + path, {
+        method,
+        headers: {
+          ...(token ? { Authorization: "Bearer " + token } : {}),
+          ...(body !== undefined ? { "Content-Type": contentType } : {}),
+        },
+        body:
+          body === undefined
+            ? undefined
+            : typeof body === "string"
+              ? body
+              : JSON.stringify(body),
+      }),
+      env,
+    );
+  return { raw, req };
+}
+
+test("HTTP principals, revoke, authority filter, and export/import preserve observed authority", async () => {
+  const a = makeInstance();
+  const ownerA = (
+    (await (
+      await a.req("/api/setup", undefined, "POST", {
+        setup_token: "s".repeat(32),
+      })
+    ).json()) as any
+  ).token as string;
+  await a.req("/api/settings", ownerA, "PATCH", {
+    auto_approve_agent_writes: true,
+  });
+  const agentA = (
+    (await (
+      await a.req("/api/tokens", ownerA, "POST", {
+        label: "worker-bot",
+        grants: ["read", "write"],
+        scopeKeys: ["space"],
+      })
+    ).json()) as any
+  ).token as string;
+
+  // Agent creates 2 unconfirmed observations; owner confirms 1 and creates 1 rule.
+  const r1 = (await (
+    await a.req("/api/retain", agentA, "POST", {
+      scope: "space",
+      kind: "observation",
+      body: "Dock 4 handles freight arrivals",
+    })
+  ).json()) as any;
+  const r2 = (await (
+    await a.req("/api/retain", agentA, "POST", {
+      scope: "space",
+      kind: "fact",
+      body: "Dock 5 uses crane bravo",
+    })
+  ).json()) as any;
+  await a.req("/api/memories/" + r2.memories[0].id, ownerA, "PATCH", {
+    action: "approve",
+  });
+  await a.req("/api/retain", ownerA, "POST", {
+    scope: "space",
+    kind: "rule",
+    body: "Always verify dock manifest before unloading",
+  });
+
+  // Authority filter returns only unconfirmed r1.
+  const obsRes = (await (
+    await a.req("/api/memories?authority=observed", ownerA)
+  ).json()) as any;
+  expect(obsRes.items.map((x: any) => x.id)).toEqual([r1.memories[0].id]);
+
+  // GET /api/principals lists agent with label and counts; agent gets 403.
+  expect((await a.req("/api/principals", agentA)).status).toBe(403);
+  const plistRes = (await (
+    await a.req("/api/principals", ownerA)
+  ).json()) as any[];
+  const botEntry = plistRes.find((x) => x.label === "worker-bot");
+  expect(botEntry).toMatchObject({
+    kind: "agent",
+    state: "active",
+    unconfirmed_count: 1,
+  });
+
+  // Suspend/resume error codes.
+  expect(
+    (await a.req("/api/principals/owner/suspend", ownerA, "POST", {})).status,
+  ).toBe(403);
+  expect(
+    (await a.req("/api/principals/token:unknown/suspend", ownerA, "POST", {}))
+      .status,
+  ).toBe(404);
+  expect(
+    (
+      await a.req(
+        "/api/principals/" + encodeURIComponent(botEntry.ref) + "/suspend",
+        agentA,
+        "POST",
+        {},
+      )
+    ).status,
+  ).toBe(403);
+
+  // Export NDJSON includes authority and proposedBy.
+  const ndjson = await (await a.req("/api/export", ownerA)).text();
+  const parsedRows = ndjson
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const exportedObs = parsedRows.find((x) => x.body.includes("Dock 4"));
+  expect(exportedObs.authority).toBe("observed");
+  expect(exportedObs.proposedBy).toBe(botEntry.ref);
+
+  // Import into a fresh instance preserves observed authority and writer ref.
+  const b = makeInstance();
+  const ownerB = (
+    (await (
+      await b.req("/api/setup", undefined, "POST", {
+        setup_token: "s".repeat(32),
+      })
+    ).json()) as any
+  ).token as string;
+  const impRes = await b.req(
+    "/api/import",
+    ownerB,
+    "POST",
+    ndjson,
+    "application/x-ndjson",
+  );
+  expect(impRes.status).toBe(200);
+  const obsB = (await (
+    await b.req("/api/memories?authority=observed", ownerB)
+  ).json()) as any;
+  expect(obsB.items.length).toBe(1);
+  expect(obsB.items[0].proposed_by).toBe(botEntry.ref);
+  // Make the imported observed row a rule directly in SQL to verify brief exclusion.
+  b.raw.run("UPDATE sp_memories SET kind='rule' WHERE id=?", [
+    obsB.items[0].id,
+  ]);
+  b.raw.run("UPDATE sp_settings SET brief_epoch_at=9999999999999 WHERE id=1");
+  const briefB = (await (
+    await b.req("/api/brief", ownerB, "POST", {})
+  ).json()) as any;
+  expect(briefB.text).not.toContain("Dock 4");
+  expect(briefB.text).toContain("manifest");
+
+  // Suspending imported writer on instance B hides the imported row.
+  const susRes = await b.req(
+    "/api/principals/" + encodeURIComponent(botEntry.ref) + "/suspend",
+    ownerB,
+    "POST",
+    {},
+  );
+  expect(susRes.status).toBe(200);
+  expect(
+    (
+      await (
+        await b.req("/api/recall", ownerB, "POST", {
+          query: "freight arrivals",
+        })
+      ).json()
+    ).memories.length,
+  ).toBe(0);
+
+  // Revoke checks: 403 for agent, dry_run default, 409 mismatch, execute revokes only observed.
+  expect(
+    (await a.req("/api/revoke", agentA, "POST", { proposed_by: botEntry.ref }))
+      .status,
+  ).toBe(403);
+  const dry = (await (
+    await a.req("/api/revoke", ownerA, "POST", { proposed_by: botEntry.ref })
+  ).json()) as any;
+  expect(dry).toMatchObject({
+    dry_run: true,
+    matched: 1,
+    revoked: 0,
+    kept_confirmed: 1,
+  });
+  expect(
+    (
+      await a.req("/api/revoke", ownerA, "POST", {
+        proposed_by: botEntry.ref,
+        dry_run: false,
+        expected: 99,
+      })
+    ).status,
+  ).toBe(409);
+  const exec = (await (
+    await a.req("/api/revoke", ownerA, "POST", {
+      proposed_by: botEntry.ref,
+      dry_run: false,
+      expected: 1,
+    })
+  ).json()) as any;
+  expect(exec).toMatchObject({
+    dry_run: false,
+    matched: 1,
+    revoked: 1,
+    remaining: 0,
+    kept_confirmed: 1,
+  });
+  expect(
+    a.raw
+      .query("SELECT action FROM sp_audit_log WHERE action='writes.revoke'")
+      .all().length,
+  ).toBe(1);
+});

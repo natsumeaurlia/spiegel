@@ -1412,11 +1412,14 @@ function Preferences({ reload }: Props) {
             </label>
           </div>
           <p>
-            Applies to clean or redacted MCP retain/append_session, agent
-            retain, session flushes and distill. Privacy holds (held), prompt
-            injection detections and derived cards still require review.
-            Toggling this setting does not rotate consent or remove external
-            copies.
+            Applies only to clean or redacted descriptive kinds (observation,
+            fact, handoff) from MCP retain/append_session, agent retain, session
+            flushes and distill, stored as unconfirmed (observed). Normative
+            kinds, privacy holds (held), prompt injection detections and derived
+            cards still require review. Toggling this flag does not rotate
+            consent or remove external copies. Revoking a token only blocks
+            future API calls; suspending a principal hides its unconfirmed
+            memories.
           </p>
           <div class="row">
             {limits.map((k) => (

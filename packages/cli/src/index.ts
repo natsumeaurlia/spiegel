@@ -15,7 +15,7 @@ const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|reflect|brief|dream|health|sync|sessions|deploy [--free] [--url URL] [--json]\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+  "spiegel retain|recall|reflect|brief|dream|health|sync|principals|revoke|sessions|deploy [--free] [--url URL] [--json]\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
 /** The raster type named by the leading bytes, which the server checks again. */
 function rasterType(b: Uint8Array): MediaMimeType | undefined {
   const head = Buffer.from(b.subarray(0, 12)).toString("latin1");
@@ -90,6 +90,12 @@ export async function main(args: string[]) {
       "turn-end": flag,
       "search-only": flag,
       chunking: string,
+      by: string,
+      since: string,
+      until: string,
+      expected: string,
+      execute: flag,
+      "write-status": string,
     },
   });
   if (v.help || !cmd) {
@@ -166,6 +172,22 @@ export async function main(args: string[]) {
     if (r.state === "held") throw Error("Local privacy hold");
     return r.text;
   };
+  function cleanRow(i: RetainInput): RetainInput {
+    if (!i.scope || !(i.body.trim() || i.media?.length))
+      throw Error("Body and --scope are required");
+    const ref = i.source && redactSourceRef(i.source.ref, terms);
+    if (ref?.state === "held") throw Error("Local privacy hold");
+    const source = i.source && { ...i.source, ref: ref!.text };
+    return {
+      ...i,
+      body: scrub(i.body),
+      title: i.title ? scrub(i.title) : undefined,
+      canonicalName: i.canonicalName ? scrub(i.canonicalName) : undefined,
+      tags: i.tags?.map(scrub),
+      aliases: i.aliases?.map(scrub),
+      source,
+    };
+  }
   async function retain(i: RetainInput, images: Blob[] = []) {
     if (!i.scope || !(i.body.trim() || i.media?.length || images.length))
       throw Error("Body and --scope are required");
@@ -330,6 +352,28 @@ export async function main(args: string[]) {
         process.exitCode = 1;
       return;
     }
+    case "principals": {
+      const [sub = "list", ref] = rest;
+      if (sub === "list") return show(await call("principals"));
+      if ((sub === "suspend" || sub === "resume") && ref)
+        return show(
+          await call("principals/" + encodeURIComponent(ref) + "/" + sub, {}),
+        );
+      throw Error(usage);
+    }
+    case "revoke": {
+      if (!v.by) throw Error("--by REF is required");
+      return show(
+        await call("revoke", {
+          proposed_by: v.by,
+          since: v.since,
+          until: v.until,
+          status: v["write-status"],
+          dry_run: !v.execute,
+          expected: v.expected !== undefined ? Number(v.expected) : undefined,
+        }),
+      );
+    }
     case "sync": {
       if ([v.export, v.import, v.run].filter(Boolean).length !== 1)
         throw Error("Choose --export, --import or --run");
@@ -338,8 +382,29 @@ export async function main(args: string[]) {
         const lines = (await readFile(v.import, "utf8"))
           .split("\n")
           .filter((x) => x.trim());
-        for (const line of lines) await retain(JSON.parse(line));
-        return show({ imported: lines.length });
+        const cleaned = lines.map((line) => {
+          const parsed = JSON.parse(line) as RetainInput & {
+            internal?: boolean;
+            authority?: string;
+            proposedBy?: string | null;
+          };
+          const row = cleanRow(parsed);
+          return {
+            ...row,
+            ...(parsed.internal !== undefined
+              ? { internal: parsed.internal }
+              : {}),
+            ...(parsed.authority !== undefined
+              ? { authority: parsed.authority }
+              : {}),
+            ...(parsed.proposedBy !== undefined
+              ? { proposedBy: parsed.proposedBy }
+              : {}),
+          };
+        });
+        for (let i = 0; i < cleaned.length; i += 100)
+          await call("import", cleaned.slice(i, i + 100));
+        return show({ imported: cleaned.length });
       }
       const file = await open(v.export!, "wx", 0o600);
       try {

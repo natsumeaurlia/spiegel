@@ -369,3 +369,186 @@ test("facts extracted from an observed parent keep its writer, hold rules for re
     proposed_by: "agent:bot",
   });
 });
+
+test("admin principals, suspend/resume imported writer, authority filter, import parity, and bulk revoke", async () => {
+  const f = await boot();
+  // Create 4 unconfirmed bot rows + 1 confirmed bot row + 1 closed target + 1 system observed row.
+  const old = await save(f, owner, "Harbor queue uses shard 1", "fact");
+  const u1 = await save(
+    f,
+    bot,
+    "Harbor cache runs on port 6379",
+    "observation",
+  );
+  const u2 = await save(f, bot, "Harbor worker polls every 5s", "fact");
+  const u3 = await save(
+    f,
+    bot,
+    "Harbor metrics push to region east",
+    "handoff",
+  );
+  const u4 = await save(f, bot, "Harbor trace level is warn", "observation");
+  f.raw.run(
+    "UPDATE sp_memories SET superseded_by=?, lifecycle='superseded' WHERE id=?",
+    [u1.id, old.id],
+  );
+  const conf = await save(
+    f,
+    bot,
+    "Harbor alert routes to pager",
+    "observation",
+  );
+  await f.api.decide(owner, conf.id, "approve");
+  // Insert an imported writer row with no sp_principals entry, plus a legacy system observed row.
+  await f.api.admin.importMemory(
+    owner,
+    {
+      scope: "space",
+      kind: "observation",
+      body: "Imported writer note for quay 7",
+    },
+    { authority: "observed", proposedBy: "token:legacy-imp" },
+  );
+  f.raw.run(
+    "INSERT INTO sp_memories(scope_key,kind,authority,origin,status,privacy_state,content_hash,body,source_ref,proposed_by,approved_by,created_at,updated_at) VALUES('space','observation','observed','source','approved','clean','sys-obs-1','Legacy session flush row','session:legacy','system','system',?,?)",
+    [f.now(), f.now()],
+  );
+  f.raw.run(
+    "INSERT INTO sp_memory_sources(memory_id,source_type,source_ref) SELECT id,'session','session:legacy' FROM sp_memories WHERE content_hash='sys-obs-1'",
+  );
+  // Seed a proposed row so principal.proposed aggregates non-empty data.
+  await save(f, bot, "Never skip checksum checks", "rule");
+
+  // Authority filter returns only observed rows.
+  const obsList = await f.api.list(owner, { authority: "observed", limit: 50 });
+  expect(obsList.items.length).toBe(6);
+  expect(obsList.items.every((m) => m.authority === "observed")).toBe(true);
+
+  // Principals includes imported writer and counts unconfirmed + proposed accurately.
+  const plist = await f.api.admin.principals(owner);
+  const botSummary = plist.find((x) => x.ref === "agent:bot");
+  const impSummary = plist.find((x) => x.ref === "token:legacy-imp");
+  expect(botSummary).toMatchObject({ unconfirmed_count: 4, proposed_count: 1 });
+  expect(impSummary).toMatchObject({
+    kind: "agent",
+    state: "active",
+    unconfirmed_count: 1,
+  });
+
+  // Forbidden for agent, self and owner; NOT_FOUND for unknown ref.
+  await expect(f.api.admin.principals(bot)).rejects.toThrow("FORBIDDEN");
+  await expect(
+    f.api.admin.principalState(owner, "owner", "suspend"),
+  ).rejects.toThrow("FORBIDDEN");
+  await expect(
+    f.api.admin.principalState(owner, "token:missing", "suspend"),
+  ).rejects.toThrow("NOT_FOUND");
+  await expect(
+    f.api.admin.principalState(bot, "token:legacy-imp", "suspend"),
+  ).rejects.toThrow("FORBIDDEN");
+
+  // Suspending imported writer creates an agent row and hides its observed memory.
+  expect(
+    await f.api.admin.principalState(owner, "token:legacy-imp", "suspend"),
+  ).toEqual({ ref: "token:legacy-imp", kind: "agent", state: "suspended" });
+  expect((await f.api.recall(owner, { query: "quay 7" })).memories.length).toBe(
+    0,
+  );
+  await f.api.admin.principalState(owner, "token:legacy-imp", "resume");
+  expect(
+    (await f.api.recall(owner, { query: "quay 7", abstain: "off" } as any))
+      .memories.length,
+  ).toBe(1);
+
+  // Bulk revoke dry_run reports exact counts without modifying rows.
+  const dry = await f.api.admin.revokeWrites(owner, {
+    proposed_by: "agent:bot",
+  });
+  expect(dry).toEqual({
+    dry_run: true,
+    matched: 4,
+    revoked: 0,
+    remaining: 4,
+    kept_confirmed: 1,
+    closed_by_these: 1,
+  });
+  // Expected mismatch fails with CONFLICT and changes nothing.
+  await expect(
+    f.api.admin.revokeWrites(owner, {
+      proposed_by: "agent:bot",
+      dry_run: false,
+      expected: 3,
+    }),
+  ).rejects.toThrow("CONFLICT");
+  expect(f.get(u2.id).status).toBe("approved");
+
+  // Execute revokes only 4 unconfirmed rows; confirmed row survives in recall.
+  const done = await f.api.admin.revokeWrites(owner, {
+    proposed_by: "agent:bot",
+    dry_run: false,
+    expected: 4,
+  });
+  expect(done).toEqual({
+    dry_run: false,
+    matched: 4,
+    revoked: 4,
+    remaining: 0,
+    kept_confirmed: 1,
+    closed_by_these: 1,
+  });
+  for (const id of [u1.id, u2.id, u3.id, u4.id])
+    expect(f.get(id).status).toBe("revoked");
+  expect(f.get(conf.id).status).toBe("approved");
+  expect(
+    (
+      await f.api.recall(owner, {
+        query: "pager alert routes",
+        abstain: "off",
+      } as any)
+    ).memories.map((m) => m.id),
+  ).toContain(conf.id);
+
+  // System writer can be revoked too.
+  expect(
+    await f.api.admin.revokeWrites(owner, {
+      proposed_by: "system",
+      dry_run: false,
+      expected: 1,
+    }),
+  ).toMatchObject({ revoked: 1, remaining: 0 });
+
+  // Audit entries recorded for principal state changes and bulk revocations.
+  const actions = (
+    f.raw
+      .query(
+        "SELECT action FROM sp_audit_log WHERE action IN ('principal.suspend','principal.resume','writes.revoke')",
+      )
+      .all() as { action: string }[]
+  ).map((x) => x.action);
+  expect(actions).toContain("principal.suspend");
+  expect(actions).toContain("principal.resume");
+  expect(actions).toContain("writes.revoke");
+
+  // Batch cap at 200 reports remaining cleanly.
+  for (let i = 0; i < 205; i++)
+    f.raw.run(
+      "INSERT INTO sp_memories(scope_key,kind,authority,origin,status,privacy_state,content_hash,body,proposed_by,approved_by,created_at,updated_at) VALUES('space','fact','observed','agent','approved','clean',?,?, 'token:bulk','token:bulk',?,?)",
+      ["blk-" + i, "Bulk entry " + i, f.now(), f.now()],
+    );
+  const firstBatch = await f.api.admin.revokeWrites(owner, {
+    proposed_by: "token:bulk",
+    dry_run: false,
+    expected: 205,
+  });
+  expect(firstBatch).toMatchObject({
+    matched: 205,
+    revoked: 200,
+    remaining: 5,
+  });
+  const secondBatch = await f.api.admin.revokeWrites(owner, {
+    proposed_by: "token:bulk",
+    dry_run: false,
+    expected: 5,
+  });
+  expect(secondBatch).toMatchObject({ matched: 5, revoked: 5, remaining: 0 });
+});

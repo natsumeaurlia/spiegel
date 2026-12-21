@@ -483,6 +483,7 @@ export interface ListRequest {
   status?: MemoryStatus;
   kind?: MemoryKind;
   lifecycle?: Lifecycle;
+  authority?: Authority;
   filter?: TagFilter;
   cursor?: string;
   limit?: number;
@@ -673,6 +674,36 @@ export interface SkillsApi {
   ): Promise<void>;
 }
 
+export interface PrincipalSummary {
+  ref: string;
+  kind: Principal["kind"];
+  label: string;
+  state: "active" | "suspended";
+  last_used_day: string | null;
+  unconfirmed_count: number;
+  proposed_count: number;
+}
+export interface PrincipalStateResult {
+  ref: string;
+  kind: Principal["kind"];
+  state: "active" | "suspended";
+}
+export interface RevokeWritesRequest {
+  proposed_by: string;
+  since?: TimeInput | null;
+  until?: TimeInput | null;
+  status?: "approved" | "proposed";
+  dry_run?: boolean;
+  expected?: number;
+}
+export interface RevokeWritesResult {
+  dry_run: boolean;
+  matched: number;
+  revoked: number;
+  remaining: number;
+  kept_confirmed: number;
+  closed_by_these: number;
+}
 export interface AdminApi {
   overview(p: Principal): Promise<{
     counts: Record<string, number>;
@@ -704,6 +735,21 @@ export interface AdminApi {
     what: "tags" | "entities" | "copies" | "fts",
     opts?: { cursor?: string; limit?: number },
   ): Promise<{ done: number; next_cursor: string | null }>;
+  principals(p: Principal): Promise<PrincipalSummary[]>;
+  principalState(
+    p: Principal,
+    ref: string,
+    action: "suspend" | "resume",
+  ): Promise<PrincipalStateResult>;
+  revokeWrites(
+    p: Principal,
+    req: RevokeWritesRequest,
+  ): Promise<RevokeWritesResult>;
+  importMemory(
+    p: Principal,
+    i: RetainInput,
+    meta?: { authority?: Authority; proposedBy?: string | null },
+  ): Promise<RetainResult>;
 }
 export interface Health {
   fallback_rate: number | null;

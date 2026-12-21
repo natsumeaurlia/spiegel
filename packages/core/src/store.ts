@@ -7,6 +7,7 @@ import type {
   DecideOptions,
   MemoryStatus,
   MemoryOrigin,
+  Authority,
   Statement,
   SqlFragment,
   BatchResult,
@@ -399,6 +400,7 @@ export const AUTO_KINDS: ReadonlySet<string> = new Set([
 export interface RetainInternal {
   /** Who wrote the text, when a system job stores it on their behalf. */
   author?: string | null;
+  forceAuthority?: Authority;
   origin?: MemoryOrigin;
   fingerprint?: string;
   members?: Row[];
@@ -538,7 +540,9 @@ export function store(d: SpiegelDeps) {
     )
       status = "proposed";
     const needsAutoApprove = autoApproved || !!derived?.requireAutoApprove;
-    const observed = needsAutoApprove && status === "approved";
+    const observed =
+      (needsAutoApprove || derived?.forceAuthority === "observed") &&
+      status === "approved";
     const author = derived?.author === undefined ? p.ref : derived.author;
     const content = await hash(JSON.stringify([f, tags]));
     const fp =
@@ -879,6 +883,10 @@ export function store(d: SpiegelDeps) {
     if (req.kind) clauses.push(sql`m.kind=${req.kind}`);
     if (req.status) clauses.push(sql`m.status=${req.status}`);
     if (req.lifecycle) clauses.push(sql`m.lifecycle=${req.lifecycle}`);
+    if (req.authority !== undefined) {
+      check(["stated", "candidate", "observed"].includes(req.authority));
+      clauses.push(sql`m.authority=${req.authority}`);
+    }
     if (req.cursor) {
       const [time, id] = req.cursor.split(":").map(Number);
       check(Number.isSafeInteger(time) && Number.isSafeInteger(id));

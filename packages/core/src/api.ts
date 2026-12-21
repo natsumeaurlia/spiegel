@@ -1,9 +1,13 @@
 import type {
   SpiegelDeps,
   Principal,
+  Authority,
+  RetainInput,
+  RetainResult,
   GraphRequest,
   GraphView,
   AdminApi,
+  PrincipalSummary,
   SkillsApi,
   SkillView,
   BriefRequest,
@@ -22,9 +26,18 @@ import {
   hash,
   check,
   day,
+  ms,
   bounded,
 } from "./driver";
-import { now, store, scopeClause, clean, enqueue, protect } from "./store";
+import {
+  now,
+  store,
+  scopeClause,
+  clean,
+  enqueue,
+  protect,
+  audit,
+} from "./store";
 import {
   visible,
   columns,
@@ -421,7 +434,9 @@ export async function graph(
 }
 function admin(d: SpiegelDeps): AdminApi {
   const db = d.db,
-    requireAdmin = (p: Principal) => check(can(p, "admin"), "FORBIDDEN");
+    requireAdmin = (p: Principal) => check(can(p, "admin"), "FORBIDDEN"),
+    requireOwnerAdmin = (p: Principal) =>
+      check(p.kind === "owner" && can(p, "admin"), "FORBIDDEN");
   async function state() {
     return JSON.parse(
       (
@@ -678,6 +693,235 @@ function admin(d: SpiegelDeps): AdminApi {
         done: rows.length,
         next_cursor: rows.length === limit ? String(rows.at(-1)!.id) : null,
       };
+    },
+    async principals(p) {
+      requireOwnerAdmin(p);
+      const [listed, tokens, unconfirmed, proposed] = await db.batch([
+        stmt(
+          "principal.list",
+          sql`SELECT id,ref,kind,label,state FROM sp_principals WHERE id>0 ORDER BY id LIMIT 200`,
+        ),
+        stmt(
+          "principal.tokens",
+          sql`SELECT principal_id,label,last_used_day FROM sp_tokens WHERE label<>'dashboard' ORDER BY id DESC LIMIT 400`,
+        ),
+        stmt(
+          "principal.unconfirmed",
+          sql`SELECT proposed_by ref,count(*) n,max(created_at) last_at FROM sp_memories WHERE authority='observed' AND proposed_by>'' GROUP BY proposed_by LIMIT 400`,
+        ),
+        stmt(
+          "principal.proposed",
+          sql`SELECT proposed_by ref,count(*) n FROM sp_memories WHERE status='proposed' AND proposed_by IS NOT NULL GROUP BY proposed_by LIMIT 400`,
+        ),
+      ]);
+      const tokenLabel = new Map<number, string>();
+      const tokenDay = new Map<number, string>();
+      for (const t of tokens.rows as {
+        principal_id: number;
+        label: string;
+        last_used_day: string | null;
+      }[]) {
+        if (t.label && !tokenLabel.has(t.principal_id))
+          tokenLabel.set(t.principal_id, t.label);
+        if (
+          t.last_used_day &&
+          (!tokenDay.has(t.principal_id) ||
+            t.last_used_day > tokenDay.get(t.principal_id)!)
+        )
+          tokenDay.set(t.principal_id, t.last_used_day);
+      }
+      const obsMap = new Map<string, { n: number; last_at: number | null }>();
+      for (const r of unconfirmed.rows as {
+        ref: string;
+        n: number;
+        last_at: number | null;
+      }[])
+        obsMap.set(r.ref, { n: r.n, last_at: r.last_at });
+      const propMap = new Map<string, number>();
+      for (const r of proposed.rows as { ref: string; n: number }[])
+        propMap.set(r.ref, r.n);
+      const seen = new Set<string>();
+      const out: PrincipalSummary[] = [];
+      for (const r of listed.rows as {
+        id: number;
+        ref: string;
+        kind: Principal["kind"];
+        label: string;
+        state: "active" | "suspended";
+      }[]) {
+        seen.add(r.ref);
+        const obs = obsMap.get(r.ref);
+        out.push({
+          ref: r.ref,
+          kind: r.kind,
+          label: r.label || tokenLabel.get(r.id) || "",
+          state: r.state,
+          last_used_day:
+            tokenDay.get(r.id) || (obs?.last_at ? day(obs.last_at) : null),
+          unconfirmed_count: obs?.n ?? 0,
+          proposed_count: propMap.get(r.ref) ?? 0,
+        });
+      }
+      // Include imported or legacy writers that own observed rows even without a sp_principals entry.
+      for (const [ref, obs] of obsMap) {
+        if (seen.has(ref)) continue;
+        out.push({
+          ref,
+          kind: "agent",
+          label: "",
+          state: "active",
+          last_used_day: obs.last_at ? day(obs.last_at) : null,
+          unconfirmed_count: obs.n,
+          proposed_count: propMap.get(ref) ?? 0,
+        });
+      }
+      return out;
+    },
+    async principalState(p, ref, action) {
+      requireOwnerAdmin(p);
+      check(
+        typeof ref === "string" &&
+          ref.length > 0 &&
+          ref.length <= 128 &&
+          [...ref].every((ch) => ch.charCodeAt(0) >= 0x20) &&
+          (action === "suspend" || action === "resume"),
+      );
+      check(ref !== p.ref && ref !== "owner", "FORBIDDEN");
+      const existing = (
+        await read<{
+          id: number;
+          ref: string;
+          kind: Principal["kind"];
+          state: "active" | "suspended";
+        }>(
+          db,
+          stmt(
+            "principal.find",
+            sql`SELECT id,ref,kind,state FROM sp_principals WHERE ref=${ref} LIMIT 1`,
+          ),
+        )
+      )[0];
+      if (existing) check(existing.kind !== "owner", "FORBIDDEN");
+      else {
+        const hasObserved = await read<{ x: number }>(
+          db,
+          stmt(
+            "principal.has_observed",
+            sql`SELECT 1 x FROM sp_memories WHERE authority='observed' AND proposed_by=${ref} LIMIT 1`,
+          ),
+        );
+        check(hasObserved.length > 0, "NOT_FOUND");
+        await write(
+          db,
+          stmt(
+            "principal.create_agent",
+            sql`INSERT OR IGNORE INTO sp_principals(ref,kind) VALUES(${ref},'agent')`,
+            "write",
+          ),
+        );
+      }
+      await protect(d).principal(ref, action);
+      await write(db, audit(p.ref, "principal." + action, ref));
+      return {
+        ref,
+        kind: existing?.kind ?? "agent",
+        state: action === "suspend" ? "suspended" : "active",
+      };
+    },
+    async revokeWrites(p, req) {
+      requireOwnerAdmin(p);
+      const by = req.proposed_by;
+      check(typeof by === "string" && by.length > 0 && by.length <= 128);
+      const status = req.status ?? "approved";
+      check(status === "approved" || status === "proposed");
+      const sinceMs = ms(req.since) ?? 0;
+      const untilMs = ms(req.until) ?? 8_640_000_000_000_000;
+      check(sinceMs <= untilMs);
+      const dryRun = req.dry_run !== false;
+      const [countRes, keptRes] = await db.batch([
+        stmt(
+          "writes.count",
+          sql`SELECT count(*) n FROM sp_memories WHERE authority='observed' AND proposed_by=${by} AND status=${status} AND created_at>=${sinceMs} AND created_at<${untilMs}`,
+        ),
+        stmt(
+          "writes.kept_confirmed",
+          sql`SELECT count(*) n FROM sp_memories WHERE status=${status} AND authority<>'observed' AND proposed_by=${by} AND created_at>=${sinceMs} AND created_at<${untilMs}`,
+        ),
+      ]);
+      const matched = (countRes.rows[0] as { n: number }).n;
+      const kept_confirmed = (keptRes.rows[0] as { n: number }).n;
+      if (dryRun) {
+        const closedRes = await read<{ n: number }>(
+          db,
+          stmt(
+            "writes.closed_preview",
+            sql`SELECT count(*) n FROM sp_memories WHERE superseded_by IS NOT NULL AND lifecycle='superseded' AND superseded_by IN (SELECT x.id FROM sp_memories x WHERE x.authority='observed' AND x.proposed_by=${by} AND x.status=${status} AND x.created_at>=${sinceMs} AND x.created_at<${untilMs})`,
+          ),
+        );
+        return {
+          dry_run: true,
+          matched,
+          revoked: 0,
+          remaining: matched,
+          kept_confirmed,
+          closed_by_these: closedRes[0]?.n ?? 0,
+        };
+      }
+      check(
+        typeof req.expected === "number" &&
+          Number.isSafeInteger(req.expected) &&
+          req.expected >= 0,
+      );
+      check(matched === req.expected, "CONFLICT");
+      if (matched === 0) {
+        await write(db, audit(p.ref, "writes.revoke", by + ":0"));
+        return {
+          dry_run: false,
+          matched: 0,
+          revoked: 0,
+          remaining: 0,
+          kept_confirmed,
+          closed_by_these: 0,
+        };
+      }
+      const time = now(d);
+      const [revokedRes] = await db.batch([
+        stmt(
+          "writes.revoke",
+          sql`UPDATE sp_memories AS m SET status='revoked',approved_by=NULL,approved_at=NULL,updated_at=${time},vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE m.id IN (SELECT x.id FROM sp_memories x WHERE x.authority='observed' AND x.proposed_by=${by} AND x.status=${status} AND x.created_at>=${sinceMs} AND x.created_at<${untilMs} ORDER BY x.id LIMIT 200) AND (SELECT count(*) FROM sp_memories c WHERE c.authority='observed' AND c.proposed_by=${by} AND c.status=${status} AND c.created_at>=${sinceMs} AND c.created_at<${untilMs})=${req.expected} RETURNING id`,
+          "write",
+        ),
+      ]);
+      const revokedIds = (revokedRes.rows as { id: number }[]).map((r) => r.id);
+      check(revokedIds.length > 0, "CONFLICT");
+      const [closedRes] = await db.batch([
+        stmt(
+          "writes.closed_by_these",
+          sql`SELECT count(*) n FROM sp_memories WHERE superseded_by IS NOT NULL AND lifecycle='superseded' AND superseded_by IN ${ids(revokedIds)}`,
+        ),
+        audit(p.ref, "writes.revoke", by + ":" + revokedIds.length),
+      ]);
+      return {
+        dry_run: false,
+        matched,
+        revoked: revokedIds.length,
+        remaining: Math.max(0, matched - revokedIds.length),
+        kept_confirmed,
+        closed_by_these: (closedRes.rows[0] as { n: number })?.n ?? 0,
+      };
+    },
+    async importMemory(
+      p: Principal,
+      i: RetainInput,
+      meta?: { authority?: Authority; proposedBy?: string | null },
+    ): Promise<RetainResult> {
+      requireOwnerAdmin(p);
+      if (meta?.authority === "observed")
+        return store(d).retain(p, i, {
+          forceAuthority: "observed",
+          author: meta.proposedBy ?? p.ref,
+        });
+      return store(d).retain(p, i);
     },
   };
 }
