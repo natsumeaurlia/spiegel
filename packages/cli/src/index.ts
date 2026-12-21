@@ -13,7 +13,7 @@ const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|brief|dream|health|sync|deploy [--url URL] [--token TOKEN] [--json]";
+  "spiegel retain|recall|brief|dream|health|sync|deploy [--url URL] [--json]\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
 export async function main(args: string[]) {
   const {
     values: v,
@@ -107,15 +107,16 @@ export async function main(args: string[]) {
   const call = async <T = unknown>(path: string, body?: unknown) =>
     (await request(path, body)).json() as Promise<T>;
   const scope = v.scope ? [v.scope] : undefined;
+  const privacy = defaultPrivacy(),
+    terms = await privacy.terms();
+  // Questions are checked too, so a number typed into recall never leaves the machine.
+  const scrub = (x: string) => {
+    const r = privacy.redact(x, terms);
+    if (r.state === "held") throw Error("Local privacy hold");
+    return r.text;
+  };
   async function retain(i: RetainInput) {
-    const privacy = defaultPrivacy(),
-      terms = await privacy.terms();
     if (!i.scope || !i.body) throw Error("Body and --scope are required");
-    const scrub = (x: string) => {
-      const r = privacy.redact(x, terms);
-      if (r.state === "held") throw Error("Local privacy hold");
-      return r.text;
-    };
     const source = i.source
       ? { ...i.source, ref: scrub(i.source.ref) }
       : undefined;
@@ -152,7 +153,7 @@ export async function main(args: string[]) {
     case "recall":
       return show(
         await call("recall", {
-          query: rest.join(" "),
+          query: scrub(rest.join(" ")),
           scope,
           limit: v.limit ? Number(v.limit) : undefined,
           filter: v.filter ? JSON.parse(v.filter) : undefined,
@@ -166,7 +167,7 @@ export async function main(args: string[]) {
     case "brief": {
       const r = await call<{ text: string }>("brief", {
         scope,
-        topic: v.topic,
+        topic: v.topic ? scrub(v.topic) : undefined,
         tokens: v.tokens ? Number(v.tokens) : undefined,
       });
       return v.json ? show(r) : console.log(r.text);
