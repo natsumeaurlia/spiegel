@@ -9,6 +9,7 @@ import type {
   MemoryOrigin,
   Statement,
   SqlFragment,
+  BatchResult,
   ListRequest,
   RevisionView,
   MemoryView,
@@ -397,7 +398,10 @@ export interface RetainInternal {
   forceOwnerRef?: string | null;
   requireScopeMatch?: boolean;
   actorIndependentKey?: boolean;
+  extraGuard?: SqlFragment;
   extraStatements?: (fresh: SqlFragment) => Statement[];
+  afterReceipt?: (fresh: SqlFragment, existing: SqlFragment) => Statement[];
+  onAfterResults?: (results: BatchResult[]) => void;
 }
 export function store(d: SpiegelDeps) {
   const db = d.db;
@@ -548,9 +552,12 @@ export function store(d: SpiegelDeps) {
     const scopeGuard = derived?.requireScopeMatch
       ? sql` AND NOT EXISTS(SELECT 1 FROM sp_scopes sc WHERE sc.scope_key=${key} AND (sc.is_internal<>${+isInternal} OR (${owner !== null ? sql`sc.owner_ref IS NOT ${owner}` : raw("0")})))`
       : raw("");
+    const extraGuard = derived?.extraGuard
+      ? sql` AND (${derived.extraGuard})`
+      : raw("");
     const insert = sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(fields.join(","))})
  SELECT ${marker},${key},${+isInternal},coalesce((SELECT owner_ref FROM sp_scopes WHERE scope_key=${key}),${owner}),${origin},${status === "proposed" ? "candidate" : "stated"},${status},${content},${fp},${source?.ref ?? null},${source?.seq ?? null},${p.ref},${status === "approved" ? p.ref : null},${status === "approved" ? time : null},${time},${time},${raw(fields.map(() => "?").join(","), ...values)}
- WHERE ${pinned}${scopeGuard} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
+ WHERE ${pinned}${scopeGuard}${extraGuard} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
     const fresh = and(where, sql`m.sync_error=${marker}`);
     const ss = [
       put(
@@ -609,6 +616,7 @@ export function store(d: SpiegelDeps) {
           );
       }
     }
+    const existing = and(where, sql`m.scope_key=${key}`);
     ss.push(
       put(
         "memory.finish",
@@ -616,14 +624,19 @@ export function store(d: SpiegelDeps) {
       ),
       stmt(
         "memory.receipt",
-        sql`SELECT id,version,status,scope_key scope FROM sp_memories m WHERE ${where} AND scope_key=${key} LIMIT 1`,
+        sql`SELECT id,version,status,scope_key scope FROM sp_memories m WHERE ${existing}${extraGuard} LIMIT 1`,
         "write",
       ),
     );
+    const receiptIdx = ss.length - 1;
+    if (derived?.afterReceipt)
+      ss.push(...derived.afterReceipt(fresh, existing));
     const results = await db.batch(ss),
-      memories = results.at(-1)!.rows as RetainResult["memories"],
+      memories = results[receiptIdx].rows as RetainResult["memories"],
       created = results[1].rows.length;
     check(memories.length, "FORBIDDEN");
+    if (derived?.onAfterResults)
+      derived.onAfterResults(results.slice(receiptIdx + 1));
     return {
       memories,
       created,

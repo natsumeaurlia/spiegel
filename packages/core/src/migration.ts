@@ -149,7 +149,11 @@ export const efficiencySchema = [
   "CREATE TRIGGER IF NOT EXISTS sp_principal_suspended_media\nAFTER UPDATE OF state ON sp_principals\nWHEN OLD.state = 'active' AND NEW.state <> 'active'\nBEGIN\n  UPDATE sp_memories\n    SET scope_generation = scope_generation + 1\n    WHERE owner_ref = NEW.ref;\nEND;",
   "CREATE INDEX IF NOT EXISTS idx_sp_memories_vector_scope ON sp_memories(scope_key, status) WHERE vector_id IS NOT NULL;",
   "CREATE INDEX IF NOT EXISTS idx_sp_memories_vector_inactive\n  ON sp_memories(lifecycle) WHERE vector_id IS NOT NULL AND lifecycle IN ('superseded','historical');",
+];
+// Generated from migrations/0008_sessions_hardening.sql.
+export const sessionsHardeningSchema = [
   "CREATE TABLE IF NOT EXISTS sp_session_seen (\n  session_pk INTEGER NOT NULL REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  client_msg_id TEXT NOT NULL,\n  expires_at INTEGER,\n  PRIMARY KEY (session_pk, client_msg_id)\n);",
   "CREATE INDEX IF NOT EXISTS idx_sp_session_seen_expires\n  ON sp_session_seen(expires_at) WHERE expires_at IS NOT NULL;",
   "CREATE TABLE IF NOT EXISTS sp_session_progress (\n  session_pk INTEGER PRIMARY KEY REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  turn_seq INTEGER NOT NULL,\n  chunk_index INTEGER NOT NULL DEFAULT 0\n);",
+  "INSERT OR IGNORE INTO sp_session_seen (session_pk, client_msg_id, expires_at)\n  SELECT session_pk, client_msg_id, expires_at FROM sp_session_turns;",
 ];
