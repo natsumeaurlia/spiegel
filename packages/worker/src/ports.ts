@@ -112,62 +112,6 @@ export function service(e: Env) {
           });
       },
     };
-    const rank = e.SPIEGEL_RERANK_MODEL ?? "@cf/baai/bge-reranker-base",
-      scale = e.SPIEGEL_RERANK_SCALE,
-      parsedScale =
-        scale === "logit" || scale === "probability" ? scale : undefined;
-    if (e.SPIEGEL_RERANK_URL) {
-      const endpoint = rerankUrl(e.SPIEGEL_RERANK_URL);
-      const token = e.SPIEGEL_RERANK_TOKEN;
-      d.reranker = {
-        model: rank,
-        scale: parsedScale,
-        async rank(query, texts) {
-          const res = await timed(
-            fetch(endpoint, {
-              method: "POST",
-              redirect: "error",
-              headers: {
-                "Content-Type": "application/json",
-                ...(token ? { Authorization: "Bearer " + token } : {}),
-              },
-              body: JSON.stringify({
-                model: rank,
-                query,
-                documents: texts,
-                top_n: texts.length,
-              }),
-            }),
-            800,
-          );
-          check(res.ok);
-          return parseRerankScores(await res.json(), texts.length);
-        },
-      };
-    } else {
-      // Workers AI @cf/baai/bge-reranker-base returns probabilities (measured live); wrangler configs set SPIEGEL_RERANK_SCALE="probability".
-      d.reranker = {
-        model: rank,
-        scale: parsedScale,
-        async rank(query, texts) {
-          const r = (await timed(
-            ai.run(rank, {
-              query,
-              contexts: texts.map((text) => ({ text })),
-              top_k: texts.length,
-            }),
-            800,
-          )) as { response: { id: number; score: number }[] };
-          check(r.response.length === texts.length);
-          return r.response
-            .sort((x, y) => x.id - y.id)
-            .map((x, i) => {
-              check(x.id === i && Number.isFinite(x.score));
-              return x.score;
-            });
-        },
-      };
-    }
     const gen = e.SPIEGEL_GENERATION_MODEL ?? "@cf/google/gemma-4-26b-a4b-it";
     d.generator = {
       model: gen,
@@ -210,6 +154,62 @@ export function service(e: Env) {
           .replace(/\s*```$/, "");
         check(trimmed.length > 0);
         return JSON.parse(trimmed) as T;
+      },
+    };
+  }
+  const rank = e.SPIEGEL_RERANK_MODEL ?? "@cf/baai/bge-reranker-base",
+    scale = e.SPIEGEL_RERANK_SCALE,
+    parsedScale =
+      scale === "logit" || scale === "probability" ? scale : undefined;
+  if (e.SPIEGEL_RERANK_URL) {
+    const endpoint = rerankUrl(e.SPIEGEL_RERANK_URL);
+    const token = e.SPIEGEL_RERANK_TOKEN;
+    d.reranker = {
+      model: rank,
+      scale: parsedScale,
+      async rank(query, texts) {
+        const res = await timed(
+          fetch(endpoint, {
+            method: "POST",
+            redirect: "error",
+            headers: {
+              "Content-Type": "application/json",
+              ...(token ? { Authorization: "Bearer " + token } : {}),
+            },
+            body: JSON.stringify({
+              model: rank,
+              query,
+              documents: texts,
+              top_n: texts.length,
+            }),
+          }),
+          800,
+        );
+        check(res.ok);
+        return parseRerankScores(await res.json(), texts.length);
+      },
+    };
+  } else if (ai) {
+    // Workers AI @cf/baai/bge-reranker-base returns probabilities (measured live); wrangler configs set SPIEGEL_RERANK_SCALE="probability".
+    d.reranker = {
+      model: rank,
+      scale: parsedScale,
+      async rank(query, texts) {
+        const r = (await timed(
+          ai.run(rank, {
+            query,
+            contexts: texts.map((text) => ({ text })),
+            top_k: texts.length,
+          }),
+          800,
+        )) as { response: { id: number; score: number }[] };
+        check(r.response.length === texts.length);
+        return r.response
+          .sort((x, y) => x.id - y.id)
+          .map((x, i) => {
+            check(x.id === i && Number.isFinite(x.score));
+            return x.score;
+          });
       },
     };
   }

@@ -179,6 +179,14 @@ test("external HTTP reranker enforces scheme, disables redirects, parses both fo
     ).deps.reranker!;
     expect(await fallback.rank("q", ["a", "b"])).toEqual([0.3, 0.7]);
     expect(aiCalled).toBe(true);
+    expect(
+      service(
+        env({
+          AI: undefined,
+          SPIEGEL_RERANK_URL: "https://rerank.example.invalid/v1/rerank",
+        }),
+      ).deps.reranker,
+    ).toBeDefined();
   } finally {
     globalThis.fetch = orig;
   }
