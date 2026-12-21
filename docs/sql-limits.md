@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 362 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 66 and the largest parameter count was 42. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 366 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 66 and the largest parameter count was 42. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -92,8 +92,8 @@ optimize available
 | job.acquire           |      1 |     2 |     4 | system  |
 | job.release           |      1 |     3 |     2 | system  |
 | leg.agent_memory      |      1 |    40 |     9 | visible |
-| leg.body_loose        |      7 |    41 |    31 | visible |
-| leg.body_strict       |      7 |    41 |    29 | visible |
+| leg.body_loose        |      8 |    41 |    31 | visible |
+| leg.body_strict       |      8 |    41 |    29 | visible |
 | leg.dense             |      2 |    40 |    10 | visible |
 | leg.tag               |      7 |    41 |    29 | visible |
 | leg.temporal          |      2 |    40 |    34 | visible |
@@ -136,10 +136,10 @@ optimize available
 | queue.sync            |      6 |    40 |    11 | write   |
 | queue.target          |      1 |    11 |     2 | system  |
 | recall.companions     |      2 |    40 |    16 | visible |
-| recall.frame          |      1 |    40 |     8 | visible |
+| recall.frame          |      2 |    41 |    10 | visible |
 | recall.linked         |      2 |    40 |    10 | visible |
 | recall.profile        |      3 |    40 |    10 | visible |
-| recall.recheck        |      6 |    41 |    28 | visible |
+| recall.recheck        |      7 |    41 |    28 | visible |
 | rerank.breaker        |      2 |     3 |     1 | system  |
 | review.edge           |      1 |    60 |    18 | review  |
 | review.edges          |      1 |    41 |    15 | review  |

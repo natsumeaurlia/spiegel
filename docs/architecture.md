@@ -14,9 +14,16 @@ The bipartite graph joins memories to entities. Indexed lookups fetch mentions a
 
 ## Hybrid ranking
 
-The ranking stage combines reciprocal rank fusion and normalized scores. The evidence gate checks identity, lexical coverage, dense outliers, combined evidence, graph paths and calibrated reranker scores. An empty result is valid. Recall can return the scores, cutoffs and selected windows for inspection.
+The ranking stage combines reciprocal rank fusion and normalized scores across identifier, body, tag, temporal, dense and bipartite-graph legs. Scope and per-memory statistics (`sp_scope_stats`, `sp_memory_stats`, migration `0004_profile`) supply length-aware chance expectation (`lnChance`) over independent matched units, with visible-only document frequencies (`recall.profile`, df cap 2,000, row limit 60,000).
 
-When the reranker runs, each candidate's score becomes `(1 - w) * fused / max(fused) + w * P`, with `w = rerank.weight` (0.7). `P` is the calibrated probability `1 / (1 + exp((shift - logit) / temp))` from the model's calibration; a candidate the reranker did not read gets the median probability. The gate uses the calibrated logits (accept, floor, margin for dense, joint and graph admissions, and the near-tie band around an admitted answer) only when a calibration exists for the model and the reranker declares whether it returns logits or probabilities. Otherwise the reranker only reorders, with the logit's rank standing in for `P`.
+The evidence gate separates strict admission from background context:
+
+- `memories` keeps only admitted candidates: identity tags (`R1`, with non-destructive exact-vs-fuzzy tie-breaking inside `narrow_any` that re-evaluates demoted items under non-tag rules), chance-expectation or full-coverage lexical hits (`R2`), dense outliers (`R3`), margin or joint hits (`R4`), graph rescues (`R5`), and calibrated reranker admissions (`R6`).
+- Opt-in `fill` returns non-admitted, non-floor candidates in a separate `context` tier (`evidence: "context"`), excluded from `grounded` and `match_confidence`.
+- Opt-in `frame` (`frameTokens`, default 1,200, max 4,000) attaches adjacent visible clean/redacted non-dream/non-digest chunks in the same scope and source through a single indexed `recall.frame` query, inheriting caller lifecycle and `all`/`any`/`none` filters and skipping already-emitted or injection-flagged chunks.
+- `abstain: "off"` returns ungrounded rows with `evidence: "context"` without marking `grounded: true`.
+
+When the reranker runs (either Workers AI `@cf/baai/bge-reranker-base` or an optional external endpoint via `SPIEGEL_RERANK_URL`), each candidate's score becomes `(1 - w) * fused / max(fused) + w * P`, with `w = rerank.weight` (0.7). `P` is the calibrated probability `1 / (1 + exp((shift - logit) / temp))` from the model's calibration; a candidate the reranker did not read gets the median probability. The gate uses calibrated logits only when the model has a calibration and declares `logit` or `probability` (probabilities outside `[0, 1]` mark `degraded.rerank`). Without a dense leg, calibrated reranking still keeps margin candidates read at `near` or above. Otherwise the reranker only reorders. An empty result is valid. Recall can return the scores, cutoffs and selected windows for inspection.
 
 ## Query time
 
