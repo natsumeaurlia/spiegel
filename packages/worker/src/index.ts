@@ -15,6 +15,7 @@ import {
   ensureSchema,
   hash,
   settings,
+  store,
   type PrincipalClaim,
   type SpiegelRpcStub,
   type RetainInput,
@@ -355,6 +356,10 @@ app.post("/mcp", (c) => {
   return mcp(c.var.api, c.var.p, c.var.body, {
     autoApprove: async () =>
       (await settings(c.var.deps)).auto_approve_agent_writes,
+    retain: (p, input, requireAutoApprove) =>
+      requireAutoApprove
+        ? store(c.var.deps).retain(p, input, { requireAutoApprove: true })
+        : c.var.api.retain(p, input),
   });
 });
 // A resource path checks its id before the grant, so a malformed id is a 400 for every token.

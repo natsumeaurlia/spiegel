@@ -336,6 +336,10 @@ export function jobs(d: SpiegelDeps): JobsApi {
       });
     },
     async queue(opts = {}) {
+      if (opts.d1Budget !== undefined) {
+        check(Number.isInteger(opts.d1Budget) && opts.d1Budget > 0);
+        if (opts.d1Budget < 12) return { done: 0, failed: 0 };
+      }
       let used = 0;
       const countedDb: SqlDriver = {
         all<T>(s: string, v?: readonly SqlValue[]) {
@@ -437,11 +441,13 @@ export function jobs(d: SpiegelDeps): JobsApi {
             () => sweep(qd, time, rt.sweepLimit),
             () => purge(qd, s, limit),
             () =>
-              flushDueSessions(qd, {
-                limit: rt.preset === "free" ? 1 : 20,
-                maxChunks: rt.preset === "free" ? 2 : 16,
-                d1Budget: Math.max(0, maxD1 - used - 8),
-              }),
+              remaining() > 8
+                ? flushDueSessions(qd, {
+                    limit: rt.preset === "free" ? 1 : 20,
+                    maxChunks: rt.preset === "free" ? 2 : 16,
+                    d1Budget: remaining() - 8,
+                  })
+                : Promise.resolve(),
             () => sweepExpiredSessionTurns(qd, { limit: rt.sweepLimit }),
           ]) {
             if (remaining() <= 4) break;

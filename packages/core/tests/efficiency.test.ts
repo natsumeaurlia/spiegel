@@ -1556,4 +1556,23 @@ test("jobs.queue honors opts.d1Budget via Math.min(configuredD1, opts.d1Budget) 
   counting = false;
   expect(calls).toBeLessThanOrEqual(16);
   expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+
+  // Round 4 B1: budgets below 12 return immediately with 0 calls, and 13..16 report failed=0.
+  for (const small of [1, 4, 8]) {
+    calls = 0;
+    counting = true;
+    const res = await api.jobs.queue({ d1Budget: small });
+    counting = false;
+    expect(res).toEqual({ done: 0, failed: 0 });
+    expect(calls).toBe(0);
+  }
+  for (const budget of [13, 14, 15, 16]) {
+    calls = 0;
+    counting = true;
+    const res = await api.jobs.queue({ d1Budget: budget });
+    counting = false;
+    expect(res.failed).toBe(0);
+    expect(calls).toBeLessThanOrEqual(budget);
+    expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+  }
 });

@@ -1,5 +1,6 @@
 export * from "./types";
 export { createSpiegel } from "./api";
+export { store } from "./store";
 export { d1 } from "./drivers/d1";
 export { ensureSchema } from "./schema";
 export {

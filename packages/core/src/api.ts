@@ -24,15 +24,7 @@ import {
   day,
   bounded,
 } from "./driver";
-import {
-  now,
-  store,
-  scopeClause,
-  clean,
-  enqueue,
-  protect,
-  audit,
-} from "./store";
+import { now, store, scopeClause, clean, enqueue, protect } from "./store";
 import {
   visible,
   columns,
@@ -508,25 +500,57 @@ function admin(d: SpiegelDeps): AdminApi {
             sql` AND coalesce(json_extract(config_json,'$.autoApproveAgentWrites'),${+!!d.config?.autoApproveAgentWrites})=${+patch.expected_auto_approve_agent_writes}`)
           : raw("");
       check(changes.length);
+      const rev = crypto.randomUUID();
+      const autoIdx = changes.findIndex((c) =>
+        c.startsWith("config_json=json_set("),
+      );
+      if (autoIdx >= 0) {
+        changes[autoIdx] =
+          "config_json=json_set(config_json,'$.autoApproveAgentWrites',json(?),'$._rev',?)";
+        values.splice(autoIdx + 1, 0, rev);
+      } else {
+        changes.push("config_json=json_set(config_json,'$._rev',?)");
+        values.push(rev);
+      }
+      const applied = sql`EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND json_extract(config_json,'$._rev')=${rev})`;
       const list = [
         stmt(
           "admin.settings",
           sql`UPDATE sp_settings SET ${raw(changes.join(","), ...values)} WHERE id=1 AND consent_generation=${prev.consent_generation}${expectedAutoApprove}`,
         ),
-        audit(p.ref, "settings.update"),
+        stmt(
+          "audit.settings.update",
+          sql`INSERT INTO sp_audit_log(actor_ref,action,target) SELECT ${p.ref},'settings.update','' WHERE ${applied}`,
+          "write",
+        ),
       ];
-      if (!!prev.consent_at !== consent)
-        list.push(audit(p.ref, consent ? "consent.grant" : "consent.withdraw"));
+      if (!!prev.consent_at !== consent) {
+        const action = consent ? "consent.grant" : "consent.withdraw";
+        list.push(
+          stmt(
+            "audit." + action,
+            sql`INSERT INTO sp_audit_log(actor_ref,action,target) SELECT ${p.ref},${action},'' WHERE ${applied}`,
+            "write",
+          ),
+        );
+      }
       if (rotate) {
-        const rotated = sql`EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND consent_generation=${prev.consent_generation + 1})`;
         list.push(
           stmt(
             "copies.revoke",
-            sql`UPDATE sp_memories SET vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE status='approved' AND ${rotated}`,
+            sql`UPDATE sp_memories SET vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE status='approved' AND ${applied}`,
+            "write",
           ),
         );
-        if (consent) list.push(enqueue(rotated));
+        if (consent) list.push(enqueue(applied));
       }
+      list.push(
+        stmt(
+          "admin.settings.clear_rev",
+          sql`UPDATE sp_settings SET config_json=json_remove(config_json,'$._rev') WHERE id=1 AND json_extract(config_json,'$._rev')=${rev}`,
+          "write",
+        ),
+      );
       const [updated] = await db.batch(list);
       check(updated.changes, "CONFLICT");
       return settings(d);

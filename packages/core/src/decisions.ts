@@ -37,7 +37,7 @@ import {
   type Row,
 } from "./policy";
 import { clean, now, store } from "./store";
-import { reserve, settings } from "./settings";
+import { reserve, reserveStatements, settings } from "./settings";
 import { detectInstructionInjection } from "./poisoning";
 import { splitSession } from "./sessions";
 
@@ -492,6 +492,7 @@ export async function distill(
     typeof req.scope === "string" && keys(p).includes(req.scope),
     "FORBIDDEN",
   );
+  check(req.status === undefined || req.status === "proposed");
   const propose = req.propose !== false;
   check(can(p, propose ? "write" : "read"), "FORBIDDEN");
   if (propose) {
@@ -579,7 +580,25 @@ export async function distill(
       detectInstructionInjection(w.text) ||
       detectInstructionInjection(scrubbed.text);
     const estTokens = Math.ceil(scrubbed.text.length / 3) + 128;
-    if (!(await reserve(d.db, s, now(d), false, estTokens))) {
+    const reserved = await d.db.batch(
+      reserveStatements(
+        s,
+        now(d),
+        false,
+        estTokens,
+        1,
+        sql`NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=${p.ref} AND sp.state='suspended')`,
+      ),
+    );
+    if (reserved[1].changes !== 1) {
+      const stillSusp = await read<{ n: number }>(
+        d.db,
+        stmt(
+          "distill.principal",
+          sql`SELECT 1 n FROM sp_principals WHERE ref=${p.ref} AND state='suspended' LIMIT 1`,
+        ),
+      );
+      check(!stillSusp.length, "FORBIDDEN");
       degraded = true;
       reason = "budget_exhausted";
       break;
@@ -624,7 +643,9 @@ export async function distill(
     };
     if (propose) {
       const autoApproveDistill =
-        !!s.auto_approve_agent_writes && !windowInjected;
+        !!s.auto_approve_agent_writes &&
+        !windowInjected &&
+        req.status !== "proposed";
       const saved = await store(d).retain(
         p,
         {

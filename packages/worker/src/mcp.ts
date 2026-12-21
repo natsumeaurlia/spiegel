@@ -8,6 +8,7 @@ import {
   type MemoryKind,
   type Principal,
   type RetainInput,
+  type RetainResult,
   type SessionAppendRequest,
   type Spiegel,
 } from "@natsumeaurlia/spiegel-core";
@@ -93,7 +94,14 @@ const sessionConfig = z.looseObject({
   title: str.max(200).optional(),
   metadata: z.looseObject({}).optional(),
 });
-type ToolContext = { autoApprove: () => Promise<boolean> };
+type ToolContext = {
+  autoApprove: () => Promise<boolean>;
+  retain: (
+    p: Principal,
+    input: RetainInput,
+    requireAutoApprove: boolean,
+  ) => Promise<RetainResult>;
+};
 function pickSource(
   s:
     | {
@@ -200,7 +208,7 @@ const tools = {
         .optional(),
     }),
     // Unattended MCP writes copy only published fields and wait for review unless auto_approve_agent_writes is enabled.
-    async (api, p, a, ctx) => {
+    async (_api, p, a, ctx) => {
       const auto = await ctx.autoApprove();
       const input: RetainInput = {
         scope: a.scope,
@@ -217,7 +225,7 @@ const tools = {
           : {}),
         ...(!auto || a.status === "proposed" ? { status: "proposed" } : {}),
       };
-      return api.retain(p, input);
+      return ctx.retain(p, input, auto && a.status !== "proposed");
     },
     "write",
   ),
@@ -288,6 +296,7 @@ const tools = {
         transcript,
         ...(a.maxWindows !== undefined ? { maxWindows: a.maxWindows } : {}),
         ...(a.propose !== undefined ? { propose: a.propose } : {}),
+        ...(a.status === "proposed" ? { status: "proposed" } : {}),
         ...(a.source !== undefined
           ? { source: pickSource(a.source, false) }
           : {}),
@@ -457,6 +466,11 @@ const listed = Object.entries(tools).map(([name, t]) => {
 });
 export interface McpOptions {
   autoApprove?: boolean | (() => boolean | Promise<boolean>);
+  retain?: (
+    p: Principal,
+    input: RetainInput,
+    requireAutoApprove: boolean,
+  ) => Promise<RetainResult>;
 }
 export async function mcp(
   api: Spiegel,
@@ -513,6 +527,7 @@ export async function mcp(
       }
       return cachedAutoApprove;
     },
+    retain: opts.retain ?? ((pp, input) => api.retain(pp, input)),
   };
   const value = await t.call(api, p, b.params?.arguments ?? {}, ctx);
   return ok({

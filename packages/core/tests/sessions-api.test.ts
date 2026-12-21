@@ -1801,9 +1801,9 @@ test("P1 AA3: explicit status:'proposed' persists per turn across cron, owner fl
   expect(firstChunk).toMatchObject({ chunks: 1, retained: 1, flushedSeq: 0 });
   expect(
     await db.all<{ seq: number }>(
-      "SELECT seq FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='aa3.partial')",
+      "SELECT seq FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='aa3.partial') ORDER BY seq",
     ),
-  ).toEqual([{ seq: 0 }]);
+  ).toEqual([{ seq: 0 }, { seq: 1 }]);
 
   clock.now += 11 * MIN;
   const resumed = await flushDueSessions(d);
@@ -1819,4 +1819,71 @@ test("P1 AA3: explicit status:'proposed' persists per turn across cron, owner fl
       "SELECT * FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='aa3.partial')",
     ),
   ).toEqual([]);
+});
+
+test("Round 4 AA3: manual flush with status proposed at maxChunks=16 keeps turn 17 proposed on cron resume while turn 18 approves", async () => {
+  const { d, db, clock, api, memories } = await fixture();
+  const spiegel = createSpiegel(d);
+  await spiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+  const chunkText = "release notes ".repeat(55); // ~770 chars, 1 turn per fixed chunk
+  const msgs = Array.from({ length: 17 }, (_, i) =>
+    say(`t${i + 1}`, i % 2 === 0 ? "user" : "assistant", `${chunkText} #${i}`),
+  );
+  await api.append(agent, {
+    scope: "space",
+    sessionId: "aa3.manual17",
+    messages: msgs,
+  });
+  const first = await api.flush(owner, "aa3.manual17", {
+    status: "proposed",
+    maxChunks: 16,
+  });
+  expect(first.flushedSeq).toBe(16);
+  expect(
+    await db.all<{ seq: number }>(
+      "SELECT seq FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='aa3.manual17')",
+    ),
+  ).toEqual([{ seq: 17 }]);
+
+  // Turn 18 appended after the manual proposed flush is NOT marked for forced review.
+  await api.append(agent, {
+    scope: "space",
+    sessionId: "aa3.manual17",
+    messages: [say("t18", "user", `${chunkText} #17`)],
+  });
+  clock.now += 11 * MIN;
+  await flushDueSessions(d, { idleMs: 600_000 });
+  const rows = (await memories()).filter(
+    (m) => m.source_ref === "session:aa3.manual17",
+  );
+  expect(rows).toHaveLength(18);
+  expect(rows.slice(0, 17).every((m) => m.status === "proposed")).toBe(true);
+  expect(rows[17].status).toBe("approved");
+  expect(
+    await db.all(
+      "SELECT * FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='aa3.manual17')",
+    ),
+  ).toEqual([]);
+});
+
+test("Round 4 E1: sweeping expired turns in a search-only session deletes sp_session_review rows too", async () => {
+  const { d, db, clock, api } = await fixture();
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "e1.search",
+    status: "proposed",
+    session: { document: false, retentionDays: 1 },
+    messages: Array.from({ length: 10 }, (_, i) =>
+      say(`e${i}`, "user", `ephemeral search turn ${i}`),
+    ),
+  });
+  expect((await db.all("SELECT * FROM sp_session_review")).length).toBe(10);
+  clock.now += 2 * 86_400_000;
+  const swept = await sweepExpiredSessionTurns(d, { limit: 100 });
+  expect(swept.deleted).toBe(10);
+  expect(await db.all("SELECT * FROM sp_session_turns")).toEqual([]);
+  expect(await db.all("SELECT * FROM sp_session_seen")).toEqual([]);
+  expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
 });

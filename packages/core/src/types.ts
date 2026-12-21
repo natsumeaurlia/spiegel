@@ -1118,6 +1118,7 @@ export interface DistillRequest {
   transcript: TrajectoryInput;
   maxWindows?: number;
   propose?: boolean;
+  status?: "proposed";
   source?: {
     ref: string;
     type?: string;

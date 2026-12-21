@@ -815,6 +815,16 @@ async function flushSession(
       sql`EXISTS(SELECT 1 FROM sp_queue_locks sl WHERE sl.name=${lockKey} AND sl.holder=${holder} AND sl.expires_at>${now(fd)})`;
     const sessionActiveGuard = (lg: SqlFragment) =>
       sql`EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref}) AND (${ownerActiveGuard}) AND (${lg})`;
+    if (opts.status === "proposed") {
+      const lg = leaseGuard();
+      await write(
+        fd.db,
+        put(
+          "session.review_mark_flush",
+          sql`INSERT OR IGNORE INTO sp_session_review(session_pk,seq) SELECT t.session_pk,t.seq FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${fresh.flushed_seq} AND t.seq<=${fresh.last_seq} AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref}) AND (${ownerActiveGuard}) AND (${lg})`,
+        ),
+      );
+    }
     if (!units.length) {
       const lg = leaseGuard();
       const active = sessionActiveGuard(lg);
@@ -1053,10 +1063,23 @@ export async function sweepExpiredSessionTurns(
   const lim = bounded(opts.limit, 200, 500),
     time = now(d);
   // D1 counts trigger and cascade changes too, so deleted rows are counted from RETURNING.
-  const [turns] = await d.db.batch([
+  const expiredIds = sql`SELECT id FROM sp_session_turns WHERE expires_at IS NOT NULL AND expires_at<=${time} ORDER BY expires_at,id LIMIT ${lim}`;
+  const [, , , turns] = await d.db.batch([
+    stmt(
+      "session.sweep_review",
+      sql`DELETE FROM sp_session_review WHERE rowid IN (SELECT r.rowid FROM sp_session_turns t CROSS JOIN sp_session_review r ON r.session_pk=t.session_pk AND r.seq=t.seq WHERE t.id IN (${expiredIds}))`,
+    ),
+    stmt(
+      "session.sweep_progress_review",
+      sql`DELETE FROM sp_session_review WHERE rowid IN (SELECT r.rowid FROM sp_session_turns t CROSS JOIN sp_session_progress pr ON pr.session_pk=t.session_pk AND pr.turn_seq=t.seq CROSS JOIN sp_session_review r ON r.session_pk=pr.session_pk AND r.seq=0 WHERE t.id IN (${expiredIds}))`,
+    ),
+    stmt(
+      "session.sweep_progress",
+      sql`DELETE FROM sp_session_progress WHERE session_pk IN (SELECT pr.session_pk FROM sp_session_turns t CROSS JOIN sp_session_progress pr ON pr.session_pk=t.session_pk AND pr.turn_seq=t.seq WHERE t.id IN (${expiredIds}))`,
+    ),
     stmt(
       "session.sweep",
-      sql`DELETE FROM sp_session_turns WHERE id IN (SELECT id FROM sp_session_turns WHERE expires_at IS NOT NULL AND expires_at<=${time} ORDER BY expires_at LIMIT ${lim}) RETURNING id`,
+      sql`DELETE FROM sp_session_turns WHERE id IN (${expiredIds}) RETURNING id`,
     ),
     stmt(
       "session.sweep_seen",
@@ -1123,6 +1146,9 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       body: "session",
     });
     check(decision.allowed, "FORBIDDEN");
+    const mustReview =
+      req.status === "proposed" ||
+      (decision.status === "proposed" && decision.autoApproveEligible !== true);
     const key = decision.forceScope ?? req.scope,
       terms = await checkSessionId(d, req.sessionId);
     for (const m of req.messages) {
@@ -1279,7 +1305,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
             sql`INSERT INTO sp_session_seen(session_pk,client_msg_id,expires_at) SELECT s.id,${m.id},iif(s.retention_days>0,${created}+s.retention_days*86400000,NULL) FROM sp_sessions s WHERE ${turnGuard}`,
           ),
         );
-        if (req.status === "proposed")
+        if (mustReview)
           ss.push(
             put(
               "session.review_mark",
@@ -1324,7 +1350,9 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       if (advanced.document_enabled && advanced.pending_turn_ends >= 10)
         try {
           result.retained = (
-            await flushSession(d, p, advanced, false, { status: req.status })
+            await flushSession(d, p, advanced, false, {
+              status: mustReview ? "proposed" : req.status,
+            })
           ).retained;
           result.flushed = true;
         } catch {

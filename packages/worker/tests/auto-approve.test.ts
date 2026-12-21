@@ -578,3 +578,254 @@ test("HTTP PATCH /api/settings accepts dirty-only updates and rejects stale expe
   expect(finalSettings.settings.daily_calls).toBe(177);
   expect(finalSettings.settings.auto_approve_agent_writes).toBe(false);
 });
+
+test("Round 4 AA4, AA5 and AA6: MCP distill proposed, owner MCP concurrent OFF, and conflicted settings preserve R2 media", async () => {
+  const pngBytes = new Uint8Array([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+    0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+    0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+  ]);
+  const r2Map = new Map<string, { data: Uint8Array; contentType?: string }>();
+  const raw = new Database(":memory:");
+  const db = sqlite(raw);
+  let onBatchHook: ((sqls: string[]) => Promise<void>) | undefined;
+  const meta = (changes = 0, last_row_id = 0) => ({ changes, last_row_id });
+  const prepare = (sql: string, binds: SqlValue[] = []) => ({
+    sql,
+    binds,
+    bind: (...v: SqlValue[]) => prepare(sql, v),
+    all: async () => ({ results: await db.all(sql, binds), meta: meta() }),
+    run: async () => {
+      const r = await db.run(sql, binds);
+      return { results: [], meta: meta(r.changes, r.lastRowId) };
+    },
+  });
+  const env = {
+    DB: {
+      prepare,
+      async batch(list: ReturnType<typeof prepare>[]) {
+        if (onBatchHook) await onBatchHook(list.map((x) => x.sql));
+        return (await db.batch(list.map((x) => ({ name: "", ...x })))).map(
+          (r) => ({ results: r.rows, meta: meta(r.changes, r.lastRowId) }),
+        );
+      },
+    } as unknown as Env["DB"],
+    ASSETS: { fetch: async () => new Response("asset") },
+    SETUP_TOKEN: "s".repeat(32),
+    R2: {
+      async put(
+        k: string,
+        v: string | Uint8Array | ArrayBuffer,
+        opts?: { httpMetadata?: { contentType?: string } },
+      ) {
+        const bytes =
+          typeof v === "string"
+            ? new TextEncoder().encode(v)
+            : v instanceof Uint8Array
+              ? v
+              : new Uint8Array(v);
+        r2Map.set(k, {
+          data: bytes,
+          contentType: opts?.httpMetadata?.contentType,
+        });
+      },
+      async get(k: string) {
+        const hit = r2Map.get(k);
+        return hit
+          ? {
+              arrayBuffer: async () => hit.data.slice().buffer,
+              httpMetadata: { contentType: hit.contentType },
+            }
+          : null;
+      },
+      async delete(k: string) {
+        r2Map.delete(k);
+      },
+    },
+    AI: {
+      async run() {
+        return {
+          response: JSON.stringify({
+            keep: true,
+            kind: "decision",
+            title: "Tuesday delivery",
+            memory: "Tuesday delivery is mandatory for releases.",
+            evidence: "Tuesday delivery",
+            confidence: 0.99,
+          }),
+        };
+      },
+    },
+  } as unknown as Env;
+  const req = (path: string, token?: string, method = "GET", json?: unknown) =>
+    worker.fetch(
+      new Request("https://spiegel.example.invalid" + path, {
+        method,
+        headers: {
+          ...(token ? { Authorization: "Bearer " + token } : {}),
+          ...(json !== undefined ? { "Content-Type": "application/json" } : {}),
+        },
+        body: json === undefined ? undefined : JSON.stringify(json),
+      }),
+      env,
+    );
+  const { token: ownerTok } = (await (
+    await req("/api/setup", undefined, "POST", { setup_token: "s".repeat(32) })
+  ).json()) as { token: string };
+  const { token: agentTok } = (await (
+    await req("/api/tokens", ownerTok, "POST", {
+      label: "mcp-r4-agent",
+      grants: ["read", "write"],
+      scopeKeys: ["space"],
+    })
+  ).json()) as { token: string };
+  await req("/api/settings", ownerTok, "PATCH", {
+    enabled: true,
+    ai_enabled: true,
+    vector_enabled: true,
+    blob_enabled: true,
+    consent_at: Date.now(),
+    auto_approve_agent_writes: true,
+  });
+
+  // AA4: spiegel_distill honors explicit status:"proposed" for both owner and agent.
+  for (const tok of [ownerTok, agentTok]) {
+    const r = await req("/mcp", tok, "POST", {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "spiegel_distill",
+        arguments: {
+          scope: "space",
+          transcript: "Decision: Tuesday delivery is required.",
+          propose: true,
+          status: "proposed",
+        },
+      },
+    });
+    expect(r.status).toBe(200);
+    const body = (await r.json()) as {
+      result: { content: { text: string }[] };
+    };
+    const m = body.result.content[0].text.match(/<memory>([\s\S]*)<\/memory>/);
+    const parsed = JSON.parse(m ? m[1] : body.result.content[0].text);
+    expect(parsed.candidates[0]?.status).toBe("proposed");
+  }
+
+  // AA5: owner MCP spiegel_retain degrades to proposed if auto_approve_agent_writes flips OFF before insert.
+  let flippedOff = false;
+  onBatchHook = async (sqls) => {
+    if (
+      !flippedOff &&
+      sqls.some((s) => s.includes("INSERT OR IGNORE INTO sp_memories"))
+    ) {
+      flippedOff = true;
+      onBatchHook = undefined;
+      await req("/api/settings", ownerTok, "PATCH", {
+        auto_approve_agent_writes: false,
+        expected_auto_approve_agent_writes: true,
+      });
+    }
+  };
+  const ownerMcp = await req("/mcp", ownerTok, "POST", {
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "spiegel_retain",
+      arguments: { scope: "space", body: "Owner MCP flipped off mid-write" },
+    },
+  });
+  expect(ownerMcp.status).toBe(200);
+  expect(flippedOff).toBe(true);
+  const mcpBody = (await ownerMcp.json()) as {
+    result: { content: { text: string }[] };
+  };
+  const match = mcpBody.result.content[0].text.match(
+    /<memory>([\s\S]*)<\/memory>/,
+  );
+  const mcpParsed = JSON.parse(
+    match ? match[1] : mcpBody.result.content[0].text,
+  );
+  expect(mcpParsed.memories[0].status).toBe("proposed");
+
+  // Re-enable auto_approve_agent_writes for AA6 R2 media test.
+  await req("/api/settings", ownerTok, "PATCH", {
+    auto_approve_agent_writes: true,
+  });
+  // Direct owner REST retain still approves immediately even if auto_approve_agent_writes is off.
+  const auditBefore = (
+    raw.query("SELECT count(*) n FROM sp_audit_log").get() as { n: number }
+  ).n;
+  let racingDone = false;
+  let upStatus = 0;
+  let upText = "";
+  onBatchHook = async (sqls) => {
+    if (!racingDone && sqls.some((s) => s.includes("UPDATE sp_settings SET"))) {
+      racingDone = true;
+      onBatchHook = undefined;
+      await req("/api/settings", ownerTok, "PATCH", {
+        auto_approve_agent_writes: false,
+        expected_auto_approve_agent_writes: true,
+        vector_enabled: false,
+      });
+      const fd = new FormData();
+      fd.append(
+        "payload",
+        JSON.stringify({
+          scope: "space",
+          body: "Uploaded between B rotation and A 409",
+        }),
+      );
+      fd.append(
+        "image",
+        new File([pngBytes], "safe.png", { type: "image/png" }),
+      );
+      const up = await worker.fetch(
+        new Request("https://spiegel.example.invalid/api/retain/media", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + ownerTok },
+          body: fd,
+        }),
+        env,
+      );
+      upStatus = up.status;
+      upText = await up.text();
+    }
+  };
+  const conflictRes = await req("/api/settings", ownerTok, "PATCH", {
+    auto_approve_agent_writes: false,
+    expected_auto_approve_agent_writes: true,
+    consent_at: null,
+  });
+  expect(conflictRes.status).toBe(409);
+  expect(racingDone).toBe(true);
+  expect({ upStatus, upText }).toEqual({
+    upStatus: 200,
+    upText: expect.any(String),
+  });
+  const mediaRow = raw
+    .query(
+      "SELECT id, status, r2_key FROM sp_media_assets ORDER BY id DESC LIMIT 1",
+    )
+    .get() as { id: number; status: string; r2_key: string };
+  expect(mediaRow.status).toBe("synced");
+  expect((await req("/api/media/" + mediaRow.id, ownerTok)).status).toBe(200);
+  await worker.scheduled({ cron: "*/5 * * * *" }, env);
+  expect((await req("/api/media/" + mediaRow.id, ownerTok)).status).toBe(200);
+  expect(r2Map.has(mediaRow.r2_key)).toBe(true);
+  expect(
+    raw
+      .query(
+        "SELECT count(*) n FROM sp_audit_log WHERE action='consent.withdraw'",
+      )
+      .get(),
+  ).toEqual({ n: 0 });
+  expect(
+    (raw.query("SELECT count(*) n FROM sp_audit_log").get() as { n: number }).n,
+  ).toBe(auditBefore + 1);
+});

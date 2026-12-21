@@ -584,3 +584,242 @@ test("AA7: distill forces proposed on injected source window even with clean LLM
   ).rejects.toThrow("FORBIDDEN");
   expect(calls).toBe(callsBefore);
 });
+
+test("Round 4 AA6: conflicted updateSettings causes zero audit rows, zero copies.revoke and zero external deletes", async () => {
+  const { raw, db, api } = makeFixture();
+  await ensureSchema(db);
+  await api.admin.updateSettings(owner, {
+    enabled: true,
+    ai_enabled: true,
+    vector_enabled: true,
+    blob_enabled: true,
+    consent_at: Date.now(),
+    auto_approve_agent_writes: true,
+  });
+  const saved = await api.retain(owner, {
+    scope: "space",
+    body: "Harbor lighthouse survives conflicted settings PATCH",
+  });
+  raw.run(
+    "UPDATE sp_memories SET blob_key='space/blob-1', sync_state='synced' WHERE id=?",
+    [saved.memories[0].id],
+  );
+  const auditBefore = (
+    raw.query("SELECT count(*) n FROM sp_audit_log").get() as { n: number }
+  ).n;
+  let postRotationId = 0;
+
+  // Simulate Request A reading gen=1 & autoApprove=true, then Request B rotating gen=1->2,
+  // turning autoApprove/vector off, and retaining a new synced memory after rotation.
+  let fired = false;
+  const racingDb = {
+    all: db.all.bind(db),
+    run: db.run.bind(db),
+    async batch(ss: Parameters<typeof db.batch>[0]) {
+      if (!fired && ss.some((s) => s.name === "admin.settings")) {
+        fired = true;
+        await api.admin.updateSettings(owner, {
+          auto_approve_agent_writes: false,
+          expected_auto_approve_agent_writes: true,
+          vector_enabled: false,
+        });
+        const post = await api.retain(owner, {
+          scope: "space",
+          body: "Memory saved after Request B rotation",
+        });
+        postRotationId = post.memories[0].id;
+        raw.run(
+          "UPDATE sp_memories SET blob_key='space/blob-2', sync_state='synced' WHERE id=?",
+          [postRotationId],
+        );
+      }
+      return db.batch(ss);
+    },
+  };
+  const racingApi = createSpiegel({
+    db: racingDb,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(racingDb),
+  });
+  await expect(
+    racingApi.admin.updateSettings(owner, {
+      auto_approve_agent_writes: false,
+      expected_auto_approve_agent_writes: true,
+      consent_at: null,
+    }),
+  ).rejects.toThrow("CONFLICT");
+  expect(fired).toBe(true);
+
+  const after = await api.admin.settings(owner);
+  expect(after.consent_generation).toBe(2);
+  expect(after.consent_at).not.toBeNull();
+  expect(after.blob_enabled).toBe(true);
+  expect(
+    raw
+      .query("SELECT blob_key, sync_state FROM sp_memories WHERE id=?")
+      .get(postRotationId),
+  ).toEqual({ blob_key: "space/blob-2", sync_state: "synced" });
+  expect(
+    raw
+      .query("SELECT ref FROM sp_external_deletes WHERE ref='space/blob-2'")
+      .all(),
+  ).toHaveLength(0);
+  // Only Request B wrote audit rows (settings.update), never Request A (no consent.withdraw).
+  const audits = raw
+    .query("SELECT action FROM sp_audit_log ORDER BY id")
+    .all() as { action: string }[];
+  expect(audits).toHaveLength(auditBefore + 1);
+  expect(audits.some((a) => a.action === "consent.withdraw")).toBe(false);
+});
+
+test("Round 4 AA1: review-required member and host-forced agent turns stay proposed across cron and owner flushes", async () => {
+  const member: Principal = {
+    kind: "member",
+    ref: "member:bob",
+    scopeKeys: ["space"],
+    grants: ["read", "write"],
+  };
+  const raw = new Database(":memory:");
+  const db = sqlite(raw);
+  await ensureSchema(db);
+  const { flushDueSessions } = await import("../src/session-store");
+  const clock = { now: 1_700_000_000_000 };
+  const base = keysetPolicy();
+  const deps = {
+    db,
+    clock: () => clock.now,
+    privacy: defaultPrivacy(db),
+    scope: {
+      ...base,
+      async writable(p: Principal, k: string, input: any) {
+        if (p.ref === "agent:forced")
+          return { allowed: true, status: "proposed" as const };
+        return base.writable(p, k, input);
+      },
+    },
+  };
+  const api = createSpiegel(deps);
+  await api.admin.updateSettings(owner, { auto_approve_agent_writes: true });
+  const forcedAgent: Principal = {
+    kind: "agent",
+    ref: "agent:forced",
+    scopeKeys: ["space"],
+    grants: ["read", "write"],
+  };
+  const reader: Principal = {
+    kind: "agent",
+    ref: "agent:reader",
+    scopeKeys: ["space"],
+    grants: ["read"],
+  };
+
+  await api.sessions.append(member, {
+    scope: "space",
+    sessionId: "aa1-member",
+    messages: [{ id: "m1", role: "user", content: "Member review turn" }],
+  });
+  await api.sessions.append(forcedAgent, {
+    scope: "space",
+    sessionId: "aa1-forced",
+    messages: [{ id: "f1", role: "user", content: "Forced review turn" }],
+  });
+  clock.now += 11 * 60_000;
+  await flushDueSessions(deps, { idleMs: 600_000 });
+  const rows = raw
+    .query("SELECT source_ref, status FROM sp_memories ORDER BY id")
+    .all() as { source_ref: string; status: string }[];
+  expect(rows).toEqual([
+    { source_ref: "session:aa1-member", status: "proposed" },
+    { source_ref: "session:aa1-forced", status: "proposed" },
+  ]);
+  expect(
+    (await api.recall(reader, { query: "Member review" })).memories,
+  ).toHaveLength(0);
+
+  // Owner manual flush on a new turn from the same review-required callers also keeps proposed.
+  await api.sessions.append(member, {
+    scope: "space",
+    sessionId: "aa1-member-manual",
+    messages: [{ id: "m2", role: "user", content: "Member manual flush turn" }],
+  });
+  await api.sessions.flush(owner, "aa1-member-manual", { force: true });
+  expect(
+    raw
+      .query("SELECT status FROM sp_memories WHERE source_ref=?")
+      .get("session:aa1-member-manual"),
+  ).toEqual({ status: "proposed" });
+});
+
+test("Round 4 AA4 and AA7: distill honors explicit status proposed and stops mid-run when caller is suspended", async () => {
+  let genCalls = 0;
+  let suspendOnCall = false;
+  let apiRef!: ReturnType<typeof createSpiegel>;
+  const { raw, db, api } = makeFixture(undefined, {
+    model: "mock-distill-r4",
+    async json<T>(_sys: string, _user: string) {
+      genCalls++;
+      if (suspendOnCall && genCalls === 1) {
+        await apiRef.protect.principal(agent.ref, "suspend");
+        return {
+          keep: false,
+          kind: "observation",
+          title: "Skip",
+          memory: "Skip this short text",
+          evidence: "Skip",
+          confidence: 0.2,
+        } as T;
+      }
+      return {
+        keep: true,
+        kind: "decision",
+        title: "Tuesday delivery",
+        memory: "Tuesday delivery is required for all releases.",
+        evidence: "Tuesday delivery",
+        confidence: 0.99,
+      } as T;
+    },
+  });
+  apiRef = api;
+  await ensureSchema(db);
+  await api.admin.updateSettings(owner, {
+    enabled: true,
+    ai_enabled: true,
+    consent_at: Date.now(),
+    auto_approve_agent_writes: true,
+  });
+
+  // AA4: explicit status:"proposed" stays proposed for both owner and agent.
+  for (const caller of [owner, agent]) {
+    const r = await api.decisions.distill(caller, {
+      scope: "space",
+      transcript: "Decision: Tuesday delivery is required.",
+      propose: true,
+      status: "proposed",
+    });
+    expect(r.candidates[0]?.status).toBe("proposed");
+  }
+
+  // AA7: suspending caller during Window 1 aborts before Window 2 and 3 reserve/LLM calls.
+  genCalls = 0;
+  suspendOnCall = true;
+  const threeWindows = [
+    "Decision window 1: " + "alpha ".repeat(280),
+    "Decision window 2: " + "beta ".repeat(280),
+    "Decision window 3: " + "gamma ".repeat(280),
+  ].join("\n\n");
+  await expect(
+    api.decisions.distill(agent, {
+      scope: "space",
+      transcript: threeWindows,
+      maxWindows: 3,
+    }),
+  ).rejects.toThrow("FORBIDDEN");
+  expect(genCalls).toBe(1);
+  expect(
+    (
+      raw.query("SELECT sum(calls) n FROM sp_budget").get() as {
+        n: number | null;
+      }
+    ).n,
+  ).toBe(3); // 2 prior AA4 distill calls + 1 window before suspend; windows 2 & 3 never reserved.
+});
