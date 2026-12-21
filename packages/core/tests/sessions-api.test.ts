@@ -6,6 +6,7 @@ import { ensureSchema } from "../src/schema";
 import { defaultPrivacy, keysetPolicy } from "../src/policy";
 import { registry } from "../src/driver";
 import { splitSession } from "../src/sessions";
+import { redactSourceRef } from "../src/redact";
 import {
   sessions,
   splitSessionScan,
@@ -348,7 +349,7 @@ test("ten turn ends or ten idle minutes flush a document that holds tool call li
   expect(bodies).toContain("[tool: shell bun test]");
   expect(bodies).toContain("user: Review the parser module step a");
   expect(bodies).not.toContain("marmotlantern");
-  expect(saved.every((m) => m.status === "approved")).toBe(true);
+  expect(saved.every((m) => m.status === "proposed")).toBe(true);
   expect(saved.every((m) => m.source_ref === "session:builder")).toBe(true);
   const after = (await api.get(owner, "builder"))!.session;
   expect(after).toMatchObject({
@@ -816,4 +817,145 @@ test("a session id shared by two scopes needs a scope to resolve", async () => {
     removed: 1,
   });
   expect((await api.get(owner, "same"))!.session.scope).toBe("user:three");
+});
+
+test("sessions reject dot IDs and PII sessionIds, keep flushes proposed, scrub metadata/toolName and hide expired turns", async () => {
+  const { api, db, clock, memories } = await fixture();
+  await db.run(
+    "INSERT INTO sp_private_terms(term,kind) VALUES('ACME','private')",
+  );
+
+  // Hyphen/underscore-prefixed phones are caught by redactSourceRef.
+  for (const ref of [
+    "session:chat-090-1234-5678",
+    "session:chat_090-1234-5678",
+    "session:chat-212-555-1234",
+    "session:chat_212.555.1234",
+  ])
+    expect(redactSourceRef(ref).state).toBe("redacted");
+
+  // "." and ".." are rejected everywhere sessionId is validated.
+  for (const bad of [".", ".."]) {
+    await expect(
+      api.append(owner, {
+        scope: "space",
+        sessionId: bad,
+        messages: [say("d1", "user", "hello")],
+      }),
+    ).rejects.toThrow("INVALID_INPUT");
+    await expect(api.get(owner, bad)).rejects.toThrow("INVALID_INPUT");
+    await expect(
+      api.search(owner, { query: "hello", sessionId: bad }),
+    ).rejects.toThrow("INVALID_INPUT");
+    await expect(api.flush(owner, bad)).rejects.toThrow("INVALID_INPUT");
+    await expect(api.remove(owner, bad)).rejects.toThrow("INVALID_INPUT");
+  }
+
+  // PII sessionIds are rejected with PRIVACY_HOLD before creating a session row.
+  for (const pii of [
+    "taro@example.com",
+    "chat-090-1234-5678",
+    "chat_090-1234-5678",
+    "ACME-1",
+  ]) {
+    await expect(
+      api.append(owner, {
+        scope: "space",
+        sessionId: pii,
+        messages: [say("p1", "user", "hello")],
+      }),
+    ).rejects.toThrow("PRIVACY_HOLD");
+  }
+  expect(
+    (await db.all<{ n: number }>("SELECT count(*) n FROM sp_sessions"))[0].n,
+  ).toBe(0);
+
+  // Owner flush and owner auto-flush never promote agent-appended turns to approved.
+  await api.append(agent, {
+    scope: "space",
+    sessionId: "shared.agent",
+    messages: [say("ag1", "assistant", "Agent proposed summary")],
+  });
+  await api.flush(owner, "shared.agent");
+  expect((await memories()).at(-1)).toMatchObject({
+    status: "proposed",
+    source_ref: "session:shared.agent",
+  });
+
+  // Metadata URL with quote never corrupts metadata_json, and held metadata falls back to {}.
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "meta.url",
+    session: {
+      metadata: {
+        k: 'https://foo.com/"bar',
+        nested: { p: "https://example.com/2024/38123456789_abc.jpg" },
+      },
+    },
+    messages: [say("mu1", "user", "Check metadata parsing")],
+  });
+  const gotMeta = await api.get(owner, "meta.url");
+  expect(gotMeta!.session.metadata).toEqual({
+    k: 'https://foo.com"bar',
+    nested: { p: "https://example.com" },
+  });
+  expect((await api.list(owner)).items.length).toBeGreaterThan(0);
+
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "meta.held",
+    session: { metadata: { acct: "account 9876543210" } },
+    messages: [say("mh1", "user", "Check held metadata")],
+  });
+  expect((await api.get(owner, "meta.held"))!.session.metadata).toEqual({});
+
+  // toolName is scrubbed in append (redacted in DB/FTS, held turns blocked).
+  const tn = await api.append(owner, {
+    scope: "space",
+    sessionId: "tool.scrub",
+    messages: [
+      say("tn1", "tool", "ok", { toolName: "lookup_taro@example.com" }),
+      say("tn2", "tool", "ok", { toolName: "acct_9876543210" }),
+    ],
+  });
+  expect([tn.inserted, tn.held]).toEqual([2, 1]);
+  const tnGot = await api.get(owner, "tool.scrub");
+  expect(tnGot!.turns.map((t) => [t.clientMsgId, t.toolName])).toEqual([
+    ["tn1", "[メール]"],
+  ]);
+  expect((await api.search(owner, { query: "taro" })).hits).toEqual([]);
+  expect((await api.search(owner, { query: "9876543210" })).hits).toEqual([]);
+  const rawTools = await db.all<{ tool_name: string | null }>(
+    "SELECT tool_name FROM sp_session_turns WHERE client_msg_id IN ('tn1','tn2') ORDER BY seq",
+  );
+  expect(rawTools).toEqual([{ tool_name: "[メール]" }, { tool_name: null }]);
+
+  // Expired turns are hidden from get, search, search context and flush BEFORE sweep runs.
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "expiring",
+    session: { retentionDays: 1 },
+    messages: [say("e1", "user", "Old marigoldcontext turn before expiry")],
+  });
+  clock.now += 2 * DAY;
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "expiring",
+    messages: [say("e2", "user", "Fresh marigoldcontext turn after expiry")],
+  });
+  // Without calling sweepExpiredSessionTurns, turn e1 is already expired.
+  const expGot = await api.get(owner, "expiring");
+  expect(expGot!.turns.map((t) => t.clientMsgId)).toEqual(["e2"]);
+  const expSearch = await api.search(owner, {
+    query: "marigoldcontext",
+    sessionId: "expiring",
+    contextTurns: 2,
+  });
+  expect(expSearch.hits.map((h) => h.seq)).toEqual([2]);
+  expect(expSearch.hits[0].context).toEqual([]);
+  await api.flush(owner, "expiring");
+  const flushedExp = (await memories()).at(-1)!;
+  expect(flushedExp.source_ref).toBe("session:expiring");
+  expect(flushedExp.body).toContain("Fresh marigoldcontext");
+  expect(flushedExp.body).not.toContain("Old marigoldcontext");
 });

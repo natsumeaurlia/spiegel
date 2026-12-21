@@ -108,6 +108,28 @@ export function interleaveTop<
   for (const x of ranked) if (keep.size < limit) keep.add(x);
   return ranked.filter((x) => keep.has(x));
 }
+const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+/** Clamp `[a, b]` to `text` without splitting a UTF-16 surrogate pair. */
+export function safeSpan(text: string, a: number, b: number): [number, number] {
+  let start = Math.max(0, Math.min(text.length, a));
+  let end = Math.max(start, Math.min(text.length, b));
+  if (
+    start > 0 &&
+    start < end &&
+    isLow(text.charCodeAt(start)) &&
+    isHigh(text.charCodeAt(start - 1))
+  )
+    start++;
+  if (
+    end > start &&
+    end < text.length &&
+    isHigh(text.charCodeAt(end - 1)) &&
+    isLow(text.charCodeAt(end))
+  )
+    end--;
+  return [start, end];
+}
 export function excerptWindows(
   text: string,
   units: string[],
@@ -150,7 +172,7 @@ export function excerptWindows(
       }
     }
     if (round && !best) break;
-    spans.push([start, Math.min(text.length, start + chars)]);
+    spans.push(safeSpan(text, start, start + chars));
   }
   return spans;
 }

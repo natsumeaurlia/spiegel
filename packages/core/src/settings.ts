@@ -64,7 +64,7 @@ export const defaults: SpiegelConfig = {
   mmr: { lambda: 0.7 },
   rerank: {
     max: 40,
-    tokens: 24000,
+    tokens: 27000,
     excerptChars: 1800,
     closeGap: 0.15,
     weight: 0.7,

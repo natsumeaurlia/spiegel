@@ -23,8 +23,17 @@ import { registry } from "../src/driver";
 import { columns, type Row } from "../src/policy";
 import { reindex } from "../src/queue";
 import { settings } from "../src/settings";
-import { imprintWeights } from "../src/recall/imprint";
+import {
+  imprintWeights,
+  profileDf,
+  imprintQuery,
+  type UnitDf,
+} from "../src/recall/imprint";
+import { excerptWindows } from "../src/recall/ranking";
 import { relationWeights } from "../src/recall/graph";
+import { and } from "../src/driver";
+import { visible } from "../src/policy";
+import { clean } from "../src/store";
 afterAll(() => {
   if (process.env.SQL_CAPTURE)
     appendFileSync(
@@ -622,4 +631,265 @@ test("includeProfile adds current profile cards without grounding an abstention"
   const steps = plan(h, "recall.profile_cards");
   expect(steps.some((x) => x.startsWith("SEARCH v USING"))).toBe(true);
   expect(steps.some((x) => /^SCAN (m|v|t)\b/.test(x))).toBe(false);
+});
+
+test("IMPRINT uses materialized CTE, filters absent units and respects lifecycleAllowed", async () => {
+  const { db, deps, api } = await base();
+  const current = (
+    await api.retain(owner, {
+      scope: "space",
+      body: "Cobalt turbine maintenance manual current edition.",
+      source: { ref: "doc-a" },
+    })
+  ).memories[0].id;
+  const superseded = (
+    await api.retain(owner, {
+      scope: "space",
+      body: "Cobalt turbine maintenance manual retired superseded edition.",
+      source: { ref: "doc-b" },
+    })
+  ).memories[0].id;
+  await db.run("UPDATE sp_memories SET lifecycle='superseded' WHERE id=?", [
+    superseded,
+  ]);
+  const historical = (
+    await api.retain(owner, {
+      scope: "space",
+      body: "Cobalt turbine maintenance manual historical archive edition.",
+      source: { ref: "doc-c" },
+      lifecycle: "historical",
+    })
+  ).memories[0].id;
+  for (let i = 0; i < 6; i++)
+    await api.retain(owner, {
+      scope: "space",
+      body: `Unrelated garden ledger entry ${i}.`,
+    });
+
+  // SQL imprintQuery uses MATERIALIZED CTE, drops absent units and equals JS imprintLeg exactly.
+  const units = ["cobalt", "turbine", "absentunit"];
+  const where = and(visible(deps, owner), clean);
+  const dfStmt = profileDf(units, where, 60000);
+  const dfRows = await db.all<UnitDf>(dfStmt.sql, dfStmt.binds);
+  const qStmt = imprintQuery(units, dfRows, { docs: 9, sources: 9 }, where, 10);
+  expect(qStmt.sql).toContain("WITH r AS MATERIALIZED");
+  expect(qStmt.binds[0]).not.toContain("absentunit");
+  const sqlHits = await db.all<{ id: number; score: number }>(
+    qStmt.sql,
+    qStmt.binds,
+  );
+  const rawRows = await db.all<{ k: number; id: number; s: string }>(
+    `SELECT j.key k,m.id id,coalesce(m.source_ref,'#'||m.id) s FROM json_each(?) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value AND ${where.sql}`,
+    [JSON.stringify(units.map((u) => `"${u}"`)), ...where.binds],
+  );
+  const jsHits = imprintLeg(rawRows, { docs: 9, sources: 9 }, 10);
+  expect(sqlHits.map((x) => x.id)).toEqual(jsHits.map((x) => x.id));
+  const maxDiff = Math.max(
+    0,
+    ...sqlHits.map((x, i) => Math.abs(x.score - jsHits[i].score)),
+  );
+  expect(maxDiff).toBeLessThanOrEqual(1e-12);
+
+  // Recall excludes superseded/historical memories from legs.imprint by default.
+  const r = await api.recall(reader, {
+    query: "cobalt turbine maintenance",
+    explain: true,
+  });
+  const imprintIds = r
+    .explain!.results.filter((x) => x.legs.some((l) => l.leg === "imprint"))
+    .map((x) => x.id);
+  expect(imprintIds).toContain(current);
+  expect(imprintIds).not.toContain(superseded);
+  expect(imprintIds).not.toContain(historical);
+});
+
+test("drilldown bounds per-source scan to +-32 around anchor and excludes filtered anchors", async () => {
+  const { api, deps } = await base({
+    gate: { ...defaults.gate, listK: 8 },
+    graph: { ...defaults.graph, T: 0 },
+    calibration: {
+      local: { accept: 2, floor: -50, band: 2, near: -6, shift: 0, temp: 1 },
+    },
+  });
+  await api.admin.updateSettings(owner, budget);
+  const seen: string[] = [];
+  deps.reranker = {
+    model: "local",
+    scale: "logit",
+    rank: async (_q, texts) => {
+      seen.push(...texts);
+      return texts.map((t) => (t.includes("Calibrated") ? 5 : -3));
+    },
+  };
+  for (let i = 0; i < 3; i++)
+    await api.retain(owner, {
+      scope: "space",
+      body: `Pump valve anchor chunk ${i} at seq ${i}.`,
+      source: { ref: "manual-a", seq: i },
+    });
+  const near = (
+    await api.retain(owner, {
+      scope: "space",
+      body: "Calibrated torque spec inside window.",
+      source: { ref: "manual-a", seq: 20 },
+    })
+  ).memories[0].id;
+  const far = (
+    await api.retain(owner, {
+      scope: "space",
+      body: "Calibrated faraway spec beyond window.",
+      source: { ref: "manual-a", seq: 80 },
+    })
+  ).memories[0].id;
+  for (let i = 0; i < 8; i++)
+    await api.retain(owner, {
+      scope: "space",
+      body: `Unrelated archive note ${i}.`,
+    });
+
+  const res = await api.recall(reader, {
+    query: "pump valve anchor",
+    dedupe: "none",
+  });
+  expect(seen.some((t) => t.includes("inside window"))).toBe(true);
+  expect(seen.some((t) => t.includes("beyond window"))).toBe(false);
+  expect(res.memories.some((m) => m.id === near)).toBe(true);
+  expect(res.memories.some((m) => m.id === far)).toBe(false);
+});
+
+test("fits stays surrogate-safe on astral chars, abstain off keeps oversized hit, and rerank.tokens is 27000", async () => {
+  expect(defaults.rerank.tokens).toBe(27000);
+  const lone =
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const emojiDoc = "a".repeat(199) + "😀" + "b".repeat(50) + "😀".repeat(120);
+  for (const chars of [200, 201, 202, 250, 251]) {
+    const [a, b] = excerptWindows(emojiDoc, ["target"], { chars })[0];
+    const slice = emojiDoc.slice(a, b);
+    expect(slice.length).toBeLessThanOrEqual(chars);
+    expect(slice).not.toMatch(lone);
+  }
+
+  const { api } = await base();
+  const oversized =
+    "Lantern spare part catalog entry. " + "ab😀".repeat(260) + " end.";
+  await api.retain(owner, {
+    scope: "space",
+    body: oversized,
+  });
+  for (let i = 0; i < 10; i++)
+    await api.retain(owner, {
+      scope: "space",
+      body: `Spare part shelf row ${i}.`,
+    });
+  for (let i = 0; i < 25; i++)
+    await api.retain(owner, {
+      scope: "space",
+      body: `Unrelated warehouse docket ${i}.`,
+    });
+
+  // spanPreserve: false must never slice through a surrogate pair.
+  const cut = await api.recall(reader, {
+    query: "lantern spare part",
+    abstain: "off",
+    maxTokens: 200,
+    spanPreserve: false,
+  });
+  expect(cut.memories.length).toBeGreaterThan(0);
+  for (const m of cut.memories) expect(m.body).not.toMatch(lone);
+
+  // abstain: "off" with an ungrounded oversized memory (default spanPreserve) keeps the top hit instead of dropping all.
+  const { api: bigOnly } = await base();
+  const huge = "Quicksilver valve specification. " + "detail ".repeat(200);
+  await bigOnly.retain(owner, { scope: "space", body: huge });
+  for (let i = 0; i < 20; i++)
+    await bigOnly.retain(owner, {
+      scope: "space",
+      body: `Unrelated warehouse ledger ${i}.`,
+    });
+  const kept = await bigOnly.recall(reader, {
+    query: "quicksilver alpha beta gamma delta",
+    abstain: "off",
+    maxTokens: 200,
+  });
+  expect(kept.grounded).toBe(false);
+  expect(kept.abstained).toBeNull();
+  expect(kept.memories.length).toBe(1);
+  expect(kept.memories[0].body).toBe(huge.trim());
+});
+
+test("recall.profile_cards selects newest profile + timeline across 4 rows and respects asOf", async () => {
+  const { db, api } = await base();
+  const t1 = Date.UTC(2024, 0, 10),
+    t2 = Date.UTC(2024, 5, 10),
+    t3 = Date.UTC(2025, 0, 10);
+  const addCard = async (
+    body: string,
+    tag: string,
+    updatedAt: number,
+    valid?: { from?: number; until?: number },
+  ) => {
+    const id = (
+      await api.retain(owner, {
+        scope: "space",
+        kind: "card",
+        body,
+        tags: [tag],
+        valid,
+      })
+    ).memories[0].id;
+    await db.run("UPDATE sp_memories SET updated_at=? WHERE id=?", [
+      updatedAt,
+      id,
+    ]);
+    return id;
+  };
+  await addCard("Timeline: oldest milestone.", "card:timeline", t1);
+  await addCard("Profile: older profile.", "card:profile", t2);
+  await addCard("Profile: newest profile.", "card:profile", t3);
+  await addCard("Profile: valid only in 2024.", "card:profile", t1 + 1000, {
+    from: Date.UTC(2024, 0, 1),
+    until: Date.UTC(2024, 11, 31),
+  });
+  await api.retain(owner, {
+    scope: "space",
+    body: "Harbor winch maintenance schedule.",
+  });
+  for (let i = 0; i < 4; i++)
+    await api.retain(owner, {
+      scope: "space",
+      body: `Unrelated pier note ${i}.`,
+    });
+
+  // Two newer profile cards must not crowd out the timeline card.
+  const nowRes = await api.recall(reader, {
+    query: "harbor winch maintenance",
+    includeProfile: true,
+  });
+  const nowCards = nowRes.memories
+    .filter((m) => m.match_legs.includes("profile"))
+    .map((m) => m.body)
+    .sort();
+  expect(nowCards).toEqual([
+    "Profile: newest profile.",
+    "Timeline: oldest milestone.",
+  ]);
+
+  // asOf evaluates card valid_from/valid_until against asOf instead of wall clock.
+  await db.run(
+    "UPDATE sp_memories SET valid_from=? WHERE body='Profile: newest profile.' OR body='Profile: older profile.'",
+    [Date.UTC(2025, 0, 1)],
+  );
+  const pastRes = await api.recall(reader, {
+    query: "harbor winch maintenance",
+    includeProfile: true,
+    asOf: Date.UTC(2024, 6, 1),
+  });
+  const pastCards = pastRes.memories
+    .filter((m) => m.match_legs.includes("profile"))
+    .map((m) => m.body)
+    .sort();
+  expect(pastCards).toEqual([
+    "Profile: valid only in 2024.",
+    "Timeline: oldest milestone.",
+  ]);
 });

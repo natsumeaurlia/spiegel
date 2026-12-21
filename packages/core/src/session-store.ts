@@ -11,6 +11,7 @@ import {
 import { splitSession } from "./sessions";
 import { now, store } from "./store";
 import { settings } from "./settings";
+import { redactSourceRef } from "./redact";
 
 export interface SessionConfigInput {
   document?: boolean;
@@ -216,6 +217,8 @@ interface TurnRow {
 }
 
 const ID = /^[a-zA-Z0-9._:@-]{1,128}$/;
+const validId = (s: unknown): s is string =>
+  typeof s === "string" && s !== "." && s !== ".." && ID.test(s);
 const ROLES = ["user", "assistant", "system", "tool", "developer"];
 const TARGETS = [
   "path",
@@ -341,6 +344,16 @@ function render(t: Pick<TurnRow, "role" | "content" | "tool_calls_json">) {
     lines.push(`[tool: ${c.name}${target(c.arguments)}]`);
   return lines.join("\n");
 }
+const parseMeta = (json: string): Record<string, unknown> => {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+      return parsed as Record<string, unknown>;
+  } catch {
+    /* Corrupted metadata falls back to an empty object. */
+  }
+  return {};
+};
 const sessionView = (s: SessionRow): SessionView => ({
   id: s.id,
   sessionId: s.session_id,
@@ -352,7 +365,7 @@ const sessionView = (s: SessionRow): SessionView => ({
   dropSavedTurns: !!s.drop_saved_turns,
   retentionDays: s.retention_days,
   chunking: s.chunking,
-  metadata: JSON.parse(s.metadata_json),
+  metadata: parseMeta(s.metadata_json),
   lastSeq: s.last_seq,
   flushedSeq: s.flushed_seq,
   pendingTurnEnds: s.pending_turn_ends,
@@ -402,7 +415,8 @@ function configOf(c: SessionConfigInput = {}) {
           typeof c.metadata === "object" &&
           !Array.isArray(c.metadata))),
   );
-  const metadata = JSON.stringify(c.metadata ?? {});
+  const metadataObj = c.metadata ?? {};
+  const metadata = JSON.stringify(metadataObj);
   check(metadata.length <= 4000);
   return {
     document: flag(c.document, true),
@@ -411,7 +425,7 @@ function configOf(c: SessionConfigInput = {}) {
     retention: c.retentionDays ?? 7,
     chunking: c.chunking ?? "fixed",
     title: c.title ?? "",
-    metadata,
+    metadata: metadataObj,
   };
 }
 function messageOf(m: SessionMessageInput) {
@@ -472,7 +486,6 @@ async function flushSession(
   p: Principal,
   s: SessionRow,
   force = false,
-  status?: "proposed",
 ): Promise<SessionFlushResult> {
   const result = {
     sessionId: s.session_id,
@@ -488,7 +501,7 @@ async function flushSession(
     d.db,
     stmt(
       "session.unflushed",
-      sql`SELECT seq,role,content,tool_calls_json,created_at FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>${s.flushed_seq} AND t.seq<=${s.last_seq} AND ${shown} ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
+      sql`SELECT seq,role,content,tool_calls_json,created_at FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>${s.flushed_seq} AND t.seq<=${s.last_seq} AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${now(d)}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
     ),
   );
   // Held turns and tool results are passed over too, or the session would stay due forever.
@@ -528,7 +541,7 @@ async function flushSession(
             seq: s.flush_batch * 1000 + i,
           },
           mentionedAt: c.start,
-          status,
+          status: "proposed",
           extractFacts,
         })
       ).created;
@@ -576,7 +589,7 @@ export async function flushDueSessions(
         kind: "owner",
         scopeKeys: [s.scope_key],
       };
-      const r = await flushSession(d, p, s, false, "proposed");
+      const r = await flushSession(d, p, s, false);
       out.sessions++;
       out.chunks += r.chunks;
       out.retained += r.retained;
@@ -604,7 +617,7 @@ export async function sweepExpiredSessionTurns(
 export function sessions(d: SpiegelDeps): SessionsApi {
   const db = d.db;
   async function find(p: Principal, sessionId: string, scope?: string[]) {
-    check(typeof sessionId === "string" && ID.test(sessionId));
+    check(validId(sessionId));
     const rows = await read<SessionRow>(
       db,
       stmt(
@@ -629,8 +642,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         req.scope.length > 0 &&
         req.scope.length <= 64 &&
         !req.scope.startsWith("!") &&
-        typeof req.sessionId === "string" &&
-        ID.test(req.sessionId) &&
+        validId(req.sessionId) &&
         Array.isArray(req.messages) &&
         req.messages.length > 0 &&
         req.messages.length <= 100 &&
@@ -646,15 +658,62 @@ export function sessions(d: SpiegelDeps): SessionsApi {
     check(decision.allowed, "FORBIDDEN");
     const key = decision.forceScope ?? req.scope,
       terms = await safeTerms(d.privacy);
+    check(
+      !!terms &&
+        redactSourceRef("session:" + req.sessionId, terms).state === "clean",
+      "PRIVACY_HOLD",
+    );
     const scrubbed = (s: string) =>
       s ? scrub(d.privacy, terms, s) : { text: "", state: "clean" as const };
+    const scrubMetaValue = (v: unknown): { value: unknown; held: boolean } => {
+      if (typeof v === "string") {
+        const r = scrubbed(v);
+        return { value: r.text, held: r.state === "held" };
+      }
+      if (Array.isArray(v)) {
+        const out: unknown[] = [];
+        for (const item of v) {
+          const r = scrubMetaValue(item);
+          if (r.held) return { value: null, held: true };
+          out.push(r.value);
+        }
+        return { value: out, held: false };
+      }
+      if (v && typeof v === "object") {
+        const out: Record<string, unknown> = {};
+        for (const [k, val] of Object.entries(v)) {
+          const rk = scrubbed(k);
+          if (rk.state === "held") return { value: null, held: true };
+          const rv = scrubMetaValue(val);
+          if (rv.held) return { value: null, held: true };
+          out[rk.text] = rv.value;
+        }
+        return { value: out, held: false };
+      }
+      return { value: v, held: false };
+    };
     const title = scrubbed(config.title),
-      metadata = scrubbed(config.metadata);
+      metaScrubbed = scrubMetaValue(config.metadata);
+    let metadataJson = "{}";
+    if (!metaScrubbed.held) {
+      try {
+        const s = JSON.stringify(metaScrubbed.value);
+        if (s.length <= 4000) {
+          const parsed: unknown = JSON.parse(s);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+            metadataJson = s;
+        }
+      } catch {
+        metadataJson = "{}";
+      }
+    }
     const prepared = input.map((m) => {
       const [content, calls, output] = [m.content, m.calls, m.output].map(
         scrubbed,
       );
-      let held = [content, calls, output].some((x) => x.state === "held");
+      const toolName = m.toolName ? scrubbed(m.toolName) : null;
+      const parts = [content, calls, output, ...(toolName ? [toolName] : [])];
+      let held = parts.some((x) => x.state === "held");
       try {
         check(Array.isArray(JSON.parse(calls.text)));
       } catch {
@@ -662,10 +721,21 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       }
       const state = held
         ? "held"
-        : [content, calls, output].some((x) => x.state === "redacted")
+        : parts.some((x) => x.state === "redacted")
           ? "redacted"
           : "clean";
-      return { ...m, content, calls, output, state };
+      return {
+        ...m,
+        content,
+        calls,
+        output,
+        toolName: toolName
+          ? toolName.state === "held"
+            ? null
+            : toolName.text
+          : null,
+        state,
+      };
     });
     const at = sql`s.scope_key=${key} AND s.session_id=${req.sessionId}`;
     for (let attempt = 0; ; attempt++) {
@@ -674,7 +744,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         put(
           "session.create",
           sql`INSERT OR IGNORE INTO sp_sessions(scope_key,session_id,is_internal,owner_ref,title,document_enabled,index_tool_output,drop_saved_turns,retention_days,chunking,metadata_json,last_activity_at,created_at)
- SELECT ${key},${req.sessionId},${+internal(key)},${decision.ownerRef ?? null},${title.state === "held" ? "" : title.text},${config.document},${config.index},${config.drop},${config.retention},${config.chunking},${metadata.state === "held" ? "{}" : metadata.text},${time},${time} WHERE NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended')`,
+ SELECT ${key},${req.sessionId},${+internal(key)},${decision.ownerRef ?? null},${title.state === "held" ? "" : title.text},${config.document},${config.index},${config.drop},${config.retention},${config.chunking},${metadataJson},${time},${time} WHERE NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended')`,
         ),
         stmt(
           "session.open",
@@ -757,7 +827,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       if (advanced.document_enabled && advanced.pending_turn_ends >= 10)
         try {
           result.retained = (
-            await flushSession(d, p, advanced, false, req.status)
+            await flushSession(d, p, advanced, false)
           ).retained;
           result.flushed = true;
         } catch {
@@ -803,7 +873,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         db,
         stmt(
           "session.turns",
-          sql`SELECT * FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>${after} AND ${shown} ORDER BY t.seq LIMIT ${limit + 1}`,
+          sql`SELECT * FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>${after} AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${now(d)}) ORDER BY t.seq LIMIT ${limit + 1}`,
           "visible",
         ),
       );
@@ -819,8 +889,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
           typeof req.query === "string" &&
           !!req.query.trim() &&
           new TextEncoder().encode(req.query).length <= 1024 &&
-          (req.sessionId === undefined ||
-            (typeof req.sessionId === "string" && ID.test(req.sessionId))) &&
+          (req.sessionId === undefined || validId(req.sessionId)) &&
           (req.role === undefined || ROLES.includes(req.role)) &&
           (req.contextTurns === undefined || Number.isFinite(req.contextTurns)),
       );
@@ -834,7 +903,12 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       const q = scrub(d.privacy, await safeTerms(d.privacy), req.query);
       const expr = q.state === "held" ? "" : matchExpr(q.text);
       if (!expr) return empty;
-      const where = [access(d, p, scope), shown];
+      const time = now(d);
+      const where = [
+        access(d, p, scope),
+        shown,
+        sql`(t.expires_at IS NULL OR t.expires_at>${time})`,
+      ];
       if (req.sessionId) where.push(sql`s.session_id=${req.sessionId}`);
       if (req.role) where.push(sql`t.role=${req.role}`);
       if (after !== null) where.push(sql`t.created_at>=${after}`);
@@ -855,7 +929,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
               db,
               stmt(
                 "session.context",
-                sql`SELECT j.key k,t.seq,t.role,t.content,t.tool_calls_json,t.tool_name,t.created_at FROM json_each(${JSON.stringify(rows.map((r) => [r.session_pk, r.seq]))}) j CROSS JOIN sp_session_turns t ON t.session_pk=j.value->>0 AND t.seq BETWEEN (j.value->>1)-${around} AND (j.value->>1)+${around} WHERE t.seq<>j.value->>1 AND ${shown} ORDER BY j.key,t.seq LIMIT 500`,
+                sql`SELECT j.key k,t.seq,t.role,t.content,t.tool_calls_json,t.tool_name,t.created_at FROM json_each(${JSON.stringify(rows.map((r) => [r.session_pk, r.seq]))}) j CROSS JOIN sp_session_turns t ON t.session_pk=j.value->>0 AND t.seq BETWEEN (j.value->>1)-${around} AND (j.value->>1)+${around} WHERE t.seq<>j.value->>1 AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY j.key,t.seq LIMIT 500`,
                 "visible",
               ),
             )
@@ -892,7 +966,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       );
       const s = await find(p, sessionId, opts.scope);
       check(s, "FORBIDDEN");
-      return flushSession(d, p, s, opts.force, opts.status);
+      return flushSession(d, p, s, opts.force);
     },
     async remove(p, sessionId, opts = {}) {
       writer(p);
