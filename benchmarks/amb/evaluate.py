@@ -271,8 +271,8 @@ if __name__ == "__main__":
     args = a.parse_args()
     assert args.tag.replace("-", "").isalnum()
     if any(
-        x.startswith(("bun tasklog_bridge.ts", "python evaluate.py --split"))
-        or "/tasklog_bridge.ts" in x.split(" ")[1:2]
+        x.split(" ")[1:2] == ["benchmarks/amb/spiegel_bridge.ts"]
+        or x.endswith("/spiegel_bridge.ts")
         for x in subprocess.check_output(
             ["ps", "-Ao", "command="], text=True
         ).splitlines()

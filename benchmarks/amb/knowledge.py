@@ -53,13 +53,16 @@ def data(name):
     import pyarrow.parquet as pq
 
     rows = questions(name)
+    # The bank holds only sessions a development question cites, so no held-out document is loaded, even as noise.
+    cited = {g["session_id"] for q in rows for g in q["gold"]}
     refs = local(kd.RECALL_EVAL_REPO, None, kd.RECALL_EVAL_SETS[name][1])
     groups = defaultdict(set)
     for line in refs.read_text().splitlines():
         item = json.loads(line)
-        groups[local(item["repo"], item["revision"], item["path"])].add(
-            item["session_id"]
-        )
+        if item["session_id"] in cited:
+            groups[local(item["repo"], item["revision"], item["path"])].add(
+                item["session_id"]
+            )
     offsets, items, corpus = {}, [], []
     for path, ids in groups.items():
         table = pq.read_table(
