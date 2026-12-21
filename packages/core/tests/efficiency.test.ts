@@ -157,9 +157,17 @@ test("IMPRINT ranked in D1 equals the JS ranking and moves only unit counts and 
   );
   expect(rows.length).toBeGreaterThan(100);
   const stats = { docs: 70, sources: 9 };
-  const df = profileDf(units, where),
+  const df = profileDf(units, where, 60000),
     counted = await db.all<UnitDf>(df.sql, df.binds);
   expect(counted.length).toBe(5);
+  // A capped read adds up to the cap, which the pipeline treats as truncated.
+  const capped = profileDf(units, where, 40);
+  expect(
+    (await db.all<UnitDf>(capped.sql, capped.binds)).reduce(
+      (a, x) => a + x.docs,
+      0,
+    ),
+  ).toBe(40);
   const q = imprintQuery(units, counted, stats, where, 50),
     hits = await db.all<{ id: number; score: number }>(q.sql, q.binds);
   const expected = imprintLeg(rows, stats, 50);
@@ -370,6 +378,15 @@ test("fewer vectors: extracted parents and closed memories drop theirs, empty sc
   const stored = [...vectors.items.keys()];
   expect(stored.some((k) => k.startsWith(`sp-m${parent}-`))).toBe(false);
   expect(facts.every((x) => stored.includes(x.vector_id!))).toBe(true);
+  // Once its facts are closed and purged, the parent takes its vector back.
+  await db.run(
+    "UPDATE sp_memories SET lifecycle='superseded' WHERE origin='ai'",
+  );
+  await api.jobs.queue({ limit: 20 });
+  await api.jobs.queue({ limit: 20 });
+  const back = (await memory(db, parent)).vector_id;
+  expect(back).not.toBeNull();
+  expect(vectors.items.has(back!)).toBe(true);
   // A superseded memory gives up its vector and stays in full-text search.
   const old = (
     await api.retain(owner, { scope: "space", body: "Billing runs on MySQL" })
@@ -439,7 +456,7 @@ test("fewer vectors: extracted parents and closed memories drop theirs, empty sc
   indexed(h, "vector.parent");
 });
 
-test("the information gate skips atomic statements and chunks of one source share one call", async () => {
+test("the information gate skips atomic statements and chunks of one source and audience share one call", async () => {
   expect(shouldExtractFacts("Billing runs on Postgres.")).toBe(false);
   expect(shouldExtractFacts("請求は Postgres で動く")).toBe(false);
   for (const body of [
@@ -471,11 +488,19 @@ test("the information gate skips atomic statements and chunks of one source shar
         canonical_name: "",
       });
       return {
-        facts: [
-          fact(0, "The billing service moved from MySQL to Postgres in 2025."),
-          fact(1, "The reporting jobs read from the Postgres replica nightly."),
-          fact(7, "A fact that names no chunk of the request."),
-        ],
+        facts: user.includes("Chunk 0")
+          ? [
+              fact(
+                0,
+                "The billing service moved from MySQL to Postgres in 2025.",
+              ),
+              fact(
+                1,
+                "The reporting jobs read from the Postgres replica nightly.",
+              ),
+              fact(7, "A fact that names no chunk of the request."),
+            ]
+          : [fact(0, "Finance reads the archived invoices every month.")],
       } as T;
     },
   };
@@ -492,16 +517,19 @@ test("the information gate skips atomic statements and chunks of one source shar
       .then((r) => r.memories[0].id);
   const ids = [
     await chunk("Billing moved to Postgres. It used MySQL before.", 0, "team"),
-    await chunk("Reports read the replica. They run every night.", 1, "space"),
+    await chunk("Reports read the replica. They run every night.", 1, "team"),
     await chunk("Postgres is the store", 2, "team"),
+    await chunk("Invoices go to cold storage. Finance reads them.", 3, "space"),
   ];
   expect((await api.jobs.queue({ limit: 20 })).failed).toBe(0);
-  expect(calls).toHaveLength(1);
+  // The chunk with other readers goes alone.
+  expect(calls).toHaveLength(2);
   expect(calls[0].user).toContain("Chunk 0\nMentioned:");
   expect(calls[0].user).toContain("Chunk 1\nMentioned:");
   expect(calls[0].user).not.toContain("Postgres is the store");
   expect(calls[0].system).toContain("chunk_index");
   expect(calls[0].max).toBe(24);
+  expect(calls[1].user).not.toContain("Chunk");
   const made = await db.all<{
     parent: number;
     version: number;
@@ -512,7 +540,8 @@ test("the information gate skips atomic statements and chunks of one source shar
   );
   expect(made).toEqual([
     { parent: ids[0], version: 1, visibility: "team", pinned: ids[0] },
-    { parent: ids[1], version: 1, visibility: "space", pinned: ids[1] },
+    { parent: ids[1], version: 1, visibility: "team", pinned: ids[1] },
+    { parent: ids[3], version: 1, visibility: "space", pinned: ids[3] },
   ]);
   // Every chunk is marked, including the one the gate kept from the model.
   expect(

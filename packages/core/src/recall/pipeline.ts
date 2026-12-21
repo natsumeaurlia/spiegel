@@ -50,6 +50,7 @@ import {
 import { profileDf, imprintQuery, type UnitDf } from "./imprint";
 import { lnChance, admit, byMargin, confirm } from "./gate";
 const PROFILE_DF_CAP = 2000;
+const PROFILE_ROW_LIMIT = 60000;
 const ARMS = ["ident", "dense", "imprint", "graph", "tag", "body_strict"];
 const profileCard = (x: RecalledMemory) => x.match_legs.includes("profile");
 const ruleEvidence = {
@@ -540,15 +541,19 @@ export async function recall(
     ]),
     profiled.length
       ? db
-          .batch([profileDf(profiled, readable)])
+          .batch([profileDf(profiled, readable, PROFILE_ROW_LIMIT)])
           .then(([r]) => r.rows as UnitDf[])
       : [],
   ]);
   if (profiled.length) explain.d1_round_trips++;
   for (const x of found) if (x) queries.push(x);
+  // Counts cut at the row limit are short, so IMPRINT and the unit counts sit this query out.
+  const truncated =
+    unitRows.reduce((a, x) => a + x.docs, 0) >= PROFILE_ROW_LIMIT;
   // IMPRINT ignores tag, lifecycle-as-of and hard time filters, so it only ranks when none applies.
   if (
     unitRows.length &&
+    !truncated &&
     tags.predicate.sql === "1" &&
     asOf === null &&
     !(intent.hard && window && !options.soft)
@@ -587,7 +592,9 @@ export async function recall(
       legs.imprint = r.rows as Hit[];
     else collect(queries[i].name.slice(4), r.rows as Hit[]);
   }
-  const unitDocs = new Map(unitRows.map((x) => [profiled[x.k], x.docs])),
+  const unitDocs = new Map(
+      truncated ? [] : unitRows.map((x) => [profiled[x.k], x.docs]),
+    ),
     profiledSet = new Set(profiled);
   const avgTokens = Math.max(
     1,
@@ -595,7 +602,7 @@ export async function recall(
   );
   const unitDf = (u: string) =>
     unitDocs.get(u) ??
-    (profiledSet.has(u)
+    (!truncated && profiledSet.has(u)
       ? 0
       : Math.min(scopeStats.docs, df.get(u) ?? scopeStats.docs));
   const scored = unique([...body, ...terms.ident]);

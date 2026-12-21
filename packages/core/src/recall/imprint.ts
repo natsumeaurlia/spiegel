@@ -97,10 +97,11 @@ export function imprintLeg(
 const phrases = (units: string[]) =>
   units.map((u) => ['"' + u.replaceAll('"', '""') + '"']);
 /** One row per query unit: how many readable memories and sources hold it. */
-export const profileDf = (units: string[], where: SqlFragment) =>
+/** Counts read at most `cap` matches; counts that add up to `cap` may be short. */
+export const profileDf = (units: string[], where: SqlFragment, cap: number) =>
   stmt(
     "recall.profile_df",
-    sql`SELECT j.key k,count(*) docs,count(DISTINCT coalesce(m.source_ref,'#'||m.id)) sources FROM json_each(${JSON.stringify(phrases(units))}) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value->>0 AND ${where} GROUP BY j.key`,
+    sql`SELECT k,count(*) docs,count(DISTINCT s) sources FROM (SELECT j.key k,coalesce(m.source_ref,'#'||m.id) s FROM json_each(${JSON.stringify(phrases(units))}) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value->>0 AND ${where} LIMIT ${cap}) r GROUP BY k`,
     "visible",
   );
 /** `imprintLeg` scored in D1: only the best `limit` memories leave the database. */

@@ -368,11 +368,11 @@ export function jobs(d: SpiegelDeps): JobsApi {
           );
           const targets = new Map(
             (
-              await read<Row>(
+              await read<Row & { source_keys: string | null }>(
                 db,
                 stmt(
                   "queue.target",
-                  sql`SELECT ${columns} FROM json_each(${JSON.stringify(pending.map((x) => Number(x.target_id)))}) j CROSS JOIN sp_memories m ON m.id=j.value WHERE m.status='approved' AND m.privacy_state IN ('clean','redacted') LIMIT 100`,
+                  sql`SELECT ${columns},(SELECT group_concat(s.visibility_key,' ') FROM sp_memory_sources s WHERE s.memory_id=m.id) source_keys FROM json_each(${JSON.stringify(pending.map((x) => Number(x.target_id)))}) j CROSS JOIN sp_memories m ON m.id=j.value WHERE m.status='approved' AND m.privacy_state IN ('clean','redacted') LIMIT 100`,
                 ),
               )
             ).map((m) => [String(m.id), m]),
@@ -385,7 +385,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
               ? m
               : undefined;
           };
-          // Up to four chunks of one source go to the model in one call.
+          // Up to four chunks of one source and audience go to the model in one call, so a misnumbered fact keeps its readers.
           const groups = new Map<Pending, Pending[]>(),
             joined = new Set<Pending>(),
             open = new Map<string, Pending[]>();
@@ -393,7 +393,8 @@ export function jobs(d: SpiegelDeps): JobsApi {
             const m = target(x);
             if (x.task !== "extract_facts") continue;
             const key =
-                m?.source_ref && JSON.stringify([m.scope_key, m.source_ref]),
+                m?.source_ref &&
+                JSON.stringify([m.scope_key, m.source_ref, m.source_keys]),
               group = key ? open.get(key) : undefined;
             if (
               group &&
