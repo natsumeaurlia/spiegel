@@ -1126,11 +1126,16 @@ function Item({
 }) {
   // Read at click time, so a tick just before approving is never lost.
   const ticked = useRef<Record<string, boolean>>({}).current;
+  const chosen = useRef<Record<number, boolean>>({}).current;
   const act = (action: string) =>
     run(async () => {
       if (r.type === "memory") {
         // Each warning is confirmed on its own; approval sends only the ticked boxes.
         const ok = (k: string) => action === "approve" && !!ticked[k];
+        const supersedes =
+          action === "approve" && r.supersedes?.length
+            ? r.supersedes.filter((s) => chosen[s.id]).map((s) => s.id)
+            : undefined;
         await api(
           "memories/" + r.memory.id,
           {
@@ -1138,6 +1143,7 @@ function Item({
             expectedVersion: r.memory.version,
             confirmInjection: ok("injection"),
             confirmPrivacy: ok("privacy_hold"),
+            ...(supersedes !== undefined ? { supersedes } : {}),
           },
           "PATCH",
         );
@@ -1174,6 +1180,27 @@ function Item({
                   {checks[k]}
                 </label>
               ),
+          )}
+          {r.supersedes && r.supersedes.length > 0 && (
+            <fieldset>
+              <legend>Memories this approval may close (none selected)</legend>
+              {r.supersedes.map((s) => (
+                <label key={s.id}>
+                  <input
+                    type="checkbox"
+                    onChange={(e) => (chosen[s.id] = e.currentTarget.checked)}
+                  />{" "}
+                  #{s.id} · {s.kind} · {s.authority}
+                  {s.pinned ? " · pinned" : ""} · {s.title || s.excerpt}
+                  {(s.authority !== "observed" || s.pinned) && (
+                    <strong>
+                      {" "}
+                      (Warning: replaces a confirmed or pinned memory)
+                    </strong>
+                  )}
+                </label>
+              ))}
+            </fieldset>
           )}
         </>
       ) : r.type === "proposal" ? (

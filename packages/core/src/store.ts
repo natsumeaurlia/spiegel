@@ -370,6 +370,33 @@ export function indexStatements(
     );
   return result;
 }
+export const closeSuperseded = (where: SqlFragment, time: number) =>
+  put(
+    "supersedes.close",
+    sql`UPDATE sp_memories AS b SET lifecycle='superseded',valid_until=max(coalesce(b.valid_from,0)+1,coalesce(m.valid_from,m.occurred_start,m.mentioned_at,${time})),superseded_by=m.id,updated_at=${time},scope_generation=b.scope_generation+1 FROM sp_memories m JOIN sp_edges e ON e.src_id=m.id WHERE ${where} AND e.relation='supersedes' AND e.state='accepted' AND b.id=e.dst_id AND b.lifecycle<>'superseded' AND m.scope_key=b.scope_key`,
+  );
+/** A writer who may not manage the old memory requests replacement; a person decides alongside that new row. */
+function proposeSuccessor(
+  d: SpiegelDeps,
+  p: Principal,
+  where: SqlFragment,
+  previous: number[],
+  time: number,
+  author: string | null,
+) {
+  check(previous.length <= 64 && previous.every(Number.isSafeInteger));
+  if (!previous.length) return [];
+  const own = author
+    ? sql`(m.status='approved' AND m.authority='observed' AND b.authority='observed' AND b.proposed_by=${author} AND b.pinned=0 AND b.kind IN ('observation','fact','handoff'))`
+    : raw("0");
+  return [
+    put(
+      "supersedes.propose",
+      sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,relation,origin,state,src_version,dst_version) SELECT m.id,b.id,'supersedes','agent',iif(${own},'accepted','proposed'),m.version,b.version FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND b.id IN ${ids(previous)} AND b.lifecycle<>'superseded' AND ${visible(d, p, "b")} RETURNING dst_id,state`,
+    ),
+    closeSuperseded(where, time),
+  ];
+}
 function successor(
   d: SpiegelDeps,
   p: Principal,
@@ -383,12 +410,9 @@ function successor(
     // Only memories the writer may manage can be closed; other IDs are ignored.
     put(
       "supersedes.link",
-      sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,relation) SELECT m.id,b.id,'supersedes' FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND m.status='approved' AND b.status='approved' AND b.id IN ${ids(previous)} AND ${visible(d, p, "b", "manage")}`,
+      sql`INSERT INTO sp_edges(src_id,dst_id,relation,src_version,dst_version,decided_by,decided_at) SELECT m.id,b.id,'supersedes',m.version,b.version,${p.ref},${time} FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND m.status='approved' AND b.status='approved' AND b.id IN ${ids(previous)} AND ${visible(d, p, "b", "manage")} ON CONFLICT(src_id,dst_id,relation) DO UPDATE SET state='accepted',src_version=excluded.src_version,dst_version=excluded.dst_version,decided_by=excluded.decided_by,decided_at=excluded.decided_at RETURNING dst_id,state`,
     ),
-    put(
-      "supersedes.close",
-      sql`UPDATE sp_memories AS b SET lifecycle='superseded',valid_until=coalesce(m.valid_from,${time}),superseded_by=m.id,scope_generation=b.scope_generation+1 FROM sp_memories m JOIN sp_edges e ON e.src_id=m.id WHERE ${where} AND e.relation='supersedes' AND b.id=e.dst_id AND m.scope_key=b.scope_key`,
-    ),
+    closeSuperseded(where, time),
   ];
 }
 /** Kinds that may take effect without a person: they describe what occurred and direct nobody. */
@@ -643,7 +667,9 @@ export function store(d: SpiegelDeps) {
     const closing = ss.length;
     if (status === "approved" && state !== "held") {
       ss.push(
-        ...successor(d, p, fresh, i.supersedes ?? [], time),
+        ...(observed
+          ? proposeSuccessor(d, p, fresh, i.supersedes ?? [], time, author)
+          : successor(d, p, fresh, i.supersedes ?? [], time)),
         ...indexStatements(
           d,
           terms,
@@ -666,7 +692,10 @@ export function store(d: SpiegelDeps) {
             ),
           );
       }
-    }
+    } else if (i.supersedes?.length)
+      ss.push(
+        ...proposeSuccessor(d, p, fresh, i.supersedes, time, null).slice(0, 1),
+      );
     const existing = and(where, sql`m.scope_key=${key}`);
     ss.push(
       put(
@@ -699,14 +728,24 @@ export function store(d: SpiegelDeps) {
     check(memories.length, "FORBIDDEN");
     if (derived?.onAfterResults)
       derived.onAfterResults(results.slice(receiptIdx + 1));
+    const successors = ss[closing]?.name?.startsWith("supersedes.")
+        ? (results[closing].rows as { dst_id: number; state: string }[])
+        : [],
+      closed = (st: string) =>
+        successors.filter((x) => x.state === st).map((x) => x.dst_id);
     return {
       memories,
       created,
       unchanged: 1 - created,
-      superseded:
-        i.supersedes?.length && ss[closing]?.name === "supersedes.link"
-          ? results[closing].changes
-          : 0,
+      superseded: closed("accepted").length,
+      ...(i.supersedes?.length
+        ? {
+            supersedes: {
+              applied: closed("accepted"),
+              pending: closed("proposed"),
+            },
+          }
+        : {}),
       privacy_state: state,
       injection_review: injection,
       forced_scope: decision.forceScope ?? null,
@@ -795,6 +834,10 @@ export function store(d: SpiegelDeps) {
         )},content_hash=${content},status=${status},version=version+1,updated_at=${time},expires_at=${patch.expiresAt === undefined ? old.expires_at : ms(patch.expiresAt)},pinned=${Number(patch.pinned ?? old.pinned)},authority=iif(m.authority='observed','stated',m.authority),approved_by=iif(m.authority='observed',${p.ref},m.approved_by),${reset} WHERE ${guard} RETURNING id`,
       ),
       put(
+        "supersedes.carry",
+        sql`UPDATE sp_edges SET src_version=${old.version + 1} WHERE src_id=${id} AND src_version=${old.version} AND relation='supersedes' AND state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where})`,
+      ),
+      put(
         "revision.close",
         sql`UPDATE sp_memory_revisions SET closed_at=${time} WHERE memory_id=${id} AND version=${old.version} AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where})`,
       ),
@@ -852,6 +895,15 @@ export function store(d: SpiegelDeps) {
       ss.push(
         ...indexStatements(d, await safeTerms(d.privacy), where, m, v.tags),
         ...successor(d, p, where, opts.supersedes ?? [], time),
+        // Only what the approver names is closed. Naming a list, even an empty one, turns the other requests down.
+        ...(opts.supersedes
+          ? [
+              put(
+                "supersedes.decline",
+                sql`UPDATE sp_edges AS e SET state='rejected',decided_by=${p.ref},decided_at=${time} WHERE e.src_id=${id} AND e.relation='supersedes' AND e.state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where} AND m.status='approved')`,
+              ),
+            ]
+          : []),
         put(
           "fact.confirm",
           sql`UPDATE sp_memories SET authority='stated' WHERE origin='ai' AND authority='observed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id=${id} AND memory_version=${m.version}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where} AND m.status='approved')`,

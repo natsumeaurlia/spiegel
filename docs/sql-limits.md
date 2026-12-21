@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 634 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 642 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,7 +41,7 @@ vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 634
+checked_shapes 642
 A15 sweep_boundaries rows_read bounded passed
 optimize available
 ```
@@ -213,6 +213,7 @@ optimize available
 | review.edges                  |      1 |    39 |    15 | review  |
 | review.ends                   |      1 |    35 |     8 | visible |
 | review.proposals              |      2 |    63 |    11 | review  |
+| review.successors             |      1 |    36 |     8 | visible |
 | revision.append               |      2 |     5 |     5 | write   |
 | revision.close                |      1 |    12 |     6 | write   |
 | revision.list                 |      1 |    37 |     8 | visible |
@@ -450,8 +451,11 @@ optimize available
 | stats.legs                    |      1 |     2 |     1 | system  |
 | stats.store                   |      5 |    37 |    10 | write   |
 | stats.top                     |      1 |    36 |     8 | visible |
-| supersedes.close              |      1 |    21 |     3 | write   |
-| supersedes.link               |      1 |    36 |    10 | write   |
+| supersedes.carry              |      1 |    12 |     6 | write   |
+| supersedes.close              |      3 |    40 |    11 | write   |
+| supersedes.decline            |      1 |    58 |    12 | write   |
+| supersedes.link               |      2 |    40 |    19 | write   |
+| supersedes.propose            |      2 |    36 |    11 | write   |
 | sweep.cursor                  |      1 |     2 |     0 | system  |
 | sweep.next                    |      1 |     8 |     7 | system  |
 | tag.exact                     |      4 |    57 |     9 | visible |

@@ -4,6 +4,7 @@ import type {
   ReviewRequest,
   ReviewQueue,
   ReviewItem,
+  ReviewSuccessor,
   ProposalView,
   SqlFragment,
   JobsApi,
@@ -31,7 +32,7 @@ import {
   boundary,
   quote,
 } from "./policy";
-import { store, now, scopeClause, clean } from "./store";
+import { store, now, scopeClause, clean, closeSuperseded } from "./store";
 import { settings, reserve } from "./settings";
 import { queryTerms } from "./text";
 import { consolidateProfiles } from "./profiles";
@@ -154,6 +155,36 @@ export async function review(
     };
   });
   if (can(p, "write:approved") && p.kind !== "agent") {
+    if (list.items.length) {
+      const versionById = new Map(list.items.map((m) => [m.id, m.version]));
+      const cands = await read<
+        Omit<ReviewSuccessor, "pinned"> & {
+          src_id: number;
+          src_version: number | null;
+          pinned: number;
+        }
+      >(
+        d.db,
+        stmt(
+          "review.successors",
+          sql`SELECT e.src_id,e.src_version,b.id,b.version,b.title,b.kind,b.authority,b.pinned,substr(b.body,1,200) excerpt FROM sp_edges e CROSS JOIN sp_memories b ON b.id=e.dst_id WHERE e.src_id IN ${ids(list.items.map((m) => m.id))} AND e.relation='supersedes' AND e.state='proposed' AND (e.dst_version IS NULL OR e.dst_version=b.version) AND b.lifecycle<>'superseded' AND ${visible(d, p, "b")} ORDER BY e.src_id,b.id LIMIT 300`,
+          "visible",
+        ),
+      );
+      const bySource = new Map<number, ReviewSuccessor[]>();
+      for (const { src_id, src_version, pinned, ...rest } of cands) {
+        if (src_version !== null && src_version !== versionById.get(src_id))
+          continue;
+        const arr = bySource.get(src_id) ?? [];
+        arr.push({ ...rest, pinned: !!pinned });
+        bySource.set(src_id, arr);
+      }
+      for (const it of items) {
+        if (it.type !== "memory") continue;
+        const found = bySource.get(it.memory.id);
+        if (found?.length) it.supersedes = found;
+      }
+    }
     const edges = await read<{
       id: number;
       relation: string;
@@ -215,14 +246,22 @@ export async function decideEdge(
       ["accept", "reject"].includes(action),
     "FORBIDDEN",
   );
-  const result = await write(
-    d.db,
+  const time = now(d);
+  const [result] = await d.db.batch([
     stmt(
       "review.edge",
-      sql`UPDATE sp_edges AS e SET state=${action === "accept" ? "accepted" : "rejected"},decided_by=${p.ref},decided_at=${now(d)} WHERE id=${id} AND state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.src_id AND m.version=e.src_version AND ${visible(d, p)}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.dst_id AND m.version=e.dst_version AND ${visible(d, p)})`,
+      sql`UPDATE sp_edges AS e SET state=${action === "accept" ? "accepted" : "rejected"},decided_by=${p.ref},decided_at=${time} WHERE id=${id} AND state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.src_id AND m.version=e.src_version AND ${visible(d, p)}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.dst_id AND m.version=e.dst_version AND ${visible(d, p)})`,
       "review",
     ),
-  );
+    ...(action === "accept"
+      ? [
+          closeSuperseded(
+            sql`e.id=${id} AND e.decided_by=${p.ref} AND e.decided_at=${time}`,
+            time,
+          ),
+        ]
+      : []),
+  ]);
   check(result.changes, "CONFLICT");
 }
 export const nightly = (async (

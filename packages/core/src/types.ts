@@ -499,6 +499,7 @@ export interface RetainResult {
   created: number;
   unchanged: number;
   /** Earlier memories this write closed; IDs the writer may not manage are ignored. */
+  supersedes?: { applied: number[]; pending: number[] };
   superseded?: number;
   privacy_state: "clean" | "redacted" | "held";
   injection_review: boolean;
@@ -527,6 +528,7 @@ export interface DecideOptions {
   expectedVersion?: number;
   confirmPrivacy?: boolean;
   confirmInjection?: boolean;
+  /** Earlier records this approval closes. Requests an agent attached stay open unless they are named here. */
   supersedes?: number[];
 }
 
@@ -588,12 +590,22 @@ export interface ReviewRequest {
   cursor?: string;
   limit?: number;
 }
+export interface ReviewSuccessor {
+  id: number;
+  version: number;
+  title: string;
+  kind: MemoryKind;
+  authority: Authority;
+  pinned: boolean;
+  excerpt: string;
+}
 export type ReviewItem =
   | {
       type: "memory";
       /** Each check to tick before approval; `proposed` when none. */
       reasons: ("proposed" | "privacy_hold" | "injection" | "source_missing")[];
       memory: MemoryView;
+      supersedes?: ReviewSuccessor[];
     }
   | {
       type: "edge";

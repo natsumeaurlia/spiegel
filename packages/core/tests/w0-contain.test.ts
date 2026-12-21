@@ -552,3 +552,134 @@ test("admin principals, suspend/resume imported writer, authority filter, import
   });
   expect(secondBatch).toMatchObject({ matched: 5, revoked: 5, remaining: 0 });
 });
+
+test("supersedes waits for a person unless the writer replaces its own note", async () => {
+  const f = await boot();
+  const old = await save(
+    f,
+    owner,
+    "The staging database is Postgres 14",
+    "decision",
+  );
+  const p = await save(
+    f,
+    bot,
+    "The staging database is Postgres 17",
+    "decision",
+    { supersedes: [old.id, 999] },
+  );
+  expect(p.superseded).toBe(0);
+  expect((p as any).supersedes).toEqual({ applied: [], pending: [old.id] });
+  expect(f.get(old.id).lifecycle).toBe("current");
+  // An edit before approval must not lose the request.
+  await f.api.revise(owner, p.id, { title: "Staging" });
+  await f.api.decide(owner, p.id, "approve", { supersedes: [old.id] });
+  expect(f.get(old.id)).toMatchObject({
+    lifecycle: "superseded",
+    superseded_by: p.id,
+  });
+  const mine = await save(f, bot, "The amber beacon listens on port 9443"),
+    theirs = await save(f, peer, "The cobalt gate listens on port 9555");
+  const nu = await save(f, bot, "Both listen on port 9777 now", "observation", {
+    supersedes: [mine.id, theirs.id, old.id],
+  });
+  expect((nu as any).supersedes.applied).toEqual([mine.id]);
+  expect((nu as any).supersedes.pending.sort()).toEqual(
+    [theirs.id, old.id]
+      .filter((x) => x === theirs.id || f.get(x).lifecycle !== "superseded")
+      .sort(),
+  );
+  expect(f.get(mine.id).lifecycle).toBe("superseded");
+  expect(f.get(theirs.id).lifecycle).toBe("current");
+  const q = await f.api.review(owner, { types: ["edge"] } as any);
+  const edge = q.items.find(
+    (x: any) => x.relation === "supersedes" && x.to.id === theirs.id,
+  ) as any;
+  await f.api.decideEdge(owner, edge.id, "accept");
+  expect(f.get(theirs.id).lifecycle).toBe("superseded");
+});
+
+test("approving closes only what the approver names", async () => {
+  const f = await boot(false);
+  const a = await save(f, owner, "Deploy target is Tokyo", "fact"),
+    b = await save(f, owner, "Never push to main directly", "rule");
+  const ask = async (body: string) =>
+    save(f, bot, body, "fact", { supersedes: [a.id, b.id] });
+  const silent = await ask("Deploy target is Osaka");
+  await f.api.decide(owner, silent.id, "approve");
+  expect([f.get(a.id).lifecycle, f.get(b.id).lifecycle]).toEqual([
+    "current",
+    "current",
+  ]);
+  const named = await ask("Deploy target is Nagoya");
+  await f.api.decide(owner, named.id, "approve", { supersedes: [a.id] });
+  expect([f.get(a.id).lifecycle, f.get(b.id).lifecycle]).toEqual([
+    "superseded",
+    "current",
+  ]);
+  expect(
+    f.raw
+      .query("SELECT dst_id,state FROM sp_edges WHERE src_id=? ORDER BY dst_id")
+      .all(named.id),
+  ).toEqual([
+    { dst_id: a.id, state: "accepted" },
+    { dst_id: b.id, state: "rejected" },
+  ] as any);
+});
+
+test("a write reports which entries it closed, not the ones it was given", async () => {
+  const f = await boot();
+  const a = await save(f, owner, "The ingest worker runs hourly", "fact");
+  const b = await save(f, owner, "The ingest worker runs daily", "fact", {
+    supersedes: [999, a.id],
+  });
+  expect(b.superseded).toBe(1);
+  expect((b as any).supersedes).toEqual({ applied: [a.id], pending: [] });
+  expect(f.get(a.id).lifecycle).toBe("superseded");
+});
+
+test("review attaches pending successor candidates across revise and empty approval declines them", async () => {
+  const f = await boot(false);
+  const targetA = await save(f, owner, "Primary cache is Redis 7", "decision");
+  await f.api.revise(owner, targetA.id, { pinned: true });
+  const targetB = await save(f, owner, "Cache TTL is 300s", "fact");
+  const targetC = await save(f, owner, "Old shard map", "fact");
+  const prop = await save(
+    f,
+    bot,
+    "Primary cache switches to Valkey 8",
+    "decision",
+    { supersedes: [targetA.id, targetB.id, targetC.id] },
+  );
+  // Superseding targetC and bumping targetB's version hides both from review.successors.
+  await save(f, owner, "New shard map", "fact", { supersedes: [targetC.id] });
+  await f.api.revise(owner, targetB.id, { body: "Cache TTL is 600s" });
+  // Revising the proposal carries pending edges forward to the updated version.
+  await f.api.revise(owner, prop.id, { title: "Cache switch" });
+  const queue = await f.api.review(owner, { types: ["memory"] });
+  const item = queue.items.find(
+    (x) => x.type === "memory" && x.memory.id === prop.id,
+  );
+  expect(item?.type).toBe("memory");
+  if (item?.type === "memory") {
+    expect(item.supersedes).toEqual([
+      {
+        id: targetA.id,
+        version: 2,
+        title: "",
+        kind: "decision",
+        authority: "stated",
+        pinned: true,
+        excerpt: "Primary cache is Redis 7",
+      },
+    ]);
+  }
+  // Approving with an explicit empty list closes nothing and rejects pending requests.
+  await f.api.decide(owner, prop.id, "approve", { supersedes: [] });
+  expect(f.get(targetA.id).lifecycle).toBe("current");
+  expect(
+    f.raw
+      .query("SELECT state FROM sp_edges WHERE src_id=? AND dst_id=?")
+      .get(prop.id, targetA.id),
+  ).toEqual({ state: "rejected" });
+});
