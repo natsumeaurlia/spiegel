@@ -399,3 +399,84 @@ No leaks. Multi-hop R10 0.598 (`off` 0.610). Comments in core were reworded afte
 | 25,008    | 8, 0.88                   | 53, 0.04   |
 
 The design target of an empty-answer error of 0.15 or less at scale is not met: text-only requests return something for 80 to 88 percent of empty-gold questions from 100 documents on. Structured requests, which carry scope tags and a retrieval filter, stay at 0.04.
+
+## Round 4
+
+Round 4 (v2 SOTA) replaced fixed-size admission thresholds with scale-invariant chance expectation (`0004_profile.sql` and `packages/core/src/recall/gate.ts`), separated strict admission from background context with two-tier recall (`fill` / `context`), added non-destructive exact-vs-fuzzy identity tie-breaking and opt-in response-side chunk framing (`frame` / `frameTokens`), and hardened the optional external HTTP reranker port (`SPIEGEL_RERANK_URL`). Only the development split was used. Head of the v2 code commits: `ec4c702`.
+
+### Kept levers
+
+- **Opening-clause subject extraction and inline aliases (`9064695`)**: `subjectNames()` extracts names from opening clauses and inline alias phrasing without dumping body identifiers into `name:` tags when an explicit `canonicalName` is set. On development PMB, `structured` (`zero-llm` raw text) moved 53 to 54 of 77 (`empty_error` 0.04 to 0.00), and `structured_fields` reached 77 of 77 (`precision` 1.0, `recall` 1.0).
+- **Optional external HTTP reranker port (`1c531b7`, `198cda6`, `ec4c702`)**: `SPIEGEL_RERANK_URL` supports HTTPS (or HTTP on loopback) with `redirect: "error"`, 800 ms timeout, `return_documents: false`, bare array `[{ index, score }]` or `{ results }` / `{ scores }` responses, and a 256 KB response limit before JSON parsing, working even without a Workers AI binding.
+- **`0004_profile.sql`, `lnChance` gate and two-tier `fill` / `context` (`9f22862`)**: Tracks per-memory and per-scope document, token and source counts (`sp_memory_stats`, `sp_scope_stats`) via triggers and 500-row sweep backfill, computes length-aware chance expectation (`lnChance`) over independent units with visible-only df (df cap 2,000, row limit 60,000), and keeps `memories` strict while opt-in `fill: true` returns ungrounded non-floor candidates in `context` (`evidence: "context"`, excluded from `grounded` and `match_confidence`). This resolved the scale-ladder collapse across all seven sizes (`N=35..25,008`, `empty_error` 0.48..0.88 down to 0.04..0.12; `N=25,008` 8 to 49 of 77). The same commit fixed `benchmarks/amb/evaluate.py` to preserve emitted MMR order for single-group queries (lifting `funes-memory` from 42 to 44 of 72 while shifting `locomo-dev` from 0.8742 / 0.9353 / 0.8159 under raw-score re-sorting in `v2-s12` to 0.8666 / 0.9350 / 0.8138 in `v2-final`) and narrowed three synthetic near-miss probes in `benchmarks/jp/evaluate.ts` that had matched full two-word topic titles (`noAnswer` 1.0 across 85 core and 21 structural probes, 0 leaks).
+- **Non-destructive R1 exact-vs-fuzzy tie-break and opt-in `narrow_any` widening (`ee3a809`)**: When `R1` contains exact hits (`tag >= 0.85`, covering both canonical 1.0+ and alias 0.85+), fuzzy matches below 0.85 are dropped; fuzzy-only ties keep scores at or above `0.9 * max`. `filter.fallback.widen` now also clears `narrow_any` when opted in (default off). On development PMB, `structured` moved 54 to 55 of 77 (`empty_error` 0.00; fuzzy matching question flipped 0 to 1, precision 0.50 to 1.00, recall 1.00), while `structured_fields` stayed 77 of 77.
+- **Opt-in response-side `frame` / `frameTokens` (`ec4c702`)**: A single indexed `recall.frame` D1 query fetches adjacent visible clean/redacted non-dream/non-digest chunks in the same scope and source up to `frameTokens` (default 1,200, max 4,000), skipping already-emitted IDs. Default is off.
+
+### Rejected ablations
+
+| Tag     | Change                                                                     | Outcome (development split)                                                                                                                                      | Decision                                                    |
+| ------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `v2-b`  | `semantic_knn` edges (minScore 0.78, unbridged R5 rescue)                  | PMB 55/77 (0.44), struct 54/77 (0.00), LoCoMo R@10 0.8775 to 0.8569 (multi-hop 0.5795), LME R@10 0.9700 (multi-session 0.9038)                                   | Rejected                                                    |
+| `v2-b2` | `semantic_knn` edges (minScore 0.85, no R5 rescue)                         | PMB 53/77 (0.52), struct 54/77 (0.00), LoCoMo R@10 0.8557 (multi-hop 0.5663), LME R@10 0.9683                                                                    | Rejected                                                    |
+| `v2-c`  | Rerank-side `seq +/- 1` framing                                            | PMB 53/77 (0.48), struct 54/77 (0.00), LoCoMo R@5 0.8419, multi-hop R@10 0.5985 to 0.5852, LME R@10 0.9617, funes 45/72, swe-zh 25/30                            | Rejected                                                    |
+| `v2-d`  | Opening-clause-only identifiers                                            | PMB 53/77 (0.48), struct 53 to 51/77 (0.00)                                                                                                                      | Rejected (fixed in `9064695` / `v2-d5a`: 54/77)             |
+| `v2-s3` | Destructive three-valued R1 pruning and `0.9 * maxTag` dropping alias 0.85 | PMB 59/77 (0.12), struct 56/77 (0.00), `structured_fields` 77 to 72/77 (alias recall dropped 0.83 to 0.17 on multi-belief entity queries)                        | Rejected (replaced by `ee3a809`: exact >= 0.85 drops fuzzy) |
+| `v2-rr` | Distinct-source round-robin ordering on `context` (`dedupe: "none"`)       | LoCoMo 0.8666 / 0.9350 / 0.8144 (multi-hop 0.6477), LME 0.9688 / 0.9825 / 0.9485 (multi-session 0.9327), funes 44 to 40/72 (0.5556), swe-zh 26 to 25/30 (0.8333) | Rejected (reverted)                                         |
+
+Note: `v2-s12` (`locomo-dev` 0.8742 / 0.9353 / 0.8159, `long-dev` 0.9708 / 0.9825 / 0.9487, `funes-memory` 42/72 = 0.5833) ran before `9f22862` fixed `evaluate.py` to preserve emitted MMR order; all `v2-final` and `v2-rr` rows use the fixed harness.
+
+### Round 4 final development run
+
+Commit `ec4c702`, `--rerank on`, local `bge-reranker-base` returning logits, unlimited search budget, `fill=True` on ranking suites (`locomo-dev`, `long-dev`, `recall-eval`). Zero leaks and zero degraded queries across all suites.
+
+| Suite                                    | `base`                      | `v2-final`                                                          | Notes                                                                                                                                                   |
+| ---------------------------------------- | --------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| PMB text (`memories` only)               | 53/77 (0.6883), ee 0.48     | 59/77 (0.7662), ee 0.12                                             | precision 0.7305, recall 0.7901, active 28                                                                                                              |
+| PMB `structured` (`zero-llm`)            | 53/77 (0.6883), ee 0.04     | 55/77 (0.7143), ee 0.00                                             | precision 0.6561, recall 0.6982, active 23                                                                                                              |
+| PMB `structured_fields` (no LLM)         | not measured                | 77/77 (1.0000), ee 0.04                                             | precision 1.0000, recall 1.0000, active 43; discloses ideal-extraction upper bound where `canonicalName` and `aliases` are passed as first-class fields |
+| LoCoMo-dev (`memories + context`)        | 0.8371 / 0.8775 / 0.8045    | 0.8666 / 0.9350 / 0.8138                                            | R@5 / R@10 / MRR; nDCG@5 0.8005, nDCG@10 0.8271; `memories` only: R@5 0.3894, R@10 0.3894                                                               |
+| LongMemEval-dev (`memories + context`)   | 0.9533 / 0.9633 / 0.9633    | 0.9688 / 0.9825 / 0.9485                                            | R@5 / R@10 / MRR; nDCG@5 0.9411, nDCG@10 0.9462; `memories` only: R@5 0.6103, R@10 0.6103                                                               |
+| `funes-memory` found@8 (default)         | 45/72 (0.6250), p50 15,335  | 44/72 (0.6111), p50 15,245                                          | `memories` only: 0.4167                                                                                                                                 |
+| `funes-memory` found@8 (`--frame`)       | not measured                | 45/72 (0.6250), p50 19,279                                          | `v2-s4-re`; `memories` only: 0.4306                                                                                                                     |
+| `swe-chat-zh` found@8 (default)          | 25/30 (0.8333), p50 9,700.5 | 26/30 (0.8667), p50 10,707.5                                        | `memories` only: 0.8000                                                                                                                                 |
+| `swe-chat-zh` found@8 (`--frame`)        | not measured                | 27/30 (0.9000), p50 15,229.5                                        | `v2-s4-re`; `memories` only: 0.8333                                                                                                                     |
+| `benchmarks/jp` (85 core, 21 structural) | nDCG@5 1.0, 0 leaks         | R@20 1.0, MRR 1.0, nDCG@5 1.0, companion 1.0, noAnswer 1.0, 0 leaks | 3 near-miss probes narrowed in `9f22862`                                                                                                                |
+
+Category R@10 breakdown (`base` to `v2-final`, `memories + context`):
+
+- LoCoMo-dev: `multi-hop` 0.5985 to 0.6477, `open-domain` 0.9533 to 0.9853, `single-hop` 0.7186 to 0.8317, `temporal` 0.8985 to 0.9768.
+- LongMemEval-dev: `knowledge-update` 0.9667 to 1.0000, `multi-session` 0.8846 to 0.9327, `single-session-assistant` 1.0000, `single-session-preference` 1.0000, `single-session-user` 1.0000, `temporal-reasoning` 0.9940 to 1.0000.
+
+`benchmarks/amb/tuning.py base v2-final` (1,000 paired bootstrap resamples):
+
+Output: `J 0.8908075`, `mean +0.0514117`, `se 0.0114054`, **`accept`**.
+
+| Metric                      | Delta                                 | SE                                |
+| --------------------------- | ------------------------------------- | --------------------------------- |
+| PMB text correct            | +0.0779                               | 0.0485                            |
+| PMB structured correct      | +0.0260                               | 0.0185                            |
+| LoCoMo R@10                 | +0.0575                               | 0.0086                            |
+| LME R@5                     | +0.0155                               | 0.0095                            |
+| Japanese nDCG@5             | +0.0000                               | 0.0000                            |
+| Empty-gold correctness      | +0.1316                               | 0.0407                            |
+| LoCoMo multi-hop R@10       | +0.0492                               | 0.0458                            |
+| Ladder 35 / 50 / 100 / 200  | +0.0779 / +0.2338 / +0.5974 / +0.6623 | 0.0488 / 0.0561 / 0.0613 / 0.0533 |
+| Ladder 350 / 3,500 / 25,008 | +0.6234 / +0.6234 / +0.5325           | 0.0582 / 0.0565 / 0.0579          |
+| Empty 35 / 50 / 100 / 200   | +0.3600 / +0.4800 / +0.7200 / +0.7600 | 0.0961 / 0.1022 / 0.0880 / 0.0818 |
+| Empty 350 / 3,500 / 25,008  | +0.7600 / +0.8400 / +0.7600           | 0.0845 / 0.0689 / 0.0881          |
+
+### Round 4 scale ladder
+
+PMB with development noise (`correct/77`, `empty_error`). All runs have 0 leaks and 0 degraded queries.
+
+| Documents | `base` text | `v2-final` text (`--rerank on`) | `v2-final` lexical (`--rerank off`) | `v2-final` structured (`zero-llm`) |
+| --------- | ----------- | ------------------------------- | ----------------------------------- | ---------------------------------- |
+| 35        | 53/77, 0.48 | 59/77, 0.12                     | 47/77, 0.08                         | 55/77, 0.00                        |
+| 50        | 42/77, 0.60 | 60/77, 0.12                     | 51/77, 0.08                         | 55/77, 0.00                        |
+| 100       | 17/77, 0.80 | 63/77, 0.08                     | 53/77, 0.04                         | 55/77, 0.00                        |
+| 200       | 9/77, 0.88  | 60/77, 0.12                     | 51/77, 0.12                         | 55/77, 0.00                        |
+| 350       | 11/77, 0.88 | 59/77, 0.12                     | 51/77, 0.12                         | 55/77, 0.00                        |
+| 3,500     | 7/77, 0.88  | 55/77, 0.04                     | 48/77, 0.12                         | 55/77, 0.00                        |
+| 25,008    | 8/77, 0.88  | 49/77, 0.12                     | 45/77, 0.12                         | 55/77, 0.00                        |
+
+Every size from 35 to 25,008 meets the `empty_error <= 0.15` scale target both with embeddings/reranking and in pure lexical mode. Remaining limits on the development split: `structured` (`zero-llm` raw text) is 55/77 (22 misses from unextracted names), `multi-hop` R@10 is 0.6477, and `funes-memory` is bounded by candidate recall and `bge-reranker-base` ranking quality.
