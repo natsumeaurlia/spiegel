@@ -1,23 +1,25 @@
 # Benchmarks
 
-Spiegel is tuned on development splits only. Held-out documents and questions are never loaded by the tuning tools. `scripts/no-benchmark-strings.ts` rejects dataset names in the source tree, and also development IDs and question fragments when the benchmark data is available locally; CI has no data, so there it checks names only.
+Spiegel is tuned on development splits only. Held-out documents and questions are never loaded by the tuning tools (`benchmarks/amb/evaluate.py` accepts `--split dev` only). `scripts/no-benchmark-strings.ts` rejects dataset names in the source tree, and also development IDs and question fragments when the benchmark data is available locally; CI has no data, so there it checks names only.
 
-PrecisionMemBench has no held-out split: all 77 questions were used for tuning. The held-out splits of the other suites were used once, for the final measurement of the predecessor project (Tasklog's memory engine), and not since.
+Before opening any held-out partition for Spiegel v2, the code and configuration were frozen in `benchmarks/FREEZE.md` (runtime-approved commit `ed0d14a`, freeze commit `3cbc2a3`, core source SHA-256 `ec9554734fd6`, signature SHA-256 `f432a28b23f1`). All held-out suites were evaluated once with zero modifications to `packages/core/src/` or defaults.
+
+PrecisionMemBench has no held-out split: all 77 questions were used during development tuning. `swe-chat-pt` was never used during tuning (100% unseen held-out).
 
 ## Suites
 
 | Suite             | What it measures                                                 | Metric                     |
 | ----------------- | ---------------------------------------------------------------- | -------------------------- |
 | PrecisionMemBench | Exact memory sets for agent context, including empty answers     | correct of 77, empty error |
-| LoCoMo            | Long conversations, single-hop, multi-hop and temporal questions | R@5, R@10, MRR             |
-| LongMemEval       | Long chat histories, multi-session questions                     | R@5, R@10, MRR             |
-| recall-eval       | Past agent sessions (funes-memory, swe-chat-zh)                  | found@8                    |
+| LoCoMo            | Long conversations, single-hop, multi-hop and temporal questions | R@5, R@10, MRR, nDCG       |
+| LongMemEval S     | Long chat histories, multi-session questions                     | R@5, R@10, MRR, nDCG       |
+| recall-eval       | Past agent sessions (funes-memory, swe-chat-zh, swe-chat-pt)     | found@8, reply chars p50   |
 | Japanese set      | Synthetic Japanese and English topics with aliases               | nDCG@5, empty answers      |
 | Scale ladder      | PrecisionMemBench with 35 to 25,008 development noise documents  | correct, empty error       |
 
-PrecisionMemBench runs twice: text-only (the question alone) and structured (scope tags, extraction labels and a retrieval filter).
+PrecisionMemBench runs three ways: text-only (the question alone), `structured` (`zero-llm` raw text with scope tags, extraction labels and a retrieval filter), and `structured_fields` (ideal-extraction upper bound passing `canonicalName` and `aliases` as first-class fields, no LLM).
 
-## Running
+## Running development evaluations
 
 The harness expects the Agent Memory Benchmark checkout, models and caches under `$AMB_BENCH_HOME` (default `$TMPDIR/amb-bench`).
 
@@ -43,40 +45,82 @@ To recompute the reranker calibration from a development run:
 benchmarks/amb/calibrate.py TAG
 ```
 
-It fits the reranker's probability scale (`shift`, `temp`), `accept` and `floor` on the memory benchmarks and writes `benchmarks/calibration/bge-reranker-base.json`, named by the calibration key (the model name after its last `/`). Copy the printed values into `defaults.calibration` in `packages/core/src/settings.ts`. `margin`, `band` and `near` are chosen on the development split, not fitted. `calibrate.py TAG --folds` fits on one half of the questions and checks the other; in round 3 the constants of either half gave the same results on the other half as the in-sample fit.
+It fits the reranker's probability scale (`shift`, `temp`), `accept` and `floor` on the memory benchmarks and writes `benchmarks/calibration/bge-reranker-base.json`, named by the calibration key (the model name after its last `/`). Copy the printed values into `defaults.calibration` in `packages/core/src/settings.ts`. `margin`, `band` and `near` are chosen on the development split, not fitted.
 
-## Current development results
+## Frozen v2 held-out and full results
 
-Round 3 final, commit `80308c3`, `--rerank on` with a local `bge-reranker-base` that returns logits and an unlimited search budget. See `benchmarks/TUNING.md` for every iteration, rejected experiment and the paired bootstrap.
+Freeze commit `3cbc2a3`, core SHA-256 `ec9554734fd6`, `--rerank on`, local `multilingual-e5-base` (768d) + `BAAI/bge-reranker-base` (`scale: "logit"`), `dedupe="none"`, `fill=true`, unlimited search budget. Zero leaks and zero degraded queries across every suite.
 
-| Suite                      | Result                                                                   |
-| -------------------------- | ------------------------------------------------------------------------ |
-| PrecisionMemBench text     | 53 of 77, empty error 0.48                                               |
-| PrecisionMemBench struct   | 53 of 77, empty error 0.04                                               |
-| LoCoMo                     | R@5 0.838, R@10 0.877, MRR 0.803; multi-hop R@10 0.598                   |
-| LongMemEval                | R@5 0.953, R@10 0.963, MRR 0.963                                         |
-| funes-memory               | found@8 0.653                                                            |
-| swe-chat-zh                | found@8 0.833                                                            |
-| Scale ladder, 35 to 25,008 | text-only correct 53 to 7 of 77, empty error 0.48 to 0.88; structured 53 |
+### LoCoMo and LongMemEval S (two-tier `memories + context` and `memories` only)
 
-- The scale ladder misses the design target (empty error at most 0.15): from 100 documents on, text-only requests return something for 80 to 88 percent of empty-gold questions. Structured requests stay at 0.04.
-- Round 3 traded LoCoMo multi-hop recall (0.684 in round 2, 0.657 for the untuned engine) for the ladder (17 instead of 10 correct at 100 documents). The adoption did not meet the acceptance rule and is recorded as an exception in `benchmarks/TUNING.md`.
-- Since round 3 the recall-eval bank holds only sessions cited by development questions, so funes-memory and swe-chat-zh are not comparable with earlier rounds.
-- With `--rerank auto` the numbers are the same within one LoCoMo question, because auto mode reranks on 58 of 77 PrecisionMemBench, 718 of 739 LoCoMo and all LongMemEval questions. With `off`, PrecisionMemBench text-only is 30 of 77 and LoCoMo R@10 0.865. A new deployment stores `rerank_mode` off.
-- The reranker calibration was fitted on the same development pairs; a two-fold check found no difference on these metrics.
+| Suite / Split           |    n |  R@5 (all) | R@10 (all) |    MRR | nDCG@5 | nDCG@10 | R@5/R@10 (mem) | MRR (mem) |
+| ----------------------- | ---: | ---------: | ---------: | -----: | -----: | ------: | -------------: | --------: |
+| LoCoMo `dev`            |  739 |     0.8666 |     0.9350 | 0.8138 | 0.8005 |  0.8271 |         0.3894 |    0.4111 |
+| LoCoMo `heldout`        |  754 |     0.8631 |     0.9184 | 0.7987 | 0.7900 |  0.8112 |         0.4209 |    0.4443 |
+| **LoCoMo `all`**        | 1493 | **0.8649** | **0.9266** | 0.8062 | 0.7952 |  0.8191 |         0.4053 |    0.4279 |
+| LongMemEval S `dev`     |  100 |     0.9688 |     0.9825 | 0.9485 | 0.9411 |  0.9462 |         0.6103 |    0.7400 |
+| LongMemEval S `heldout` |  379 |     0.9592 |     0.9760 | 0.9358 | 0.9270 |  0.9342 |         0.6242 |    0.7282 |
+| **LongMemEval S `all`** |  479 | **0.9612** | **0.9773** | 0.9384 | 0.9300 |  0.9367 |         0.6213 |    0.7307 |
+
+`locomo-dev` and `long-dev` match the Round 4 development run (`v2-r2-final`) to the fourth decimal place, confirming harness parity.
+
+Category `R@10` (`memories + context`) on `heldout` and `all`:
+
+- **LoCoMo `heldout` (`all`)**: `multi-hop` `0.6959` (`0.6712`, n=42/86), `open-domain` `0.9737` (`0.9794`, n=418/825), `single-hop` `0.8032` (`0.8175`, n=137/274), `temporal` `0.9310` (`0.9535`, n=157/308).
+- **LongMemEval S `heldout` (`all`)**: `knowledge-update` `0.9825` (`0.9861`, n=57/72), `multi-session` `0.9648` (`0.9581`, n=99/125), `single-session-assistant` `1.0000` (`1.0000`, n=44/56), `single-session-preference` `0.9583` (`0.9667`, n=24/30), `single-session-user` `1.0000` (`1.0000`, n=51/64), `temporal-reasoning` `0.9652` (`0.9726`, n=104/132).
+
+### `recall-eval` (full official session banks)
+
+Unlike development runs (which index only sessions cited by development questions), this frozen evaluation indexes every official session parquet entry.
+
+| Dataset        | Sessions / Chunks | Queries (dev / held-out) | Mode      | found@8 (dev) | found@8 (held-out) | found@8 (`all`) | mem (`all`) | reply chars p50 |
+| -------------- | ----------------: | -----------------------: | --------- | ------------: | -----------------: | --------------: | ----------: | --------------: |
+| `funes-memory` |      139 / 26,285 |           240 (72 / 168) | default   |        0.5694 |             0.5060 |          0.5250 |      0.3833 |        15,009.5 |
+| `funes-memory` |      139 / 26,285 |           240 (72 / 168) | `--frame` |        0.5972 |             0.5060 |      **0.5333** |      0.3917 |        19,250.0 |
+| `swe-chat-zh`  |      635 / 66,937 |            100 (30 / 70) | default   |        0.7000 |             0.7143 |          0.7100 |      0.6500 |         9,755.0 |
+| `swe-chat-zh`  |      635 / 66,937 |            100 (30 / 70) | `--frame` |        0.7000 |             0.7429 |      **0.7300** |      0.6700 |        14,193.0 |
+| `swe-chat-pt`  |      153 / 25,344 |              36 (0 / 36) | default   |             - |             0.7778 |      **0.7778** |      0.7222 |        13,806.5 |
+| `swe-chat-pt`  |      153 / 25,344 |              36 (0 / 36) | `--frame` |             - |             0.7778 |      **0.7778** |      0.7222 |        17,980.0 |
+
+Note: during `swe-chat-zh` evaluation, the external Python cache helper sanitized a lone UTF-16 surrogate in a sliced excerpt before hashing and tokenization; no repository code was changed.
+
+## Round 4 development results (including PrecisionMemBench and scale ladder)
+
+Run `v2-r2-final` (core hash `ec9554734fd6`, `--rerank on`, `benchmarks/amb/tuning.py base v2-r2-final`: `J 0.8908075`, `mean +0.0514117`, `se 0.0114054`, **`accept`**). See `benchmarks/TUNING.md` for every iteration and rejected experiment.
+
+| Suite                                       | Result                                                                                                              |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| PrecisionMemBench text (`memories` only)    | 59 of 77 (`76.6%`), empty error `0.12`, precision `0.7305`, recall `0.7901`                                         |
+| PrecisionMemBench `structured` (`zero-llm`) | 55 of 77 (`71.4%`), empty error `0.00`, precision `0.6561`, recall `0.6982`                                         |
+| PrecisionMemBench `structured_fields`       | 77 of 77 (`100.0%`), empty error `0.04`, precision `1.0000`, recall `1.0000` (no LLM; ideal-extraction upper bound) |
+| `benchmarks/jp` (85 core, 21 structural)    | R@20 `1.0`, MRR `1.0`, nDCG@5 `1.0`, companion `1.0`, noAnswer `1.0`, `0` leaks                                     |
+
+### Scale ladder (PrecisionMemBench with development noise, `correct/77`, `empty_error`)
+
+| Documents | `base` text | `v2-r2` `on` (dense) | `v2-r2` `auto` (dense) | `v2-r2` `off` (dense) | `v2-r2` lexical `off` | `v2-r2` lexical `on` | `v2-r2` structured |
+| --------- | ----------- | -------------------- | ---------------------- | --------------------- | --------------------- | -------------------- | ------------------ |
+| 35        | 53/77, 0.48 | 59/77, 0.12          | 58/77, 0.16            | 47/77, 0.08           | 47/77, 0.08           | 51/77, 0.08          | 55/77, 0.00        |
+| 50        | 42/77, 0.60 | 60/77, 0.12          | 60/77, 0.12            | 51/77, 0.08           | 51/77, 0.08           | 54/77, 0.04          | 55/77, 0.00        |
+| 100       | 17/77, 0.80 | 63/77, 0.08          | 62/77, 0.12            | 54/77, 0.04           | 53/77, 0.04           | 55/77, 0.04          | 55/77, 0.00        |
+| 200       | 9/77, 0.88  | 60/77, 0.12          | 59/77, 0.16            | 52/77, 0.12           | 51/77, 0.12           | 53/77, 0.12          | 55/77, 0.00        |
+| 350       | 11/77, 0.88 | 59/77, 0.12          | 59/77, 0.16            | 51/77, 0.12           | 51/77, 0.12           | 53/77, 0.12          | 55/77, 0.00        |
+| 3,500     | 7/77, 0.88  | 55/77, 0.04          | 56/77, 0.04            | 48/77, 0.12           | 48/77, 0.12           | 51/77, 0.08          | 55/77, 0.00        |
+| 25,008    | 8/77, 0.88  | 49/77, 0.12          | 50/77, 0.12            | 44/77, 0.12           | 45/77, 0.12           | 45/77, 0.12          | 55/77, 0.00        |
+
+All seven sizes meet the `empty_error <= 0.15` scale target for `--rerank on` (dense), `--rerank off` (dense), lexical `off`, lexical `on` and `structured`. In `--rerank auto` (dense), `empty_error` is `0.16` (4 of 25 empty-gold queries) at 35, 200 and 350 documents.
 
 ### Benchmark and production differ
 
-- Production uses Workers AI `@cf/baai/bge-reranker-base`. A live probe confirmed it returns probabilities in `(0, 1)` (floor near `3.73e-5`, logit `-10.195`), so the wrangler configs set `SPIEGEL_RERANK_SCALE` to `probability` to enable the calibrated gates. End-to-end benchmark scores on Workers AI itself have not been measured.
-- The benchmark runs with an unlimited search budget. In production each reranked recall reserves the tokens it sends against `search_daily_tokens`, and recall falls back to D1 when the budget is spent.
-- The benchmark embeds with a local `multilingual-e5-base`. The Worker defaults to Workers AI `@cf/google/embeddinggemma-2`, which has not been measured here.
+- Production runs on Cloudflare Workers with D1, Vectorize, and Workers AI (`@cf/google/embeddinggemma-2`, `@cf/baai/bge-reranker-base` with `SPIEGEL_RERANK_SCALE="probability"`, `@cf/google/gemma-4-26b-a4b-it`). Live end-to-end smoke checks verified all bindings, probability-to-logit conversion, `fill`, `frame`, Japanese recall, abstention, MCP and nightly dreaming.
+- Full AMB benchmark scores on Workers AI itself have not been measured; the tables above use local `multilingual-e5-base` and `bge-reranker-base` (`logit`) with an unlimited search budget.
+- In production each reranked recall reserves the tokens it sends against `search_daily_tokens`, and recall falls back to D1 when the budget is spent. A new deployment stores `rerank_mode` `off` until enabled on the Settings page.
 
 ## Comparison with other memory systems
 
 | Benchmark                 | Metric        |   Spiegel | Hindsight | Supermemory | Honcho |  Mem0 |
 | ------------------------- | ------------- | --------: | --------: | ----------: | -----: | ----: |
-| LongMemEval S             | QA (`*` R@10) | 96.3% `*` |     94.6% |       94.0% |  90.4% | 94.4% |
-| LoCoMo                    | QA (`*` R@10) | 87.7% `*` |     92.0% |       93.0% |  89.9% | 92.5% |
+| LongMemEval S             | QA (`*` R@10) | 97.7% `*` |     94.6% |       94.0% |  90.4% | 94.4% |
+| LoCoMo                    | QA (`*` R@10) | 92.7% `*` |     92.0% |       93.0% |  89.9% | 92.5% |
 | PersonaMem 32K            | QA            |         - |     86.6% |           - |      - |     - |
 | LifeBench EN              | QA            |         - |     71.5% |           - |      - |     - |
 | BEAM 100K                 | QA            |         - |     73.4% |       75.3% |  63.0% |     - |
@@ -84,10 +128,10 @@ Round 3 final, commit `80308c3`, `--rerank on` with a local `bge-reranker-base` 
 | BEAM 1M                   | QA            |         - |     73.9% |       70.6% |  61.8% | 64.1% |
 | BEAM 10M                  | QA            |         - |     64.1% |       70.5% |  40.9% | 48.6% |
 | DolphinBench              | acc           |         - |     69.5% |       83.0% |  68.5% | 70.7% |
-| PrecisionMemBench         | exact / 77    |     68.8% |     85.7% |       27.3% |      - | 11.7% |
-| recall-eval: funes-memory | found@8       | 65.3% `*` |     80.0% |           - |      - |     - |
-| recall-eval: swe-chat-zh  | found@8       | 83.3% `*` |     89.0% |           - |      - |     - |
-| recall-eval: swe-chat-pt  | found@8       |         - |     97.2% |           - |      - |     - |
+| PrecisionMemBench         | exact / 77    |     76.6% |     85.7% |       27.3% |      - | 11.7% |
+| recall-eval: funes-memory | found@8       | 53.3% `*` |     80.0% |           - |      - |     - |
+| recall-eval: swe-chat-zh  | found@8       | 73.0% `*` |     89.0% |           - |      - |     - |
+| recall-eval: swe-chat-pt  | found@8       | 77.8% `*` |     97.2% |           - |      - |     - |
 | ATM-Bench (retrieval)     | R@10          |         - |     93.1% |           - |      - |     - |
 | ATM-Bench (QA)            | QA            |         - |         - |       76.8% |      - | 43.5% |
 | LegalBench-RAG mini       | R@5           |         - |     95.0% |           - |      - |     - |
@@ -96,11 +140,9 @@ Round 3 final, commit `80308c3`, `--rerank on` with a local `bge-reranker-base` 
 | SupportBench              | QA            |         - |     85.1% |           - |      - |     - |
 | SDE-Bench (Claude)        | 1st-try       |         - |     80.3% |           - |      - |     - |
 
-- `*` **Spiegel** (`main`, dev split, zero write-time or answer LLM): LongMemEval S and LoCoMo are `R@10` at `80308c3` (`R@5` 95.3% and 83.8%, multi-hop `R@10` 59.8%), not end-to-end QA accuracy. PrecisionMemBench is 53/77 (68.8%) for both text (empty error 0.48, degrading to 8/77 and 0.88 at 25,008 noise docs) and structured (empty error 0.04). `recall-eval` uses the dev cited-session bank (`funes-memory` 65.3% at `80308c3`, 62.5% / 45 of 72 after stricter redaction; `swe-chat-zh` 83.3% / 25 of 30).
+- `*` **Spiegel** (`3cbc2a3`, core hash `ec9554734fd6`, zero write-time or answer LLM, local `multilingual-e5-base` + `bge-reranker-base`, `--rerank on`): LongMemEval S (`n=479`) and LoCoMo (`n=1,493`) are full (`all`) `R@10` with `memories + context` (`fill=true`), not end-to-end QA accuracy (held-out `R@10`: `97.6%` / `91.8%`; `memories` only: `62.1%` / `40.5%`). PrecisionMemBench has no held-out split (`59/77` = `76.6%` text, `ee 0.12`; `55/77` = `71.4%` `structured` zero-LLM, `ee 0.00`; `77/77` = `100.0%` `structured_fields`, `ee 0.04`). `recall-eval` runs against full official session banks with `--frame` (default without `--frame`: `funes-memory` `52.5%`, `swe-chat-zh` `71.0%`, `swe-chat-pt` `77.8%`).
 - **Hindsight**: AMB runs (`https://benchmarks.hindsight.ai`, Gemini 3.1 Pro on QA suites). PrecisionMemBench 0.10.0 `85.7%` uses an extraction LLM and `tag_groups`; the PMB paper baseline without `tag_groups` is `11.7%`. DolphinBench `69.5%` is the shared 600-test comparison table (AMB Hermes plugin run is `71.3%`). LegalBench-RAG `95.0%` is with filenames (`87.2%` without). SDE-Bench is `80.3%` Claude Code (`62.8%` Codex, `93.4%` OpenCode).
 - **Supermemory**: `https://supermemory.ai/research` (Claude Sonnet 5.5 on LoCoMo and BEAM; BEAM uses an audited rubric). PrecisionMemBench `27.3%` is from `arXiv:2605.11325v4` (Tables 1 and 3).
 - **Honcho**: `https://honcho.dev/evals/` (Claude Haiku 4.5 + `gemini-2.5-flash-lite`; LongMemEval S is `92.6%` with Gemini 3 Pro). DolphinBench `68.5%` is from the published 600-test comparison.
 - **Mem0**: `https://mem0.ai/research` and `https://github.com/mem0ai/mem0` (April 2026 managed platform with proprietary optimizations not in the OSS SDK; earlier paper LoCoMo `66.9%` / `68.4%` graph, LongMemEval `67.6%`). PrecisionMemBench `11.7%` is from `arXiv:2605.11325v4` (Tables 1 and 3). ATM-Bench `43.5%` is from ATM-Bench paper Table 3.
 - **Tenure** (reference on PrecisionMemBench, `arXiv:2605.11325v4`): `100.0%` (77/77).
-
-These are development numbers. They guide tuning and are not a claim about held-out or production performance.
