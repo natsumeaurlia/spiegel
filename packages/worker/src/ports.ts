@@ -56,7 +56,12 @@ export interface Env {
   /** 128, 256, 512 or 768: the leading dimensions an embedding keeps. Must match the Vectorize index. */
   SPIEGEL_EMBEDDING_DIMS?: string;
 }
-/** A Matryoshka prefix of the embedding, scaled back to unit length so cosine scores stay comparable. */
+/**
+ * Takes the leading `dims` Matryoshka components of an embedding.
+ * L2-renormalizes to unit length on dimension reduction (`dims < vec.length`),
+ * preserves input values verbatim at full dimensions (`dims === vec.length`),
+ * and rejects zero or non-finite vectors in both cases.
+ */
 export function mrlSlice(vec: number[], dims: number): Float32Array {
   const out = new Float32Array(vec.slice(0, dims));
   check(
@@ -343,9 +348,16 @@ export function service(e: Env) {
             25000,
           ),
         ) as Record<string, unknown>;
+        const MAX_VISION_CHARS = 64000;
+        const MAX_VISION_ITEMS = 256;
         const list = (v: unknown) => {
           check(Array.isArray(v) && v.every((x) => typeof x === "string"));
-          return v.slice(0, 32).map((x: string) => x.slice(0, 128));
+          check(
+            v.length <= MAX_VISION_ITEMS &&
+              v.every((x: string) => x.length <= MAX_VISION_CHARS),
+            "VISION_OVERFLOW",
+          );
+          return v as string[];
         };
         check(
           r &&
@@ -353,9 +365,14 @@ export function service(e: Env) {
             typeof r.caption === "string" &&
             typeof r.ocr_text === "string",
         );
+        check(
+          r.caption.length <= MAX_VISION_CHARS &&
+            r.ocr_text.length <= MAX_VISION_CHARS,
+          "VISION_OVERFLOW",
+        );
         return {
-          caption: r.caption.slice(0, 2000),
-          ocr_text: r.ocr_text.slice(0, 8000),
+          caption: r.caption,
+          ocr_text: r.ocr_text,
           entities: list(r.entities),
           dates: list(r.dates),
           tags: list(r.tags),

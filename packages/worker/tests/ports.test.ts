@@ -362,14 +362,11 @@ test("multimodal embedding and vision send chat messages with data URIs and chec
     tags: Array(40).fill("diagram"),
   };
   reply = { choices: [{ message: { content: JSON.stringify(seen) } }] };
+  // Raw Vision fields up to 64,000 chars / 256 items pass through un-truncated so media.ts inspects full text first.
   const look = await ports({
     SPIEGEL_VISION_MODEL: "@cf/meta/llama-vision",
   }).deps.vision!.analyzeImage({ dataUri: uri, mimeType: "image/png" });
-  expect(look).toEqual({
-    ...seen,
-    caption: "c".repeat(2000),
-    tags: Array(32).fill("diagram"),
-  });
+  expect(look).toEqual(seen);
   const sent = calls.at(-1)!;
   expect(sent.model).toBe("@cf/meta/llama-vision");
   expect(sent.input.chat_template_kwargs).toBeUndefined();
@@ -396,6 +393,17 @@ test("multimodal embedding and vision send chat messages with data URIs and chec
       },
     },
   });
+  for (const over of [
+    { ...seen, caption: "c".repeat(64001) },
+    { ...seen, ocr_text: "o".repeat(64001) },
+    { ...seen, tags: Array(257).fill("diagram") },
+    { ...seen, entities: ["e".repeat(64001)] },
+  ]) {
+    reply = { choices: [{ message: { content: JSON.stringify(over) } }] };
+    await expect(
+      deps.vision!.analyzeImage({ dataUri: uri, mimeType: "image/png" }),
+    ).rejects.toThrow("VISION_OVERFLOW");
+  }
   for (const bad of [
     { choices: [{ message: { content: "a whiteboard" } }] },
     { response: { ...seen, caption: 1 } },
@@ -443,9 +451,10 @@ test("R2 keeps image bytes with their type and returns them as written", async (
   });
   expect(await blobs!.getBytes!("media/space/missing")).toBeNull();
 });
-test("mrlSlice rejects all-zero vectors at full and reduced dims and vectors validates dims, index and array shape", async () => {
+test("mrlSlice preserves full-dim values, L2-renormalizes on reduction, rejects zeros in both cases, and vectors validates shape", async () => {
   expect(() => mrlSlice(Array(768).fill(0), 768)).toThrow("INVALID_INPUT");
   expect(() => mrlSlice(Array(768).fill(0), 256)).toThrow("INVALID_INPUT");
+  // Full dims (dims === vec.length) preserve input values verbatim; reduced dims L2-renormalize to unit length.
   expect([...mrlSlice([3, 4], 2)]).toEqual([3, 4]);
   const sliced = mrlSlice([3, 4, 0, 0], 2);
   expect(sliced.length).toBe(2);
