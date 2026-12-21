@@ -56,6 +56,7 @@ try {
     "0003_indexes.sql",
     "0004_profile.sql",
     "0005_v3.sql",
+    "0006_sessions.sql",
   ]
     .map((f) => readFileSync("packages/core/migrations/" + f, "utf8"))
     .join("\n");
@@ -106,6 +107,9 @@ try {
           "stats.store",
           "stats.backfill",
           "recall.frame",
+          "session.search",
+          "session.flush_due",
+          "session.sweep",
         ].includes(x.name),
       ),
     ),

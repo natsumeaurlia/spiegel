@@ -6,6 +6,7 @@ import {
   indexSchema,
   profileSchema,
   v3Schema,
+  sessionsSchema,
 } from "./migration.ts";
 export const vocabSQL =
   "CREATE VIRTUAL TABLE IF NOT EXISTS sp_memory_fts_vocab USING fts5vocab(sp_memory_fts, 'row')";
@@ -20,6 +21,7 @@ export async function ensureSchema(db: SqlDriver) {
     ["0003_indexes", indexSchema],
     ["0004_profile", profileSchema],
     ["0005_v3", v3Schema],
+    ["0006_sessions", sessionsSchema],
   ] as const)
     if (!(await applied(db, name)))
       await db.batch([
