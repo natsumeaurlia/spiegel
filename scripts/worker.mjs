@@ -582,6 +582,69 @@ if (serve) {
       );
       assert.equal(rSlow.degraded.rerank, true);
       assert.ok(Date.now() - t0 < 1400);
+
+      // Decisions REST routes: read grants cover decide & audit-trajectory; distill requires write.
+      const decSettings = await extCall(extMf, "/api/settings", null, extTok);
+      assert.deepEqual(decSettings.models, {
+        embedding: null,
+        generation: null,
+        decision: null,
+        rerank: "external",
+      });
+      const readOnlyTok = (
+        await extCall(
+          extMf,
+          "/api/tokens",
+          { label: "reader-dec", grants: ["read"], scopeKeys: ["space"] },
+          extTok,
+        )
+      ).token;
+      const decRes = await extCall(
+        extMf,
+        "/api/decide",
+        {
+          state: "assistant: completed build cleanly",
+          questions: [
+            { key: "ok", type: "boolean", instructions: "Succeeded?" },
+          ],
+        },
+        readOnlyTok,
+      );
+      assert.equal(decRes.degraded, true);
+      assert.equal(decRes.reason, "model_unavailable");
+      const audRes = await extCall(
+        extMf,
+        "/api/audit-trajectory",
+        {
+          query: "status?",
+          memoryIds: [],
+          trajectory: "assistant: done",
+        },
+        readOnlyTok,
+      );
+      assert.equal(audRes.degraded, true);
+      const deniedDistill = await extMf.dispatchFetch(url + "/api/distill", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + readOnlyTok,
+        },
+        body: JSON.stringify({
+          scope: "space",
+          transcript: "user: deploy rule",
+        }),
+      });
+      assert.equal(deniedDistill.status, 403);
+      const distOwner = await extCall(
+        extMf,
+        "/api/distill",
+        {
+          scope: "space",
+          transcript: "user: always back up before migrations",
+        },
+        extTok,
+      );
+      assert.equal(distOwner.degraded, true);
     } finally {
       await extMf.dispose();
       await badMf.dispose();

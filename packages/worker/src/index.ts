@@ -175,10 +175,11 @@ app.use(async (c, next) => {
   check(!origin || origin === new URL(c.req.url).origin, "FORBIDDEN");
   if (path === "/mcp" && c.req.method !== "POST")
     return c.body(null, 405, { Allow: "POST", "Cache-Control": "no-store" });
-  const { db, api, externalRerank } = await open(c.env);
+  const { db, api, externalRerank, models } = await open(c.env);
   c.set("db", db);
   c.set("api", api);
   c.set("externalRerank", externalRerank);
+  c.set("models", models);
   if (bodied(c))
     check(type(c) === "application/json" || lines(c), "UNSUPPORTED");
   await next();
@@ -281,7 +282,13 @@ for (const path of [
 app.use(async (c, next) => {
   const reads =
     c.req.method === "GET" ||
-    ["/api/brief", "/api/recall", "/api/usage"].includes(c.req.path);
+    [
+      "/api/brief",
+      "/api/recall",
+      "/api/usage",
+      "/api/decide",
+      "/api/audit-trajectory",
+    ].includes(c.req.path);
   check(can(c.var.p, reads ? "read" : "write"), "FORBIDDEN");
   // HEAD is routed like GET, so it would run GET handlers with their audit writes.
   check(c.req.method !== "HEAD", "NOT_FOUND");
@@ -307,6 +314,18 @@ app.post(
 app.post(
   "/api/brief",
   json((api, p, b) => api.brief(p, b)),
+);
+app.post(
+  "/api/decide",
+  json((api, p, b) => api.decisions.decide(p, b)),
+);
+app.post(
+  "/api/audit-trajectory",
+  json((api, p, b) => api.decisions.auditTrajectory(p, b)),
+);
+app.post(
+  "/api/distill",
+  json((api, p, b) => api.decisions.distill(p, b)),
 );
 app.get(
   "/api/memories",
@@ -439,6 +458,7 @@ app.get(
     return {
       settings: await api.admin.settings(p),
       ...summary,
+      models: c.var.models,
       bindings: {
         ...summary.bindings,
         EXTERNAL_RERANKER: c.var.externalRerank,

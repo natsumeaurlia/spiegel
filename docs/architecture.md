@@ -31,7 +31,15 @@ A reference time anchors relative dates. A record can separately describe the da
 
 ## Nightly review
 
-Nightly consolidation proposes links, summaries, project cards and follow-up tasks. A card pins its supporting revisions. Updating or removing a member invalidates the card. Reviewers can accept or dismiss proposed work. The queue reconciles interrupted acceptance with the proposal sink.
+Nightly consolidation proposes links, summaries, project cards and follow-up tasks. When Workers AI is enabled, the relation judge (`d.decider ?? d.generator`, up to 4 pairs per nightly run) uses a strict fixed-object JSON schema returning `relation` (`extends`, `contradicts`, `duplicates`, `updates` or `none`), `confidence` and a concise `evidence` note; pairs classified as `none` are recorded in `sp_pair_reads` without adding noise edges. A card pins its supporting revisions. Updating or removing a member invalidates the card. Reviewers can accept or dismiss proposed work. The queue reconciles interrupted acceptance with the proposal sink.
+
+## Structured decisions
+
+Spiegel provides a Cloudflare-native structured decision engine (`packages/core/src/decisions.ts`) backed by `SPIEGEL_DECISION_MODEL` (default `@cf/google/gemma-4-26b-a4b-it` with `enable_thinking: false` and strict fixed-object JSON schemas, ~1 neuron per short decision on Workers AI):
+
+- `POST /api/decide`: typed `boolean`, `choice` and clamped `score` evaluation over scrubbed trajectories with verbatim evidence snippets.
+- `POST /api/audit-trajectory` (MCP `spiegel_audit_trajectory`): online evaluation of recalled visible memories against a trajectory for grounding, rule violations and prompt injection (combined with deterministic regex checks), with optional visibility-checked `used` recording.
+- `POST /api/distill` (MCP `spiegel_distill`): Stage-1 deterministic EN/JA/ZH salience scoring (`salienceScore`) over session windows followed by Stage-2 Workers AI extraction. Held windows are skipped before any outbound call, duplicates are collapsed, and persisted items always enter `status: "proposed"` through the full privacy and injection gates.
 
 ## Optional copies
 

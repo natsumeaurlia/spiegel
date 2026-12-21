@@ -88,6 +88,8 @@ To use an external reranker instead of Workers AI (for example a hosted `bge-rer
 
 The benchmark numbers in `docs/benchmarks.md` were measured with `on`, a local `bge-reranker-base` that returns logits and an unlimited search budget; end-to-end benchmark scores on Workers AI itself have not been measured. `auto` reranks whenever the best two scores are close or a dense, joint or graph admission needs confirmation, which on the development corpora is most questions, so it costs about as much as `on`. Each reranked recall reserves the tokens it actually sends against `search_daily_tokens`; when the daily budget runs out, recall falls back to D1 and reports it in `degraded`.
 
+- `SPIEGEL_DECISION_MODEL` (default `@cf/google/gemma-4-26b-a4b-it`) powers `/api/decide`, `/api/audit-trajectory`, `/api/distill` and the nightly relation judge using strict fixed-object JSON schemas (`chat_template_kwargs: { enable_thinking: false }` for `gemma-4` and `qwen3` models). Leave it unset to match the default; `GET /api/settings` exposes active model names under `models`.
+
 External copies are written only after the owner enables external processing on the Settings page. Withdrawing consent queues deletion of existing copies.
 
 ## Local development

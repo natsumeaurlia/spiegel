@@ -7,6 +7,7 @@ export interface SpiegelDeps {
   vectors?: VectorIndex;
   reranker?: Reranker;
   generator?: Generator;
+  decider?: Generator;
   blobs?: BlobStore;
   agentMemory?: AgentMemoryPort;
   proposals?: ProposalSink;
@@ -55,6 +56,7 @@ export interface Spiegel {
     action: "accept" | "dismiss",
   ): Promise<ProposalView>;
   skills: SkillsApi;
+  decisions: DecisionsApi;
   admin: AdminApi;
   jobs: JobsApi;
   protect: ProtectApi;
@@ -893,6 +895,104 @@ export interface TimeIntent {
   matched: { text: string; start: number; end: number; rule: string }[];
 }
 
+export type DecisionQuestion =
+  | { key: string; type: "boolean"; instructions: string }
+  | { key: string; type: "choice"; instructions: string; options: string[] }
+  | {
+      key: string;
+      type: "score";
+      instructions: string;
+      min: number;
+      max: number;
+    };
+export type TrajectoryInput = string | { role: string; content: string }[];
+export interface DecideRequest {
+  state: TrajectoryInput;
+  questions: DecisionQuestion[];
+}
+export interface DecisionAnswer {
+  answer: boolean | string | number;
+  confidence: number;
+  evidence: string;
+}
+export interface DecideResult {
+  model: string | null;
+  degraded: boolean;
+  reason?: string;
+  answers: Record<string, DecisionAnswer>;
+}
+export interface AuditTrajectoryRequest {
+  query: string;
+  memoryIds: number[];
+  trajectory: TrajectoryInput;
+  recordUse?: boolean;
+}
+export interface AuditTrajectoryResult {
+  model: string | null;
+  degraded: boolean;
+  reason?: string;
+  grounded: boolean;
+  grounding_score: number;
+  injection_detected: boolean;
+  regex_injection: boolean;
+  used_ids: number[];
+  violated_rule_ids: number[];
+  unused_ids: number[];
+  recorded_use: boolean;
+  evidence: string;
+}
+export interface DistillRequest {
+  scope: string;
+  transcript: TrajectoryInput;
+  maxWindows?: number;
+  propose?: boolean;
+  source?: {
+    ref: string;
+    type?: string;
+    version?: string;
+    visibilityKey?: string | null;
+  };
+}
+export interface DistillCandidate {
+  window_index: number;
+  kind: Extract<
+    MemoryKind,
+    | "rule"
+    | "denial"
+    | "decision"
+    | "exception"
+    | "fact"
+    | "preference"
+    | "handoff"
+    | "observation"
+  >;
+  title: string;
+  body: string;
+  evidence: string;
+  confidence: number;
+  salience: number;
+  memory_id?: number;
+  status?: MemoryStatus;
+  injection_review?: boolean;
+}
+export interface DistillResult {
+  model: string | null;
+  degraded: boolean;
+  reason?: string;
+  windows_total: number;
+  windows_selected: number;
+  skipped_held: number;
+  candidates: DistillCandidate[];
+  proposed: number;
+}
+export interface DecisionsApi {
+  decide(p: Principal, req: DecideRequest): Promise<DecideResult>;
+  auditTrajectory(
+    p: Principal,
+    req: AuditTrajectoryRequest,
+  ): Promise<AuditTrajectoryResult>;
+  distill(p: Principal, req: DistillRequest): Promise<DistillResult>;
+}
 export interface PrincipalClaim extends Principal {
   scopeKeys: string[];
   grants: string[];

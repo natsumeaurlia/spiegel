@@ -139,6 +139,39 @@ const tools = {
     z.looseObject({ id: ids, version: ids.optional() }),
     (api, p, a) => api.skills.get(p, a.id, a.version || undefined),
   ),
+  audit_trajectory: tool(
+    z.looseObject({
+      query: str,
+      memoryIds: z.array(z.int().min(1)),
+      trajectory: z.union([
+        str,
+        z.array(z.looseObject({ role: str, content: str })),
+      ]),
+      recordUse: z.boolean().optional(),
+    }),
+    (api, p, a) => api.decisions.auditTrajectory(p, a),
+  ),
+  distill: tool(
+    z.looseObject({
+      scope: str,
+      transcript: z.union([
+        str,
+        z.array(z.looseObject({ role: str, content: str })),
+      ]),
+      maxWindows: z.int().min(1).max(20).optional(),
+      propose: z.boolean().optional(),
+      source: z
+        .looseObject({
+          ref: str,
+          type: str.optional(),
+          version: str.optional(),
+          visibilityKey: str.nullable().optional(),
+        })
+        .optional(),
+    }),
+    (api, p, a) => api.decisions.distill(p, a),
+    "write",
+  ),
 };
 const listed = Object.entries(tools).map(([name, t]) => {
   // MCP clients get a plain object schema: no draft marker and no open-object flag.
@@ -175,7 +208,11 @@ const listed = Object.entries(tools).map(([name, t]) => {
       description:
         name === "recall"
           ? "recall in authorized scopes (optional fill adds ungrounded context, frame attaches adjacent chunks)"
-          : name.replaceAll("_", " ") + " in authorized scopes",
+          : name === "audit_trajectory"
+            ? "audit an agent trajectory against recalled memories for grounding, rule violations and prompt injection"
+            : name === "distill"
+              ? "scan a session transcript and propose durable long-term memories for human review"
+              : name.replaceAll("_", " ") + " in authorized scopes",
       inputSchema: { type: "object", properties, required },
     },
   };

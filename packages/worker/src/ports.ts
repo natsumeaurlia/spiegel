@@ -35,6 +35,7 @@ export interface Env {
   /** `logit` or `probability`: what the reranker returns. Unset leaves the calibrated gates off. */
   SPIEGEL_RERANK_SCALE?: string;
   SPIEGEL_GENERATION_MODEL?: string;
+  SPIEGEL_DECISION_MODEL?: string;
   SPIEGEL_RERANK_MODEL?: string;
   /** Optional external reranker endpoint (HTTPS, or HTTP for loopback). Unset uses Workers AI. */
   SPIEGEL_RERANK_URL?: string;
@@ -131,6 +132,62 @@ function parseRerankScores(body: unknown, count: number): number[] {
   check(scores.length === count && scores.every(Number.isFinite));
   return scores;
 }
+function makeJsonGenerator(
+  ai: NonNullable<Env["AI"]>,
+  model: string,
+  timeoutMs: number,
+) {
+  return {
+    model,
+    async json<T>(
+      system: string,
+      user: string,
+      opts: {
+        maxTokens: number;
+        schema: object;
+        temperature?: number;
+        timeoutMs?: number;
+      },
+    ) {
+      const disableThinking =
+        model.includes("gemma-4") || model.includes("qwen3");
+      const result = (await timed(
+        ai.run(model, {
+          messages: [
+            { role: "system", content: system },
+            { role: "user", content: user },
+          ],
+          max_tokens: opts.maxTokens,
+          temperature: opts.temperature ?? 0.1,
+          ...(disableThinking
+            ? { chat_template_kwargs: { enable_thinking: false } }
+            : {}),
+          response_format: {
+            type: "json_schema",
+            json_schema: {
+              name: "spiegel_out",
+              strict: true,
+              schema: opts.schema,
+            },
+          },
+        }),
+        opts.timeoutMs ?? timeoutMs,
+      )) as {
+        response?: T | string;
+        choices?: { message?: { content?: string | null } }[];
+      };
+      const raw = result.choices?.[0]?.message?.content ?? result.response;
+      check(raw !== undefined && raw !== null && raw !== "");
+      if (typeof raw !== "string") return raw;
+      const trimmed = raw
+        .trim()
+        .replace(/^```(?:json)?\s*/i, "")
+        .replace(/\s*```$/, "");
+      check(trimmed.length > 0);
+      return JSON.parse(trimmed) as T;
+    },
+  };
+}
 export function service(e: Env) {
   const db = d1(e.DB),
     d: SpiegelDeps = { db, privacy: defaultPrivacy(db), scope: keysetPolicy() };
@@ -138,10 +195,12 @@ export function service(e: Env) {
     v = e.VECTORIZE,
     b = e.R2,
     a = e.AGENT_MEMORY;
+  const emb = e.SPIEGEL_EMBEDDING_MODEL ?? "@cf/google/embeddinggemma-2";
+  const gen = e.SPIEGEL_GENERATION_MODEL ?? "@cf/google/gemma-4-26b-a4b-it";
+  const dec = e.SPIEGEL_DECISION_MODEL ?? "@cf/google/gemma-4-26b-a4b-it";
   if (ai) {
-    const model = e.SPIEGEL_EMBEDDING_MODEL ?? "@cf/google/embeddinggemma-2";
     d.embedder = {
-      model,
+      model: emb,
       dims: 768,
       async embed(texts, role, opts) {
         const input = texts.map((text, i) =>
@@ -149,7 +208,7 @@ export function service(e: Env) {
             ? "task: search result | query: " + text
             : "title: " + (opts?.titles?.[i] || "none") + " | text: " + text,
         );
-        const r = (await timed(ai.run(model, { input }), 8000)) as {
+        const r = (await timed(ai.run(emb, { input }), 8000)) as {
           data: { embedding: number[]; index: number }[];
         };
         check(r.data.length === texts.length);
@@ -163,50 +222,8 @@ export function service(e: Env) {
           });
       },
     };
-    const gen = e.SPIEGEL_GENERATION_MODEL ?? "@cf/google/gemma-4-26b-a4b-it";
-    d.generator = {
-      model: gen,
-      async json<T>(
-        system: string,
-        user: string,
-        opts: { maxTokens: number; schema: object; temperature?: number },
-      ) {
-        const result = (await timed(
-          ai.run(gen, {
-            messages: [
-              { role: "system", content: system },
-              { role: "user", content: user },
-            ],
-            max_tokens: opts.maxTokens,
-            temperature: opts.temperature ?? 0.1,
-            ...(gen.includes("gemma-4")
-              ? { chat_template_kwargs: { enable_thinking: false } }
-              : {}),
-            response_format: {
-              type: "json_schema",
-              json_schema: {
-                name: "spiegel_out",
-                strict: true,
-                schema: opts.schema,
-              },
-            },
-          }),
-          25000,
-        )) as {
-          response?: T | string;
-          choices?: { message?: { content?: string | null } }[];
-        };
-        const raw = result.choices?.[0]?.message?.content ?? result.response;
-        check(raw !== undefined && raw !== null && raw !== "");
-        if (typeof raw !== "string") return raw;
-        const trimmed = raw
-          .trim()
-          .replace(/^```(?:json)?\s*/i, "")
-          .replace(/\s*```$/, "");
-        check(trimmed.length > 0);
-        return JSON.parse(trimmed) as T;
-      },
-    };
+    d.generator = makeJsonGenerator(ai, gen, 25000);
+    d.decider = makeJsonGenerator(ai, dec, 12000);
   }
   const rank = e.SPIEGEL_RERANK_MODEL ?? "@cf/baai/bge-reranker-base",
     scale = e.SPIEGEL_RERANK_SCALE,
@@ -345,5 +362,16 @@ export function service(e: Env) {
         for (const id of ids) await profile.deleteSession(id);
       },
     };
-  return { api: createSpiegel(d), db, deps: d, externalRerank };
+  return {
+    api: createSpiegel(d),
+    db,
+    deps: d,
+    externalRerank,
+    models: {
+      embedding: ai ? emb : null,
+      generation: ai ? gen : null,
+      decision: ai ? dec : null,
+      rerank: d.reranker?.model ?? null,
+    },
+  };
 }

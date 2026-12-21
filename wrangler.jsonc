@@ -21,6 +21,7 @@
   "triggers": { "crons": ["*/5 * * * *", "0 18 * * *"] },
   "vars": {
     "SPIEGEL_GENERATION_MODEL": "@cf/google/gemma-4-26b-a4b-it",
+    "SPIEGEL_DECISION_MODEL": "@cf/google/gemma-4-26b-a4b-it",
     "SPIEGEL_EMBEDDING_MODEL": "@cf/google/embeddinggemma-2",
     "SPIEGEL_RERANK_MODEL": "@cf/baai/bge-reranker-base",
     "SPIEGEL_RERANK_SCALE": "probability",

@@ -8,6 +8,7 @@ const api = {
   retain: echo,
   brief: echo,
   skills: { list: echo, get: echo },
+  decisions: { auditTrajectory: echo, distill: echo },
   get: echo,
 } as unknown as Spiegel;
 function call(name: string, args: Record<string, unknown>) {
@@ -134,5 +135,37 @@ test("MCP accepts frame and frameTokens and omits null options", async () => {
   ).rejects.toThrow("INVALID_INPUT");
   await expect(call("recall", { query: "q", frameTokens: 0 })).rejects.toThrow(
     "INVALID_INPUT",
+  );
+});
+test("MCP exposes audit_trajectory and distill with strict schemas", async () => {
+  const { result } = await (
+    await mcp(api, p, { jsonrpc: "2.0", method: "tools/list" })
+  ).json();
+  const names = result.tools.map((t: { name: string }) => t.name);
+  expect(names).toContain("spiegel_audit_trajectory");
+  expect(names).toContain("spiegel_distill");
+  const distillTool = result.tools.find(
+    (t: { name: string }) => t.name === "spiegel_distill",
+  );
+  expect(distillTool.inputSchema.properties.source.properties.version).toEqual({
+    type: "string",
+  });
+  const auditRes = await call("audit_trajectory", {
+    query: "How do we deploy?",
+    memoryIds: [1],
+    trajectory: [{ role: "assistant", content: "Check migrations first." }],
+    recordUse: true,
+  });
+  expect((await auditRes.json()).result.content[0].text).toContain(
+    '"recordUse":true',
+  );
+  const distillRes = await call("distill", {
+    scope: "s",
+    transcript: "user: Always verify migrations before deploy.",
+    maxWindows: 4,
+    source: { ref: "chat-1", version: "v2" },
+  });
+  expect((await distillRes.json()).result.content[0].text).toContain(
+    '"version":"v2"',
   );
 });

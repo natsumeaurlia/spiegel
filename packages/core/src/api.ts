@@ -48,6 +48,7 @@ import {
 import { detectInstructionInjection } from "./poisoning";
 import { jobs, reindex } from "./queue";
 import { review, decideEdge, decideProposal } from "./dreaming";
+import { decisions } from "./decisions";
 import { settings } from "./settings";
 import { recall } from "./recall/pipeline";
 export function skills(d: SpiegelDeps): SkillsApi {
@@ -689,6 +690,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     protect: protect(d),
     jobs: jobs(d),
     skills: skills(d),
+    decisions: decisions(d),
     async reportUse(p, i) {
       check(
         ["viewed", "used"].includes(i.event) &&

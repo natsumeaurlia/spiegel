@@ -44,4 +44,5 @@ export {
   fuse,
 } from "./recall/ranking";
 export { detectInstructionInjection } from "./poisoning";
+export { salienceScore } from "./decisions";
 export { splitSession, balancedPool, frameTurn } from "./sessions";

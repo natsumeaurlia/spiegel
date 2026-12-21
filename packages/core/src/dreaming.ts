@@ -257,7 +257,17 @@ export const nightly = (async (
       ),
     );
     const seen = new Set(previous.map((x) => x.memory_id + ":" + x.target_id));
-    const pairs = [];
+    const judge = d.decider ?? d.generator;
+    const pairs: [
+      number,
+      number,
+      number,
+      number,
+      string,
+      string,
+      number | null,
+      string | null,
+    ][] = [];
     for (let i = 0; i < members.length; i++)
       for (let j = i + 1; j < members.length; j++) {
         const a = members[i],
@@ -274,7 +284,9 @@ export const nightly = (async (
               ? "duplicates"
               : "extends";
         let outcome = "ok";
-        if (d.generator && s.ai_enabled && calls < 2) {
+        let confidence: number | null = null;
+        let note: string | null = null;
+        if (judge && s.ai_enabled && calls < 4) {
           const both = await Promise.all(
             [a, b].map((x) => d.privacy.outbound(x, s)),
           );
@@ -284,8 +296,13 @@ export const nightly = (async (
           ) {
             calls++;
             try {
-              const answer = await d.generator.json<{ relation: string }>(
-                boundary,
+              const answer = await judge.json<{
+                relation: string;
+                confidence?: number;
+                evidence?: string;
+              }>(
+                boundary +
+                  "\nLabel how these two quoted items link. Pick 'none' if unrelated. Provide confidence in [0,1] and a brief proof note.",
                 quote(both[0].body) + "\n" + quote(both[1].body),
                 {
                   schema: {
@@ -298,36 +315,60 @@ export const nightly = (async (
                           "contradicts",
                           "duplicates",
                           "updates",
+                          "none",
                         ],
                       },
+                      confidence: { type: "number" },
+                      evidence: { type: "string" },
                     },
-                    required: ["relation"],
+                    required: ["relation", "confidence", "evidence"],
                     additionalProperties: false,
                   },
-                  maxTokens: 64,
+                  maxTokens: 128,
+                  temperature: 0,
                 },
               );
               if (
-                ["extends", "contradicts", "duplicates", "updates"].includes(
-                  answer?.relation,
-                )
-              )
+                [
+                  "extends",
+                  "contradicts",
+                  "duplicates",
+                  "updates",
+                  "none",
+                ].includes(answer?.relation)
+              ) {
                 relation = answer.relation;
-              else outcome = "unusable";
+                if (
+                  typeof answer.confidence === "number" &&
+                  Number.isFinite(answer.confidence)
+                )
+                  confidence = Math.min(1, Math.max(0, answer.confidence));
+                if (typeof answer.evidence === "string")
+                  note = answer.evidence.trim().slice(0, 200) || null;
+              } else outcome = "unusable";
             } catch {
-              calls = 2;
+              calls = 4;
               outcome = "unavailable";
             }
           }
         }
-        pairs.push([a.id, b.id, a.version, b.version, relation, outcome]);
+        pairs.push([
+          a.id,
+          b.id,
+          a.version,
+          b.version,
+          relation,
+          outcome,
+          confidence,
+          note,
+        ]);
       }
     if (pairs.length) {
       const rows = JSON.stringify(pairs);
       const [made] = await db.batch([
         stmt(
           "night.edges",
-          sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state) SELECT value->>0,value->>1,value->>2,value->>3,value->>4,'consolidation','proposed' FROM json_each(${rows})`,
+          sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state,confidence,note) SELECT value->>0,value->>1,value->>2,value->>3,value->>4,'consolidation','proposed',CASE WHEN value->>6 IS NULL THEN NULL ELSE CAST(value->>6 AS REAL) END,value->>7 FROM json_each(${rows}) WHERE value->>4<>'none'`,
         ),
         stmt(
           "night.pairs",

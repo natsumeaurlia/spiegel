@@ -501,7 +501,7 @@ test("confirm keeps margin candidates at near or above absent dense leg (V2-1)",
   expect(detail?.ln_e).toBeGreaterThan(-6);
   expect(detail?.ln_e).toBeLessThanOrEqual(-1.5);
 
-  // A-N1: When dense returns hits for a different memory, margin candidates below accept are dropped.
+  // A-N1: When dense returns hits for another row, margin candidates below accept are dropped.
   const other = (
     await db2.all<{ id: number }>(
       "SELECT id FROM sp_memories WHERE body LIKE 'Unrelated shelf note 0%' LIMIT 1",
