@@ -18,13 +18,14 @@ It aims to return the memories that matter and nothing else. Recall combines ide
 
 Spiegel reports retrieval-only metrics on development splits, whereas the four systems below primarily publish end-to-end QA accuracy with different models, context budgets, and setups; full sources and caveats are in `docs/benchmarks.md`.
 
-| System              | Deployment                                | Write-time LLM               | PrecisionMemBench (77q retrieval)                               | LoCoMo                      | LongMemEval-S               |
-| ------------------- | ----------------------------------------- | ---------------------------- | --------------------------------------------------------------- | --------------------------- | --------------------------- |
-| Spiegel (main, dev) | Cloudflare Workers + D1 + Workers AI; MIT | Optional (off in benchmarks) | 53/77 text (empty error 0.48; 8/77 at 25k); 53/77 struct (0.04) | R@10 0.877 (retrieval only) | R@10 0.963 (retrieval only) |
-| Hindsight           | OSS (MIT) / Cloud; PostgreSQL + pgvector  | Yes                          | 66/77 (0.10.0, `tag_groups`); 9/77 (paper baseline)             | QA 92.0% (AMB)              | QA 94.6% (AMB)              |
-| Supermemory         | Managed Cloud API + connectors            | Yes                          | 21/77 (paper baseline)                                          | QA 93.0% (Nov 2026)         | QA 94.0%                    |
-| Honcho              | OSS / Cloud memory agent                  | Yes                          | n/a                                                             | QA 89.9% (Dec 2025)         | QA 90.4%                    |
-| Mem0                | OSS SDK / Managed Cloud                   | Yes                          | 9/77 (paper baseline)                                           | QA 92.5% (Apr 2026 managed) | QA 94.4% (Apr 2026 managed) |
+| Metric                             | Spiegel (main, dev)                                           | Hindsight                                 | Supermemory         | Honcho              | Mem0                        |
+| ---------------------------------- | ------------------------------------------------------------- | ----------------------------------------- | ------------------- | ------------------- | --------------------------- |
+| Deployment                         | Cloudflare Workers + D1 + Workers AI (MIT)                    | OSS (MIT) / Cloud (PostgreSQL + pgvector) | Managed Cloud API   | OSS / Cloud         | OSS SDK / Managed Cloud     |
+| Write-time LLM                     | Optional (off here)                                           | Yes                                       | Yes                 | Yes                 | Yes                         |
+| PrecisionMemBench (77q, retrieval) | 53/77 text (empty err 0.48; 8/77 at 25k); 53/77 struct (0.04) | 66/77 (`tag_groups`); 9/77 (paper)        | 21/77 (paper)       | n/a                 | 9/77 (paper)                |
+| LoCoMo                             | R@10 0.877 (retrieval)                                        | QA 92.0% (AMB)                            | QA 93.0% (Nov 2026) | QA 89.9% (Dec 2025) | QA 92.5% (Apr 2026 managed) |
+| LongMemEval-S                      | R@10 0.963 (retrieval)                                        | QA 94.6% (AMB)                            | QA 94.0%            | QA 90.4%            | QA 94.4% (Apr 2026 managed) |
+| BEAM 10M                           | Not run                                                       | QA 0.641 (AMB)                            | QA 0.705 (audited)  | QA 0.406 to 0.409   | QA 0.486 (Apr 2026 managed) |
 
 ## Quick start
 
