@@ -71,7 +71,7 @@ export function service(e: Env) {
     };
     const rank = e.SPIEGEL_RERANK_MODEL ?? "@cf/baai/bge-reranker-base",
       scale = e.SPIEGEL_RERANK_SCALE;
-    // The scale of Workers AI reranker scores is not measured yet, so calibrated gates stay off until it is set.
+    // Workers AI @cf/baai/bge-reranker-base returns probabilities (measured live); wrangler configs set SPIEGEL_RERANK_SCALE="probability".
     d.reranker = {
       model: rank,
       scale: scale === "logit" || scale === "probability" ? scale : undefined,
@@ -109,13 +109,32 @@ export function service(e: Env) {
             ],
             max_tokens: opts.maxTokens,
             temperature: opts.temperature ?? 0.1,
-            response_format: { type: "json_schema", json_schema: opts.schema },
+            ...(gen.includes("gemma-4")
+              ? { chat_template_kwargs: { enable_thinking: false } }
+              : {}),
+            response_format: {
+              type: "json_schema",
+              json_schema: {
+                name: "spiegel_out",
+                strict: true,
+                schema: opts.schema,
+              },
+            },
           }),
           25000,
-        )) as { response: T | string };
-        return typeof result.response === "string"
-          ? (JSON.parse(result.response) as T)
-          : result.response;
+        )) as {
+          response?: T | string;
+          choices?: { message?: { content?: string | null } }[];
+        };
+        const raw = result.choices?.[0]?.message?.content ?? result.response;
+        check(raw !== undefined && raw !== null && raw !== "");
+        if (typeof raw !== "string") return raw;
+        const trimmed = raw
+          .trim()
+          .replace(/^```(?:json)?\s*/i, "")
+          .replace(/\s*```$/, "");
+        check(trimmed.length > 0);
+        return JSON.parse(trimmed) as T;
       },
     };
   }

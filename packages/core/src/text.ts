@@ -214,6 +214,7 @@ export async function extractLabels(
       l.key,
       {
         type: "array",
+        maxItems: 8,
         items: {
           type: "string",
           ...(l.values ? { enum: l.values.map((x) => x.value) } : {}),
@@ -226,7 +227,12 @@ export async function extractLabels(
     boundary,
     quote(text),
     {
-      schema: { type: "object", properties },
+      schema: {
+        type: "object",
+        properties,
+        required: labels.map((l) => l.key),
+        additionalProperties: false,
+      },
       maxTokens: 512,
       temperature: 0.1,
       timeoutMs: 25000,

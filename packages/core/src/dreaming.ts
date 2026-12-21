@@ -292,6 +292,7 @@ export const nightly = (async (
                     type: "object",
                     properties: {
                       relation: {
+                        type: "string",
                         enum: [
                           "extends",
                           "contradicts",
@@ -300,6 +301,8 @@ export const nightly = (async (
                         ],
                       },
                     },
+                    required: ["relation"],
+                    additionalProperties: false,
                   },
                   maxTokens: 64,
                 },

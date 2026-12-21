@@ -494,7 +494,14 @@ export default {
   async scheduled(controller: { cron: string }, e: Env) {
     const { api, db } = await open(e);
     if (controller.cron === "0 18 * * *") await api.jobs.nightly();
-    else await Promise.all([api.jobs.queue(), write(db, pruneSessions())]);
+    else {
+      const results = await Promise.allSettled([
+        api.jobs.queue(),
+        write(db, pruneSessions()),
+      ]);
+      const failed = results.find((r) => r.status === "rejected");
+      if (failed && failed.status === "rejected") throw failed.reason;
+    }
   },
 };
 function claim(p: PrincipalClaim): Principal {

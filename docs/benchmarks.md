@@ -67,7 +67,7 @@ Round 3 final, commit `046d110`, `--rerank on` with a local `bge-reranker-base` 
 
 ### Benchmark and production differ
 
-- Production uses the Workers AI reranker. Its score scale has not been measured, so the calibrated gates stay off until `SPIEGEL_RERANK_SCALE` is set (see `docs/deployment.md`); until then reranking only reorders and the gate behaves like `off`.
+- Production uses Workers AI `@cf/baai/bge-reranker-base`. A live probe confirmed it returns probabilities in `(0, 1)` (floor near `3.73e-5`, logit `-10.195`), so the wrangler configs set `SPIEGEL_RERANK_SCALE` to `probability` to enable the calibrated gates. End-to-end benchmark scores on Workers AI itself have not been measured.
 - The benchmark runs with an unlimited search budget. In production each reranked recall reserves the tokens it sends against `search_daily_tokens`, and recall falls back to D1 when the budget is spent.
 - The benchmark embeds with a local `multilingual-e5-base`. The Worker defaults to Workers AI `@cf/google/embeddinggemma-2`, which has not been measured here.
 
