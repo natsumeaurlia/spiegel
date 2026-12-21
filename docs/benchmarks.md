@@ -47,7 +47,7 @@ It fits the reranker's probability scale (`shift`, `temp`), `accept` and `floor`
 
 ## Current development results
 
-Round 3 final, commit `046d110`, `--rerank on` with a local `bge-reranker-base` that returns logits and an unlimited search budget. See `benchmarks/TUNING.md` for every iteration, rejected experiment and the paired bootstrap.
+Round 3 final, commit `80308c3`, `--rerank on` with a local `bge-reranker-base` that returns logits and an unlimited search budget. See `benchmarks/TUNING.md` for every iteration, rejected experiment and the paired bootstrap.
 
 | Suite                      | Result                                                                   |
 | -------------------------- | ------------------------------------------------------------------------ |

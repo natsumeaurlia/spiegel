@@ -375,7 +375,7 @@ Adopted as a rule exception: the narrowed trigger with 0 dense seeds (only dense
 
 ### Round 3 final development run
 
-Commit `046d110`, `--rerank on`, local `bge-reranker-base` returning logits, unlimited search budget.
+Commit `80308c3`, `--rerank on`, local `bge-reranker-base` returning logits, unlimited search budget.
 
 | Run           | PMB text  | PMB struct | LoCoMo R5 / R10 / MRR | LME R5 / R10 / MRR    | funes | swe-zh |
 | ------------- | --------- | ---------- | --------------------- | --------------------- | ----- | ------ |
@@ -384,7 +384,7 @@ Commit `046d110`, `--rerank on`, local `bge-reranker-base` returning logits, unl
 | `auto`        | 53 (0.48) | 53 (0.04)  | 0.838 / 0.876 / 0.802 | 0.953 / 0.963 / 0.963 |       |        |
 | `off`         | 30 (0.56) | 53 (0.04)  | 0.828 / 0.865 / 0.771 | 0.966 / 0.981 / 0.919 |       |        |
 
-No leaks. Multi-hop R10 0.598 (`off` 0.610). Comments in core were reworded after this run so the source guard passes; a rerun at `5c779e2` gave identical rows on all four suites. With `auto` the reranker ran for 58 of 77 PrecisionMemBench text questions, 718 of 739 LoCoMo questions and all 100 LongMemEval questions (`on`: 72, 729 and 100; structured requests never need it). Against `verified` the round 3 final is also rejected (LME R5 -0.0125, SE 0.0077; multi-hop -0.0587; empty-gold at 200 documents -0.08, SE 0.055).
+No leaks. Multi-hop R10 0.598 (`off` 0.610). Comments in core were reworded after this run so the source guard passes; a rerun at `3789b50` gave identical rows on all four suites. With `auto` the reranker ran for 58 of 77 PrecisionMemBench text questions, 718 of 739 LoCoMo questions and all 100 LongMemEval questions (`on`: 72, 729 and 100; structured requests never need it). Against `verified` the round 3 final is also rejected (LME R5 -0.0125, SE 0.0077; multi-hop -0.0587; empty-gold at 200 documents -0.08, SE 0.055).
 
 ### Round 3 scale ladder
 
