@@ -240,6 +240,7 @@ test("delimited numbers with a single leading digit are held", () => {
     "Call 1-800-555-0199 now",
     "1 212 555 1234",
     "1.212.555.1234",
+    "PR 5 123-456-789",
   ])
     expect([text, state(text)]).toEqual([text, "held"]);
   for (const text of [
@@ -247,6 +248,13 @@ test("delimited numbers with a single leading digit are held", () => {
     "2024-01-31 2024-02-28",
     "build 2026.12.01.1234",
     "scores: 85 90 78 92",
+    "Q4 2026-10-01 2026-12-31",
+    "Phase 2 2026-12-01 2026-12-14",
+    "1. 2024-01-31 2024-02-28",
+    "Week 3 (2026-12-14 - 2026-12-20)",
+    "v2 2026.12.01.1234",
+    "top 5 2024 2025 2026",
+    "6-2024/01/31",
   ])
     expect([text, state(text)]).toEqual([text, "clean"]);
 });

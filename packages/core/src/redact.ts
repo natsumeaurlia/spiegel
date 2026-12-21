@@ -337,12 +337,16 @@ const SEPARATED = new RegExp(
 );
 /** Delimited digit runs (1..6 then 2..6) totaling >=10 digits, ignoring a leading DATED prefix. */
 function separatedNumber(text: string) {
-  for (const m of text.matchAll(SEPARATED))
+  for (const m of text.matchAll(SEPARATED)) {
+    // A single leading digit counts once, and the date checks start after it.
+    const lead = /^\d\D+/.exec(m[0])?.[0] ?? "";
+    const rest = m[0].slice(lead.length);
     if (
-      !calendarRun(m[0]) &&
-      m[0].replace(DATED, "").replace(/\D/g, "").length >= 10
+      !calendarRun(rest) &&
+      (lead ? 1 : 0) + rest.replace(DATED, "").replace(/\D/g, "").length >= 10
     )
       return true;
+  }
   return false;
 }
 // Zero-width characters, soft hyphens, the byte order mark and variation selectors.

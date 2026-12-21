@@ -680,7 +680,7 @@ export async function recall(
           const l = best.get(x.id);
           if (l !== undefined) {
             x.rerank_logit = l;
-            if (!x.rule && logitAccept !== null && l >= logitAccept)
+            if (!x.rule && logitAccept !== null && l >= logitAccept - 1e-6)
               x.rule = "R6";
             // Dense, joint and graph admissions lack lexical support, so the reranker must agree with them.
             const weak = ["R3", "R4", "R5"].includes(x.rule ?? "");

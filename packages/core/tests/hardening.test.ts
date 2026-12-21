@@ -400,3 +400,30 @@ test("live probability floor retains R2 lexical hits", async () => {
   const below = await run(1e-6);
   expect(below.memories).toHaveLength(0);
 });
+
+test("a float32 probability at the accept logit still admits through R6", async () => {
+  const { api, deps } = await base();
+  await api.admin.updateSettings(owner, { ...budget, rerank_mode: "on" });
+  for (const body of [
+    "ZephyrGate rollout checklist lives in the platform wiki.",
+    "The rollout calendar is pinned in the team channel.",
+    "A travel checklist is in the handbook.",
+    "Rollout freeze dates are in the checklist appendix.",
+  ])
+    await api.retain(owner, { scope: "space", body });
+  const sigmoid = (l: number) => Math.fround(1 / (1 + Math.exp(-l)));
+  deps.reranker = {
+    model: "@cf/baai/bge-reranker-base",
+    scale: "probability",
+    rank: async (_, texts) =>
+      texts.map((t) => sigmoid(t.includes("ZephyrGate") ? 9 : 1.791015625)),
+  };
+  const out = await api.recall(owner, {
+    query: "ZephyrGate rollout checklist",
+    explain: true,
+  });
+  expect(out.memories).toHaveLength(4);
+  expect(
+    out.explain?.results.filter((x) => x.rule === "R6").length,
+  ).toBeGreaterThanOrEqual(3);
+});
