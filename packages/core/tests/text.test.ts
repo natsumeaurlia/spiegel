@@ -70,4 +70,11 @@ test("subjectNames reads opening clauses and skips late identifiers", () => {
     "legacy cache",
     "cache adapter",
   ]);
+  // V2-6: long whitespace runs stay bounded and fast.
+  const t0 = Date.now();
+  subjectNames("Alpha" + " ".repeat(20000) + "Beta");
+  expect(Date.now() - t0).toBeLessThan(50);
+  // V2-N10: CJK clauses split on particles and strip redaction markers.
+  expect(subjectNames("棚時計は閉店後に確認する。")).toEqual(["棚時計"]);
+  expect(subjectNames("[メール] handles incoming alerts.")).toEqual([]);
 });

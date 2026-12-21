@@ -21,6 +21,7 @@ import {
   type Row,
 } from "../policy";
 import { now, scopeClause, clean } from "../store";
+import { detectInstructionInjection } from "../poisoning";
 import { tagPlan } from "../tags";
 import { queryTerms, unique } from "../text";
 import { parseTimeIntent } from "../time";
@@ -136,6 +137,7 @@ export async function recall(
   };
   const out: RecallResult = {
     memories: [],
+    ...(req.fill ? { context: [] } : {}),
     open_questions: [],
     grounded: false,
     abstained: null,
@@ -311,22 +313,24 @@ export async function recall(
         (u) => (df.get(u) ?? 0) <= PROFILE_DF_CAP,
       )
     : [];
+  const lifecycleAllowed: SqlFragment[] = [];
+  if (asOf !== null)
+    lifecycleAllowed.push(
+      sql`(m.valid_from IS NULL OR m.valid_from<=${asOf}) AND (m.valid_until IS NULL OR m.valid_until>${asOf})`,
+    );
+  else if (!intent.history) {
+    if (!req.include?.historical)
+      lifecycleAllowed.push(raw("m.lifecycle!='historical'"));
+    if (!req.include?.superseded)
+      lifecycleAllowed.push(raw("m.lifecycle!='superseded'"));
+  }
   const allowed = [
     visible(d, p),
     scopeClause(req.scope),
     clean,
     tags.predicate,
+    ...lifecycleAllowed,
   ];
-  if (asOf !== null)
-    allowed.push(
-      sql`(m.valid_from IS NULL OR m.valid_from<=${asOf}) AND (m.valid_until IS NULL OR m.valid_until>${asOf})`,
-    );
-  else if (!intent.history) {
-    if (!req.include?.historical)
-      allowed.push(raw("m.lifecycle!='historical'"));
-    if (!req.include?.superseded)
-      allowed.push(raw("m.lifecycle!='superseded'"));
-  }
   const window = intent.window,
     from = window?.from ?? -8640000000000000,
     to = window?.to ?? 8640000000000000;
@@ -575,6 +579,7 @@ export async function recall(
   );
   const sum = [...weights.values()].reduce((a, b) => a + b, 0) || 1;
   let rescued = 0;
+  const fallbackRule = new Map<number, (typeof ranked)[number]["rule"]>();
   const items = ranked
     .flatMap((x) => {
       const m = rows.get(x.id);
@@ -592,6 +597,42 @@ export async function recall(
       const leg = (l: string) => x.legs.find((y) => y.leg === l);
       const rank = leg("dense")?.rank ?? Infinity,
         moderate = rank <= gap.moderate;
+      const nonTag = (lnE = x.ln_e ?? Infinity) => {
+        if (gateV2)
+          return admit({
+            tag: 0,
+            lnE,
+            coverage: cov,
+            denseRank: rank,
+            regime: gap.regime,
+            strongPrefix: gap.strong,
+            loneIdent: weights.size === 1 && !!leg("ident") && cov === 1,
+            temporalOnly: !weights.size && !!leg("temporal"),
+          });
+        if (
+          (rare.length &&
+            cov >= enoughShare(weights.size) &&
+            (weights.size === 1 || shared.length >= 2 || leg("body_strict"))) ||
+          // A lone identifier names what the caller wants even when a small corpus mentions it often.
+          (weights.size === 1 && leg("ident") && cov === 1) ||
+          (!weights.size && leg("temporal"))
+        )
+          return "R2";
+        if (rank <= gap.strong) return "R3";
+        if (
+          rare.length &&
+          (moderate ||
+            (leg("ident") && rare.some((u) => terms.ident.includes(u))))
+        )
+          return "R4";
+        if (
+          rescue.has(x.id) &&
+          (moderate || cov > 0 || rescue.get(x.id)! >= 2) &&
+          rescued < Math.ceil(limit / 3)
+        )
+          return "R5";
+        return null;
+      };
       if (gateV2) {
         const docTokens =
           countTokens(m.ident_tokens) + countTokens(m.body_tokens);
@@ -612,6 +653,7 @@ export async function recall(
           loneIdent: weights.size === 1 && !!leg("ident") && cov === 1,
           temporalOnly: !weights.size && !!leg("temporal"),
         });
+        if (x.rule === "R1") fallbackRule.set(x.id, nonTag(lnE));
       } else if (options.baseline)
         x.rule = options.baseline(
           n,
@@ -622,30 +664,13 @@ export async function recall(
         )
           ? "R2"
           : null;
-      else if ((leg("tag")?.raw ?? 0) >= 0.5) x.rule = "R1";
-      else if (
-        (rare.length &&
-          cov >= enoughShare(weights.size) &&
-          (weights.size === 1 || shared.length >= 2 || leg("body_strict"))) ||
-        // A lone identifier names what the caller wants even when a small corpus mentions it often.
-        (weights.size === 1 && leg("ident") && cov === 1) ||
-        (!weights.size && leg("temporal"))
-      )
-        x.rule = "R2";
-      else if (rank <= gap.strong) x.rule = "R3";
-      else if (
-        rare.length &&
-        (moderate ||
-          (leg("ident") && rare.some((u) => terms.ident.includes(u))))
-      )
-        x.rule = "R4";
-      else if (
-        rescue.has(x.id) &&
-        (moderate || cov > 0 || rescue.get(x.id)! >= 2) &&
-        rescued < Math.ceil(limit / 3)
-      ) {
-        x.rule = "R5";
-        rescued++;
+      else if ((leg("tag")?.raw ?? 0) >= 0.5) {
+        x.rule = "R1";
+        fallbackRule.set(x.id, nonTag());
+      } else {
+        const r = nonTag();
+        if (r === "R5") rescued++;
+        x.rule = r;
       }
       const floor = c.decay[m.kind] ?? 0.9,
         half =
@@ -670,6 +695,26 @@ export async function recall(
       return [{ ...x, words, m }];
     })
     .sort((a, b) => b.score - a.score);
+  // Within narrow_any queries, exact tag matches (>= 0.85) drop fuzzy R1 claims; demoted items keep non-tag rules.
+  if (req.filter?.narrow_any?.length) {
+    const tagOf = (x: (typeof items)[number]) =>
+      x.legs.find((y) => y.leg === "tag")?.raw ?? 0;
+    const r1 = items.filter((x) => x.rule === "R1");
+    if (r1.length >= 2) {
+      const maxTag = Math.max(...r1.map(tagOf));
+      const floor = maxTag >= 0.85 ? 0.85 : 0.9 * maxTag;
+      for (const x of r1)
+        if (tagOf(x) < floor) {
+          const next = fallbackRule.get(x.id) ?? null;
+          if (next === "R5") {
+            if (rescued < Math.ceil(limit / 3)) {
+              rescued++;
+              x.rule = "R5";
+            } else x.rule = null;
+          } else x.rule = next;
+        }
+    }
+  }
   const lnOrder = items
     .map((x) => x.ln_e)
     .filter((v): v is number => typeof v === "number" && Number.isFinite(v))
@@ -757,7 +802,14 @@ export async function recall(
           q,
           pairs.map((x) => x.text),
         );
-        check(scores.length === pairs.length && scores.every(Number.isFinite));
+        check(
+          scores.length === pairs.length &&
+            scores.every(
+              (x) =>
+                Number.isFinite(x) &&
+                (d.reranker!.scale !== "probability" || (x >= 0 && x <= 1)),
+            ),
+        );
         const logits =
           d.reranker!.scale === "probability" ? scores.map(logit) : scores;
         rerankRan = true;
@@ -801,6 +853,7 @@ export async function recall(
                     }
                   : undefined,
                 marginOf(x),
+                !!legs.dense?.length,
               );
           } else if (l !== undefined) {
             if (!x.rule && logitAccept !== null && l >= logitAccept - 1e-6)
@@ -847,15 +900,6 @@ export async function recall(
     for (const x of candidates)
       if (x.rule !== "R5" && x.rule !== "R6")
         x.rule = confirm(x.rule, null, false, undefined, marginOf(x));
-  // Exact tag matches (>= 0.85) drop fuzzy matches; fuzzy-only ties keep >= 0.9 * max.
-  const tagOf = (x: (typeof candidates)[number]) =>
-    x.legs.find((y) => y.leg === "tag")?.raw ?? 0;
-  const r1 = candidates.filter((x) => x.rule === "R1");
-  if (r1.length >= 2) {
-    const maxTag = Math.max(...r1.map(tagOf));
-    const floor = maxTag >= 0.85 ? 0.85 : 0.9 * maxTag;
-    for (const x of r1) if (tagOf(x) < floor) x.rule = null;
-  }
   mark("rerank");
   if (req.explain)
     explain.results = items.map(({ m: _memory, words: _words, ...x }) => x);
@@ -879,7 +923,9 @@ export async function recall(
     explain.d1_round_trips++;
   }
   const sources = new Map<string, RecalledMemory>(),
+    admittedSources = new Set<string>(),
     emitted = new Set<number>();
+  let admittedCount = 0;
   for (const x of selected) {
     if (emitted.has(x.id)) continue;
     const v = view(x.m),
@@ -913,6 +959,10 @@ export async function recall(
       supporting: [],
     };
     sources.set(source, item);
+    if (x.rule) {
+      admittedSources.add(source);
+      admittedCount++;
+    }
     emitted.add(x.id);
     (v.lifecycle === "open_question" ? out.open_questions : out.memories).push(
       item,
@@ -933,8 +983,10 @@ export async function recall(
         denied_by: [],
         supporting: [],
       };
+      const otherSource = m.source_ref ?? "#" + m.id;
       emitted.add(m.id);
-      sources.set(m.source_ref ?? "#" + m.id, other);
+      sources.set(otherSource, other);
+      if (x.rule) admittedSources.add(otherSource);
       out.memories.push(other);
     }
   }
@@ -981,10 +1033,18 @@ export async function recall(
       .slice(0, 8)
       .filter((m) => m.source_ref != null && m.source_seq != null);
     if (targets.length) {
+      const frameWhere = and(
+        visible(d, p, "m"),
+        scopeClause(req.scope),
+        clean,
+        raw("m.origin NOT IN ('dream','digest')"),
+        tags.filterPredicate,
+        ...lifecycleAllowed,
+      );
       const [framed] = await db.batch([
         stmt(
           "recall.frame",
-          sql`SELECT m.id,m.scope_key,m.source_ref,m.source_seq,m.title,m.body FROM sp_memories s CROSS JOIN sp_memories m ON m.source_ref=s.source_ref AND m.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND m.scope_key=s.scope_key AND m.id<>s.id WHERE s.id IN ${ids(targets.map((x) => x.id))} AND s.source_ref IS NOT NULL AND s.source_seq IS NOT NULL AND ${visible(d, p, "m")} AND m.privacy_state IN ('clean','redacted') AND m.origin NOT IN ('dream','digest') LIMIT 16`,
+          sql`SELECT m.id,m.scope_key,m.source_ref,m.source_seq,m.title,m.body,m.canonical_name,m.aliases,(SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json FROM sp_memories s CROSS JOIN sp_memories m ON m.source_ref=s.source_ref AND m.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND m.scope_key=s.scope_key AND m.id<>s.id WHERE s.id IN ${ids(targets.map((x) => x.id))} AND s.source_ref IS NOT NULL AND s.source_seq IS NOT NULL AND ${frameWhere} LIMIT 16`,
           "visible",
         ),
       ]);
@@ -998,11 +1058,27 @@ export async function recall(
             source_seq: number;
             title: string;
             body: string;
+            canonical_name: string | null;
+            aliases: string;
+            tags_json: string | null;
           }[]
-        ).map((row) => [
-          JSON.stringify([row.scope_key, row.source_ref, row.source_seq]),
-          row,
-        ]),
+        )
+          .filter(
+            (row) =>
+              !detectInstructionInjection(
+                [
+                  row.title,
+                  row.body,
+                  row.canonical_name,
+                  row.aliases,
+                  row.tags_json,
+                ].join("\n"),
+              ),
+          )
+          .map((row) => [
+            JSON.stringify([row.scope_key, row.source_ref, row.source_seq]),
+            row,
+          ]),
       );
       let budgetTokens = frameTokens;
       for (const target of targets) {
@@ -1029,9 +1105,9 @@ export async function recall(
       }
     }
   }
-  out.grounded = !!out.memories.length;
-  out.independent_evidence_count = sources.size;
-  out.match_confidence = !sources.size
+  out.grounded = admittedCount > 0;
+  out.independent_evidence_count = admittedSources.size;
+  out.match_confidence = !admittedSources.size
     ? "none"
     : pass.some((x) => x.rule && !["R4", "R5"].includes(x.rule))
       ? "strong"

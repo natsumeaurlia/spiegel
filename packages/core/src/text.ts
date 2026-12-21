@@ -168,18 +168,28 @@ const stopTail = new Set(
 );
 /** Extract opening clause label phrases prior to a predicate. */
 export function subjectNames(text: string): string[] {
-  const first =
+  const first = (
     text
       .split("\n")
       .map((l) => l.trim().replace(/^[-*>#\s]+/, ""))
-      .find(Boolean) ?? "";
+      .find(Boolean) ?? ""
+  )
+    .slice(0, 240)
+    .replace(/\s+/g, " ");
   if (!first) return [];
   const head = first.replace(leadingFiller, "");
-  const clause = (
+  let clause = (
     head.match(subjectBreak)?.[1] ?? head.split(/[.;!?]/)[0]
   ).trim();
+  if (/[\u3040-\u9fff]/.test(head)) {
+    const cjk = head
+      .split(/[。！？、，]|(?:とは|について|における|[はが])/)[0]
+      .trim();
+    if (cjk.length >= 2 && cjk.length < clause.length) clause = cjk;
+  }
   const stripped = clause
     .replace(/\([^()]{1,80}\)/g, " ")
+    .replace(/\[[^\]]{1,24}\]/g, " ")
     .replace(/\s+/g, " ")
     .replace(/^["'`「『]+|["'`」』,.;:]+$/g, "")
     .replace(leadingFiller, "")
@@ -190,6 +200,7 @@ export function subjectNames(text: string): string[] {
     return (
       s.length >= 2 &&
       s.length <= 64 &&
+      !/[[\]]/.test(s) &&
       words.length >= 1 &&
       words.length <= 5 &&
       words.some((w) => w.length >= 2 && !en.has(w.toLowerCase())) &&
@@ -212,7 +223,10 @@ export function subjectNames(text: string): string[] {
       .trim();
     if (ok(inner)) out.push(inner);
   }
-  for (const id of identifiers(first.slice(0, 120))) if (ok(id)) out.push(id);
+  for (const id of identifiers(
+    first.slice(0, 120).replace(/\[[^\]]{1,24}\]/g, " "),
+  ))
+    if (ok(id)) out.push(id);
   return unique(out).slice(0, 12);
 }
 /** Names the text gives itself: field lines near the top, a Markdown heading, and parenthesised aliases. */

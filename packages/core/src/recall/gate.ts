@@ -91,6 +91,7 @@ export function confirm(
   rerankRan: boolean,
   calibration: ConfirmCalibration | undefined,
   marginEligible: boolean,
+  denseRan = true,
 ): GateRule | null {
   let rule: GateRule | null = initial;
   if (rerankRan && calibration) {
@@ -101,6 +102,15 @@ export function confirm(
       logit >= calibration.accept - 1e-6
     )
       rule = "R6";
+    // Without a dense leg, a margin candidate read at `near` or above stands.
+    if (
+      !rule &&
+      marginEligible &&
+      !denseRan &&
+      logit !== null &&
+      logit >= (calibration.near ?? -6)
+    )
+      rule = "R4";
     if (
       (rule === "R3" || rule === "R4") &&
       (logit === null || logit < (calibration.near ?? -6))

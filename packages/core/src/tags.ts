@@ -177,10 +177,11 @@ export function tagPlan(
           (t) => (f ? matched : exact).get(t)?.map((x) => x.id) ?? [],
         ),
       );
-    const required = [
+    const callerRequired = [
       ...all.map((x) => lookup([x])),
       ...any.map((g) => lookup(g)),
     ];
+    const required = [...callerRequired];
     if (leaves.length)
       required.push(
         leaves.flatMap((l) => lookup(l.tags, l.resolve === "fuzzy")),
@@ -189,11 +190,16 @@ export function tagPlan(
     if (narrow.length) required.push(lookup(narrow));
     const has = (v: number[]): SqlFragment =>
       sql`EXISTS(SELECT 1 FROM sp_memory_tags t WHERE t.memory_id=m.id AND t.vocab_id IN ${ids(v.length ? v : [-1])})`;
-    const predicate = and(
-      ...required.map(has),
-      none.length ? sql`NOT ${has(lookup(none))}` : raw("1"),
-    );
-    return { info, weights, predicate, empty: required.some((g) => !g.length) };
+    const exclude = none.length ? sql`NOT ${has(lookup(none))}` : raw("1");
+    const predicate = and(...required.map(has), exclude);
+    const filterPredicate = and(...callerRequired.map(has), exclude);
+    return {
+      info,
+      weights,
+      predicate,
+      filterPredicate,
+      empty: required.some((g) => !g.length),
+    };
   }
   return { statements, resolve };
 }
