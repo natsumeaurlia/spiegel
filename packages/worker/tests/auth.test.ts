@@ -56,6 +56,7 @@ test("tokens take only a future millisecond expiry and a short label", async () 
     { expiresAt: Date.now() - 1000 },
     { label: "x".repeat(129) },
     { label: 7 as unknown as string },
+    { label: "dashboard" },
   ])
     expect(await fails(issue(db, owner, input))).toBe("INVALID_INPUT");
 });
@@ -91,4 +92,35 @@ test("the dashboard cookie is its own token, capped by the one it came from and 
     "token.create",
     "token.revoke",
   ]);
+});
+test("revoking a token also ends the dashboard sessions made from it", async () => {
+  const { db, owner, token } = await base();
+  const agent = await issue(db, owner, { grants: ["read"] });
+  const p = await verifyToken(db, agent.token, "ip:a");
+  const cookie = await session(db, p.tokenId);
+  await revoke(db, owner, agent.id);
+  expect(await fails(verifyToken(db, cookie, "ip:a"))).toBe("UNAUTHORIZED");
+  expect(await fails(verifyToken(db, token, "ip:a"))).toBe("ok");
+  await session(db, owner.tokenId);
+  const rows = await read<{ n: number }>(
+    db,
+    stmt("t", sql`SELECT count(*) n FROM sp_tokens WHERE label='dashboard'`),
+  );
+  expect(rows[0].n).toBe(1);
+});
+test("wrong tokens from many addresses stop writing at a shared limit", async () => {
+  const { db, token } = await base();
+  const failures = () =>
+    read<{ n: number }>(
+      db,
+      stmt("t", sql`SELECT coalesce(sum(count),0) n FROM sp_auth_failures`),
+    );
+  for (let i = 0; i < 60; i++)
+    expect(await fails(verifyToken(db, "wrong", "ip:" + i))).toBe(
+      "UNAUTHORIZED",
+    );
+  const before = (await failures())[0].n;
+  expect(await fails(verifyToken(db, "wrong", "ip:x"))).toBe("RATE_LIMIT");
+  expect((await failures())[0].n).toBe(before);
+  expect(await fails(verifyToken(db, token, "ip:y"))).toBe("ok");
 });

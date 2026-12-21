@@ -351,7 +351,7 @@ async function route(r: Request, e: Env) {
           db,
           stmt(
             "tokens.list",
-            sql`SELECT id,label,scope_keys,grants,expires_at,revoked_at,created_at FROM sp_tokens ORDER BY id DESC LIMIT 100`,
+            sql`SELECT id,label,scope_keys,grants,expires_at,revoked_at,created_at FROM sp_tokens WHERE label<>'dashboard' ORDER BY id DESC LIMIT 100`,
           ),
         ),
       );

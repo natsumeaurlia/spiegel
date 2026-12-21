@@ -146,6 +146,22 @@ if (serve) {
       "proposed",
     );
     assert.equal((await request("/api/settings", null, agent)).status, 403);
+    const issued = await call("/api/tokens", { grants: ["read"] }, token);
+    const agentCookie = (
+      await request("/api/session", { token: issued.token })
+    ).headers
+      .get("set-cookie")
+      .split(";")[0];
+    const viaCookie = async () =>
+      (await request("/api/tags", null, null, { Cookie: agentCookie })).status;
+    assert.equal(await viaCookie(), 200);
+    assert.ok(
+      (await call("/api/tokens", null, token)).every(
+        (x) => x.label !== "dashboard",
+      ),
+    );
+    await call("/api/tokens/" + issued.id, null, token, {}, "DELETE");
+    assert.equal(await viaCookie(), 401);
     assert.equal(
       (await request("/api/tokens", { expiresAt: "2099-01-01" }, token)).status,
       400,
