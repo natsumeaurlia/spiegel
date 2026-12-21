@@ -39,7 +39,7 @@ test("retain sends identifier source references as written and replaces an addre
   ]);
 });
 
-test("malformed JSONC is refused, comments and trailing commas are read", () => {
+test("malformed JSONC throws SyntaxError while remarks and a final comma parse", () => {
   for (const raw of ["{ , }", "[1/**/2]"])
     expect(() => parseConfig(raw)).toThrow(SyntaxError);
   expect(parseConfig('// c\n{"a": [1, 2,], /* b */}')).toEqual({ a: [1, 2] });
