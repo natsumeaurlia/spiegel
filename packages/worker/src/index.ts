@@ -152,16 +152,34 @@ const rows = z
       ),
   )
   .max(100);
-function valid(value: unknown, depth = 0) {
-  check(depth <= 12);
-  if (value && typeof value === "object") {
+const RESERVED = ["sql", "binds", "__proto__", "prototype", "constructor"];
+/**
+ * An object holding `sql` and `binds` would be read as a piece of a statement, so no field may have these names.
+ * Tool arguments are the exception: core turns them into JSON text before anything else sees them.
+ */
+function valid(
+  value: unknown,
+  depth = 0,
+  toolArguments: ReadonlySet<unknown> = new Set(),
+  inside = false,
+) {
+  check(depth <= (inside ? 32 : 12));
+  if (value && typeof value === "object")
     for (const [k, v] of Object.entries(value)) {
-      check(
-        !["sql", "binds", "__proto__", "prototype", "constructor"].includes(k),
-      );
-      valid(v, depth + 1);
+      check(inside || !RESERVED.includes(k));
+      valid(v, depth + 1, toolArguments, inside || toolArguments.has(v));
     }
-  }
+}
+/** Argument objects on tool calls inside a session append, over REST or MCP. */
+function argumentsOf(body: any): ReadonlySet<unknown> {
+  const list = (x: any): any[] => (Array.isArray(x) ? x : []);
+  return new Set(
+    [body, body?.params?.arguments]
+      .flatMap((x) => list(x?.messages))
+      .flatMap((m) => list(m?.toolCalls))
+      .map((c) => c?.arguments)
+      .filter((x) => x && typeof x === "object"),
+  );
 }
 const type = (c: C) =>
   c.req.header("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
@@ -186,7 +204,7 @@ function parse(text: string) {
     throw Error("INVALID_INPUT");
   }
   check(body && typeof body === "object");
-  valid(body);
+  valid(body, 0, argumentsOf(body));
   return body;
 }
 const fileToAttachment = async (f: File): Promise<MediaAttachmentInput> => ({

@@ -186,7 +186,7 @@ test("append creates the session, skips retried messages and numbers turns in or
         say("x" + i, "user", "hi"),
       ),
     },
-    { ...req, messages: [say("big", "user", "x".repeat(20001))] },
+    { ...req, messages: [say("big", "user", "x".repeat(200001))] },
     { ...req, messages: [say("odd", "narrator" as "user", "hi")] },
     {
       ...req,

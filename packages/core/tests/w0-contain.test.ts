@@ -933,3 +933,121 @@ test("a night records only the pairs the model read, and continues remaining pai
   await nightly(f.deps as any);
   expect([count("sp_pair_reads"), count("sp_edges")]).toEqual([8, 0]);
 });
+
+test("tool arguments nested past any real call are dropped, and the turn is still saved", async () => {
+  const f = await boot();
+  const deep = "[".repeat(4000) + "1" + "]".repeat(4000);
+  await f.api.sessions.append(bot, {
+    scope: "space",
+    sessionId: "deep",
+    messages: [
+      {
+        id: "d1",
+        role: "assistant",
+        content: "Ran the query",
+        toolCalls: [{ name: "query", arguments: deep }],
+      },
+    ],
+  });
+  const got = await f.api.sessions.get(owner, "deep", {});
+  expect(got!.turns.length).toBe(1);
+  expect(JSON.stringify(got!.turns[0].toolCalls)).toContain("[確認待ち]");
+});
+
+test("long session fields truncate safely after scrubbing head and tail separately", async () => {
+  const f = await boot();
+  const secretHead = "SEC_HEAD_77777_ALPHA";
+  const secretEdge = "SEC_EDGE_88888_BRAVO";
+  const secretTail = "SEC_TAIL_99999_CHARLIE";
+  const makeLong = (len: number) => {
+    const arr = Array.from(
+      { length: Math.ceil(len / 50) },
+      () => "x".repeat(49) + "\n",
+    )
+      .join("")
+      .slice(0, len)
+      .split("");
+    const place = (pos: number, s: string) => {
+      for (let i = 0; i < s.length && pos + i < arr.length; i++)
+        arr[pos + i] = s[i];
+    };
+    place(11_990, `\napi_key=${secretHead}\n`);
+    place(17_988, `password=${secretEdge}`);
+    place(len - 6_010, `\nsecret=${secretTail}\n`);
+    return arr.join("");
+  };
+  const longOutput = makeLong(20_002);
+  const longContent = makeLong(35_000);
+  const longArg = makeLong(25_000);
+  const res = await f.api.sessions.append(bot, {
+    scope: "space",
+    sessionId: "long-turns",
+    messages: [
+      { id: "m1", role: "tool", content: "ok", toolOutput: longOutput },
+      { id: "m2", role: "user", content: longContent },
+      {
+        id: "m3",
+        role: "assistant",
+        content: "tool sent",
+        toolCalls: [{ name: "dump", arguments: { payload: longArg } }],
+      },
+      {
+        id: "m4",
+        role: "assistant",
+        content: "multi field tool sent",
+        toolCalls: [
+          {
+            name: "dump",
+            arguments: { partA: "a".repeat(12_000), partB: "b".repeat(12_000) },
+          },
+        ],
+      },
+      { id: "m5", role: "user", content: "normal follow up turn" },
+    ],
+  });
+  expect(res.inserted).toBe(5);
+  expect(res.truncated).toBe(true);
+  const got = await f.api.sessions.get(owner, "long-turns", {});
+  expect(got!.turns.length).toBe(5);
+  expect(got!.turns[0].toolOutput).toContain("[… 途中を省略 …]");
+  expect(got!.turns[1].content).toContain("[… 途中を省略 …]");
+  const singleRow = f.raw
+    .query("SELECT tool_calls_json FROM sp_session_turns WHERE seq=3")
+    .get() as { tool_calls_json: string };
+  expect(singleRow.tool_calls_json.length).toBeLessThanOrEqual(20_000);
+  expect(JSON.parse(singleRow.tool_calls_json)[0].arguments.payload).toContain(
+    "[… 途中を省略 …]",
+  );
+  const rawRow = f.raw
+    .query("SELECT tool_calls_json FROM sp_session_turns WHERE seq=4")
+    .get() as { tool_calls_json: string };
+  expect(rawRow.tool_calls_json.length).toBeLessThanOrEqual(20_000);
+  const parsed = JSON.parse(rawRow.tool_calls_json);
+  expect(parsed[0].arguments.truncated).toBe(true);
+  expect(parsed[0].arguments.text).toContain("[… 途中を省略 …]");
+  const allText = JSON.stringify([
+    got!.turns,
+    f.raw
+      .query(
+        "SELECT content, tool_output, tool_calls_json FROM sp_session_turns",
+      )
+      .all(),
+    f.raw
+      .query("SELECT content_tokens, tool_tokens FROM sp_session_turns_fts")
+      .all(),
+    await f.api.sessions.search(owner, {
+      query: secretHead,
+      sessionId: "long-turns",
+    }),
+    await f.api.sessions.search(owner, {
+      query: secretEdge,
+      sessionId: "long-turns",
+    }),
+    await f.api.sessions.search(owner, {
+      query: secretTail,
+      sessionId: "long-turns",
+    }),
+  ]);
+  for (const s of [secretHead, secretEdge, secretTail])
+    expect(allText).not.toContain(s);
+});

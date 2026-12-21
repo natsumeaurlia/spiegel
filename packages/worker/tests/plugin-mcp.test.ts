@@ -163,3 +163,43 @@ test("tool names and fields of /mcp stay as published", async () => {
     s.done();
   }
 });
+
+test("tool arguments may use any key name, and nothing else may", async () => {
+  const s = await setup();
+  try {
+    const append = (message: object, id = "s1") =>
+      s.send(`/api/sessions/${id}/append`, s.agent, {
+        scope: "space",
+        messages: [{ id: "m1", role: "assistant", content: "ok", ...message }],
+      });
+    const call = {
+      name: "db.query",
+      arguments: { sql: "SELECT 1", binds: [1], constructor: "x" },
+    };
+    expect((await append({ toolCalls: [call] })).status).toBe(200);
+    expect(
+      (
+        await append(
+          {
+            toolCalls: [{ ...call, arguments: JSON.stringify(call.arguments) }],
+          },
+          "s2",
+        )
+      ).status,
+    ).toBe(200);
+    expect((await append({ sql: "1", binds: [] }, "s3")).status).toBe(400);
+    expect(
+      (await append({ toolCalls: [{ ...call, sql: "1", binds: [] }] }, "s4"))
+        .status,
+    ).toBe(400);
+    expect(
+      (
+        await s.send("/api/recall", s.agent, {
+          query: { sql: "SELECT 1", binds: [] },
+        })
+      ).status,
+    ).toBe(400);
+  } finally {
+    s.done();
+  }
+});
