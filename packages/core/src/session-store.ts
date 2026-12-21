@@ -685,6 +685,19 @@ async function flushSession(
   };
   if ((!s.document_enabled && !force) || s.flushed_seq >= s.last_seq)
     return result;
+  if (opts.status === "proposed") {
+    const scopeDecision = await d.scope.writable(p, s.scope_key, {
+      scope: s.scope_key,
+      body: "session",
+      status: "proposed",
+      source: { type: "session", ref: "session:" + s.session_id },
+    });
+    check(
+      scopeDecision.allowed &&
+        (!scopeDecision.forceScope || scopeDecision.forceScope === s.scope_key),
+      "FORBIDDEN",
+    );
+  }
   let d1Calls = 0;
   const countedDb: SqlDriver = {
     all: (q, b) => {
@@ -727,32 +740,44 @@ async function flushSession(
   );
   if (!acquired.changes) {
     if (meta) meta.calls = d1Calls;
+    check(opts.status !== "proposed", "CONFLICT");
     return result;
   }
   try {
     const time = now(d);
-    const [reloaded, progressRes, progressReviewRes, turnsRes, settingsRes] =
-      await fd.db.batch([
-        stmt(
-          "session.reload",
-          sql`SELECT s.*,EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=s.owner_ref AND u.state='suspended') owner_suspended FROM sp_sessions s WHERE s.id=${s.id} LIMIT 1`,
-        ),
-        stmt(
-          "session.progress",
-          sql`SELECT turn_seq,chunk_index FROM sp_session_progress WHERE session_pk=${s.id} LIMIT 1`,
-        ),
-        stmt(
-          "session.progress_review",
-          sql`SELECT 1 ok FROM sp_session_review WHERE session_pk=${s.id} AND seq=0 LIMIT 1`,
-        ),
-        stmt(
-          "session.unflushed",
-          sql`SELECT seq,role,content,tool_calls_json,created_at,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND t.seq<=(SELECT last_seq FROM sp_sessions WHERE id=${s.id}) AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
-        ),
-        settingsStatement(),
-      ]);
+    const [
+      reloaded,
+      progressRes,
+      progressReviewRes,
+      turnsRes,
+      maxSeqRes,
+      settingsRes,
+    ] = await fd.db.batch([
+      stmt(
+        "session.reload",
+        sql`SELECT s.*,EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=s.owner_ref AND u.state='suspended') owner_suspended,EXISTS(SELECT 1 FROM sp_principals cp WHERE cp.ref=${p.ref} AND cp.state='suspended') caller_suspended FROM sp_sessions s WHERE s.id=${s.id} LIMIT 1`,
+      ),
+      stmt(
+        "session.progress",
+        sql`SELECT turn_seq,chunk_index FROM sp_session_progress WHERE session_pk=${s.id} LIMIT 1`,
+      ),
+      stmt(
+        "session.progress_review",
+        sql`SELECT 1 ok FROM sp_session_review WHERE session_pk=${s.id} AND seq=0 LIMIT 1`,
+      ),
+      stmt(
+        "session.unflushed",
+        sql`SELECT seq,role,content,tool_calls_json,created_at,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND t.seq<=(SELECT last_seq FROM sp_sessions WHERE id=${s.id}) AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
+      ),
+      stmt(
+        "session.max_seq",
+        sql`SELECT max(source_seq) seq FROM sp_memories WHERE scope_key=${s.scope_key} AND source_ref=${"session:" + s.session_id} AND source_ref IS NOT NULL`,
+      ),
+      settingsStatement(),
+    ]);
     const fresh = reloaded.rows[0] as
-      (SessionRow & { owner_suspended: number }) | undefined;
+      | (SessionRow & { owner_suspended: number; caller_suspended: number })
+      | undefined;
     if (
       !fresh ||
       fresh.owner_suspended ||
@@ -760,6 +785,7 @@ async function flushSession(
       fresh.flushed_seq >= fresh.last_seq
     )
       return result;
+    check(!fresh.caller_suspended, "FORBIDDEN");
     result.flushedSeq = fresh.flushed_seq;
     const progress = progressRes.rows[0] as
       { turn_seq: number; chunk_index: number } | undefined;
@@ -807,23 +833,77 @@ async function flushSession(
     let curFlushedSeq = fresh.flushed_seq;
     let chunksDone = 0;
     const seqBase = activeProgress ? activeProgress.chunk_index : 0;
+    const prevMaxSeq = (maxSeqRes.rows[0] as { seq: number | null } | undefined)
+      ?.seq;
+    const seqStart =
+      prevMaxSeq != null ? prevMaxSeq + 1 : fresh.flush_batch * 1000 + seqBase;
     const ownerActiveGuard =
       fresh.owner_ref !== null
         ? sql`NOT EXISTS(SELECT 1 FROM sp_principals su WHERE su.ref=${fresh.owner_ref} AND su.state='suspended')`
         : raw("1");
+    const callerActiveGuard = sql`NOT EXISTS(SELECT 1 FROM sp_principals cp WHERE cp.ref=${p.ref} AND cp.state='suspended')`;
     const leaseGuard = () =>
       sql`EXISTS(SELECT 1 FROM sp_queue_locks sl WHERE sl.name=${lockKey} AND sl.holder=${holder} AND sl.expires_at>${now(fd)})`;
     const sessionActiveGuard = (lg: SqlFragment) =>
       sql`EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref}) AND (${ownerActiveGuard}) AND (${lg})`;
     if (opts.status === "proposed") {
+      if (fresh.scope_key !== s.scope_key) {
+        const freshDecision = await d.scope.writable(p, fresh.scope_key, {
+          scope: fresh.scope_key,
+          body: "session",
+          status: "proposed",
+          source: { type: "session", ref: "session:" + fresh.session_id },
+        });
+        check(
+          freshDecision.allowed &&
+            (!freshDecision.forceScope ||
+              freshDecision.forceScope === fresh.scope_key),
+          "FORBIDDEN",
+        );
+      }
+      for (const [ui, u] of units.entries()) {
+        const ud = await d.scope.writable(p, fresh.scope_key, {
+          scope: fresh.scope_key,
+          body: u.text,
+          chunk: "none",
+          source: {
+            type: "session",
+            ref: "session:" + fresh.session_id,
+            seq: seqStart + ui,
+          },
+          idempotencyKey:
+            "session:" +
+            fresh.id +
+            ":" +
+            fresh.scope_key +
+            ":" +
+            fresh.session_id +
+            ":" +
+            u.startSeq +
+            ":" +
+            u.endSeq +
+            ":" +
+            u.chunkIdx,
+          mentionedAt: u.start,
+          status: "proposed",
+        });
+        check(
+          ud.allowed && (!ud.forceScope || ud.forceScope === fresh.scope_key),
+          "FORBIDDEN",
+        );
+      }
       const lg = leaseGuard();
-      await write(
-        fd.db,
+      const [callerCheck] = await fd.db.batch([
+        stmt(
+          "session.caller_check",
+          sql`SELECT 1 suspended FROM sp_principals WHERE ref=${p.ref} AND state='suspended' LIMIT 1`,
+        ),
         put(
           "session.review_mark_flush",
-          sql`INSERT OR IGNORE INTO sp_session_review(session_pk,seq) SELECT t.session_pk,t.seq FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${fresh.flushed_seq} AND t.seq<=${fresh.last_seq} AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref}) AND (${ownerActiveGuard}) AND (${lg})`,
+          sql`INSERT OR IGNORE INTO sp_session_review(session_pk,seq) SELECT t.session_pk,t.seq FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${fresh.flushed_seq} AND t.seq<=${fresh.last_seq} AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref}) AND (${ownerActiveGuard}) AND (${callerActiveGuard}) AND (${lg})`,
         ),
-      );
+      ]);
+      check(!callerCheck.rows.length, "FORBIDDEN");
     }
     if (!units.length) {
       const lg = leaseGuard();
@@ -906,7 +986,7 @@ async function flushSession(
           source: {
             type: "session",
             ref: "session:" + fresh.session_id,
-            seq: fresh.flush_batch * 1000 + seqBase + chunksDone,
+            seq: seqStart + chunksDone,
           },
           idempotencyKey,
           mentionedAt: u.start,

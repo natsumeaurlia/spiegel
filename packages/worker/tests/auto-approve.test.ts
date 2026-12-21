@@ -829,3 +829,131 @@ test("Round 4 AA4, AA5 and AA6: MCP distill proposed, owner MCP concurrent OFF, 
     (raw.query("SELECT count(*) n FROM sp_audit_log").get() as { n: number }).n,
   ).toBe(auditBefore + 1);
 });
+
+test("Round 5 (1) and (2): HTTP concurrent proposed flush returns 409 and mid-flush suspend returns 403 with zero review marks", async () => {
+  const raw = new Database(":memory:");
+  const db = sqlite(raw);
+  let onBatchHook: ((sqls: string[]) => Promise<void>) | undefined;
+  const meta = (changes = 0, last_row_id = 0) => ({ changes, last_row_id });
+  const prepare = (sql: string, binds: SqlValue[] = []) => ({
+    sql,
+    binds,
+    bind: (...v: SqlValue[]) => prepare(sql, v),
+    all: async () => ({ results: await db.all(sql, binds), meta: meta() }),
+    run: async () => {
+      const r = await db.run(sql, binds);
+      return { results: [], meta: meta(r.changes, r.lastRowId) };
+    },
+  });
+  const env = {
+    DB: {
+      prepare,
+      async batch(list: ReturnType<typeof prepare>[]) {
+        if (onBatchHook) await onBatchHook(list.map((x) => x.sql));
+        return (await db.batch(list.map((x) => ({ name: "", ...x })))).map(
+          (r) => ({ results: r.rows, meta: meta(r.changes, r.lastRowId) }),
+        );
+      },
+    } as unknown as Env["DB"],
+    ASSETS: { fetch: async () => new Response("asset") },
+    SETUP_TOKEN: "s".repeat(32),
+  } as Env;
+  const req = (path: string, token?: string, method = "GET", json?: unknown) =>
+    worker.fetch(
+      new Request("https://spiegel.example.invalid" + path, {
+        method,
+        headers: {
+          ...(token ? { Authorization: "Bearer " + token } : {}),
+          ...(json !== undefined ? { "Content-Type": "application/json" } : {}),
+        },
+        body: json === undefined ? undefined : JSON.stringify(json),
+      }),
+      env,
+    );
+  const { token: ownerTok } = (await (
+    await req("/api/setup", undefined, "POST", { setup_token: "s".repeat(32) })
+  ).json()) as { token: string };
+  const { token: agentTok } = (await (
+    await req("/api/tokens", ownerTok, "POST", {
+      label: "r5-agent",
+      grants: ["read", "write"],
+      scopeKeys: ["space"],
+    })
+  ).json()) as { token: string };
+  await req("/api/settings", ownerTok, "PATCH", {
+    auto_approve_agent_writes: true,
+  });
+
+  // (1) Concurrent POST /api/sessions/common/flush with status:"proposed" returns 409 CONFLICT.
+  await req("/api/sessions/common/append", ownerTok, "POST", {
+    scope: "space",
+    messages: [{ id: "c1", role: "user", content: "Initial turn" }],
+  });
+  let releaseA!: () => void;
+  const gateA = new Promise<void>((r) => {
+    releaseA = r;
+  });
+  let reachedA!: () => void;
+  const atA = new Promise<void>((r) => {
+    reachedA = r;
+  });
+  let paused = false;
+  onBatchHook = async (sqls) => {
+    if (
+      !paused &&
+      sqls.some((s) => s.includes("INSERT OR IGNORE INTO sp_memories"))
+    ) {
+      paused = true;
+      reachedA();
+      await gateA;
+    }
+  };
+  const flushA = req("/api/sessions/common/flush", ownerTok, "POST", {
+    scope: ["space"],
+  });
+  await atA;
+  await req("/api/sessions/common/append", ownerTok, "POST", {
+    scope: "space",
+    messages: [{ id: "c2", role: "user", content: "Turn needing review" }],
+  });
+  const flushB = await req("/api/sessions/common/flush", ownerTok, "POST", {
+    scope: ["space"],
+    status: "proposed",
+  });
+  expect(flushB.status).toBe(409);
+  onBatchHook = undefined;
+  releaseA();
+  expect((await flushA).status).toBe(200);
+
+  // (2) Mid-flush agent suspension right before sp_session_review INSERT returns 403 and leaves 0 marks.
+  await req("/api/sessions/susp/append", ownerTok, "POST", {
+    scope: "space",
+    messages: [{ id: "s1", role: "user", content: "Owner turn untouched" }],
+  });
+  let suspended = false;
+  onBatchHook = async (sqls) => {
+    if (
+      !suspended &&
+      sqls.some((s) => s.includes("INSERT OR IGNORE INTO sp_session_review"))
+    ) {
+      suspended = true;
+      onBatchHook = undefined;
+      raw.run(
+        "UPDATE sp_principals SET state='suspended' WHERE id=(SELECT principal_id FROM sp_tokens WHERE label='r5-agent')",
+      );
+    }
+  };
+  const suspRes = await req("/api/sessions/susp/flush", agentTok, "POST", {
+    scope: ["space"],
+    status: "proposed",
+  });
+  expect(suspended).toBe(true);
+  expect(suspRes.status).toBe(403);
+  expect(
+    raw
+      .query(
+        "SELECT * FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='susp')",
+      )
+      .all(),
+  ).toEqual([]);
+});

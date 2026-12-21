@@ -496,7 +496,8 @@ export function store(d: SpiegelDeps) {
     let status: MemoryStatus =
       injection ||
       (state === "held" && (!i.confirmPrivacy || !terms)) ||
-      isDerived
+      isDerived ||
+      i.status === "proposed"
         ? "proposed"
         : decision.status;
     let autoApproved = false;

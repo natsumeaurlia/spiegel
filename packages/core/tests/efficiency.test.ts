@@ -1576,3 +1576,68 @@ test("jobs.queue honors opts.d1Budget via Math.min(configuredD1, opts.d1Budget) 
     expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
   }
 });
+
+test("Round 5 (4): settleAccepting batches updates so 12 stuck accepting proposals finish within strict d1Budget=16", async () => {
+  const rawDb = sqlite(new Database(":memory:"));
+  await ensureSchema(rawDb);
+  let clockNow = 1_700_000_000_000;
+  let calls = 0;
+  let strict = false;
+  const limitedDb: typeof rawDb = {
+    all: async (q, b) => {
+      if (strict && ++calls > 16) throw Error("D1_LIMIT_16");
+      return rawDb.all(q, b);
+    },
+    run: async (q, b) => {
+      if (strict && ++calls > 16) throw Error("D1_LIMIT_16");
+      return rawDb.run(q, b);
+    },
+    batch: async (ss) => {
+      if (strict && ss.length && ++calls > 16) throw Error("D1_LIMIT_16");
+      return rawDb.batch(ss);
+    },
+  };
+  const api = createSpiegel({
+    db: limitedDb,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(limitedDb),
+    clock: () => clockNow,
+    config: freePreset(),
+    proposals: {
+      create: async () => {
+        throw Error("remote unavailable");
+      },
+      find: async () => null,
+    },
+  });
+  await rawDb.run(
+    "INSERT INTO sp_memories(id,scope_key,status,privacy_state,content_hash,body) VALUES (1,'space','approved','clean','h-prop','source memory')",
+  );
+  for (let i = 0; i < 12; i++) {
+    await rawDb.run(
+      "INSERT INTO sp_proposals(id,scope_key,title,body,fingerprint,state,accepting_at,created_at) VALUES (?,?,?,?,'fp-' || ?,'accepting',?,?)",
+      [i + 1, "space", `Prop ${i}`, `Body ${i}`, i, clockNow, clockNow],
+    );
+    await rawDb.run(
+      "INSERT INTO sp_proposal_sources(proposal_id,memory_id,memory_version,cited) VALUES (?,1,1,1)",
+      [i + 1],
+    );
+  }
+  clockNow += 11 * 60_000;
+  calls = 0;
+  strict = true;
+  const res = await api.jobs.queue({ d1Budget: 16 });
+  strict = false;
+  expect(res).toEqual({ done: 0, failed: 0 });
+  expect(calls).toBeLessThanOrEqual(16);
+  expect(
+    await rawDb.all(
+      "SELECT count(*) n FROM sp_proposals WHERE state='failed_accept'",
+    ),
+  ).toEqual([{ n: 12 }]);
+  expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+  const [state] = await rawDb.all<{ health_json: string }>(
+    "SELECT health_json FROM sp_consolidation_state WHERE id=1",
+  );
+  expect(JSON.parse(state.health_json).queue).toBe(clockNow);
+});

@@ -92,23 +92,30 @@ export async function decideProposal(
   }
   return (await proposals(d, p, sql`q.id=${id}`))[0];
 }
-export async function settleAccepting(d: SpiegelDeps) {
-  for (const { id } of await read<{ id: number }>(
+export async function settleAccepting(d: SpiegelDeps, limit = 20) {
+  const rows = await read<{ id: number }>(
     d.db,
     stmt(
       "proposal.unsettled",
-      sql`SELECT id FROM sp_proposals WHERE state='accepting' AND accepting_at<=${now(d) - 600000} ORDER BY id LIMIT 20`,
+      sql`SELECT id FROM sp_proposals WHERE state='accepting' AND accepting_at<=${now(d) - 600000} ORDER BY id LIMIT ${bounded(limit, 20, 20)}`,
     ),
-  )) {
-    const result = await d.proposals?.find("proposal:" + id);
-    await write(
-      d.db,
+  );
+  if (!rows.length) return;
+  const resolved = await Promise.all(
+    rows.map(async ({ id }) => ({
+      id,
+      result: await d.proposals?.find("proposal:" + id),
+    })),
+  );
+  const time = now(d);
+  await d.db.batch(
+    resolved.map(({ id, result }) =>
       stmt(
         "proposal.settle",
-        sql`UPDATE sp_proposals SET state=${result ? "accepted" : "failed_accept"},result_ref=${result?.ref ?? null},decided_at=${now(d)} WHERE state='accepting' AND id=${id}`,
+        sql`UPDATE sp_proposals SET state=${result ? "accepted" : "failed_accept"},result_ref=${result?.ref ?? null},decided_at=${time} WHERE state='accepting' AND id=${id}`,
       ),
-    );
-  }
+    ),
+  );
 }
 export async function review(
   d: SpiegelDeps,

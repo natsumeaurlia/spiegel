@@ -1887,3 +1887,207 @@ test("Round 4 E1: sweeping expired turns in a search-only session deletes sp_ses
   expect(await db.all("SELECT * FROM sp_session_seen")).toEqual([]);
   expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
 });
+
+test("Round 5 (1): concurrent flush with status proposed throws CONFLICT when lease is held and retry keeps turn 2 proposed", async () => {
+  const { d, db, clock, api, memories } = await fixture();
+  const spiegel = createSpiegel(d);
+  await spiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "r5.concurrent",
+    messages: [say("t1", "user", "First routine turn")],
+  });
+
+  let releaseFlushA!: () => void;
+  const pausedA = new Promise<void>((r) => {
+    releaseFlushA = r;
+  });
+  let atInsert!: () => void;
+  const reachedInsert = new Promise<void>((r) => {
+    atInsert = r;
+  });
+  let pausedOnce = false;
+  const pausedDb: SqlDriver = {
+    all: (q, b) => db.all(q, b),
+    run: (q, b) => db.run(q, b),
+    async batch(ss) {
+      if (
+        !pausedOnce &&
+        ss.some((s) => s.sql.includes("INSERT OR IGNORE INTO sp_memories"))
+      ) {
+        pausedOnce = true;
+        atInsert();
+        await pausedA;
+      }
+      return db.batch(ss);
+    },
+  };
+
+  const flushA = sessions({ ...d, db: pausedDb }).flush(
+    owner,
+    "r5.concurrent",
+    {},
+  );
+  await reachedInsert;
+
+  // Append turn 2 while A holds the lease, then call flush B with explicit status:"proposed".
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "r5.concurrent",
+    messages: [say("t2", "user", "Later topic for review")],
+  });
+  await expect(
+    api.flush(owner, "r5.concurrent", { status: "proposed" }),
+  ).rejects.toThrow("CONFLICT");
+
+  releaseFlushA();
+  await flushA;
+  // Retry flush B now that A released the lease -> turn 2 commits as proposed.
+  await api.flush(owner, "r5.concurrent", { status: "proposed" });
+  const rows = (await memories()).filter(
+    (m) => m.source_ref === "session:r5.concurrent",
+  );
+  expect(rows).toHaveLength(2);
+  expect(rows[0].status).toBe("approved");
+  expect(rows[1].status).toBe("proposed");
+
+  // Also ensure idle cron after retry never promotes turn 2.
+  clock.now += 11 * MIN;
+  await flushDueSessions(d, { idleMs: 600_000 });
+  const after = (await memories()).filter(
+    (m) => m.source_ref === "session:r5.concurrent",
+  );
+  expect(after[1].status).toBe("proposed");
+});
+
+test("Round 5 (2): denied caller, input-denied body, d1Budget=8 and mid-flush suspend never leave sp_session_review marks", async () => {
+  const { d, db, clock, memories } = await fixture();
+  const base = keysetPolicy();
+  const spiegel = createSpiegel(d);
+  await spiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+  await spiegel.sessions.append(owner, {
+    scope: "space",
+    sessionId: "r5.denied",
+    messages: [say("d1", "user", "Owner turn with secret-deny-marker")],
+  });
+
+  // Scope-level denied bot (even with d1Budget: 8) cannot mark sp_session_review.
+  const bot: Principal = {
+    kind: "agent",
+    ref: "agent:denied",
+    scopeKeys: ["space"],
+    grants: ["read", "write"],
+  };
+  const scopeDeny = sessions({
+    ...d,
+    scope: {
+      ...base,
+      async writable(p, k, input) {
+        if (p.ref === bot.ref) return { allowed: false, status: "proposed" };
+        return base.writable(p, k, input);
+      },
+    },
+  });
+  for (const extra of [{}, { d1Budget: 8 }]) {
+    await expect(
+      scopeDeny.flush(bot, "r5.denied", { status: "proposed", ...extra }),
+    ).rejects.toThrow("FORBIDDEN");
+    expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+  }
+
+  // Input-dependent denial (body contains secret-deny-marker) leaves zero marks too.
+  const bodyDeny = sessions({
+    ...d,
+    scope: {
+      ...base,
+      async writable(p, k, input) {
+        if (p.ref === bot.ref && input.body.includes("secret-deny-marker"))
+          return { allowed: false, status: "proposed" };
+        return base.writable(p, k, input);
+      },
+    },
+  });
+  await expect(
+    bodyDeny.flush(bot, "r5.denied", { status: "proposed" }),
+  ).rejects.toThrow("FORBIDDEN");
+  expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+
+  // Mid-flush suspension right before session.review_mark_flush returns FORBIDDEN with zero marks.
+  let fired = false;
+  const suspDb: SqlDriver = {
+    all: (q, b) => db.all(q, b),
+    run: (q, b) => db.run(q, b),
+    async batch(ss) {
+      if (!fired && ss.some((s) => s.name === "session.review_mark_flush")) {
+        fired = true;
+        await spiegel.protect.principal(agent.ref, "suspend");
+      }
+      return db.batch(ss);
+    },
+  };
+  await expect(
+    sessions({ ...d, db: suspDb }).flush(agent, "r5.denied", {
+      status: "proposed",
+    }),
+  ).rejects.toThrow("FORBIDDEN");
+  expect(fired).toBe(true);
+  expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+
+  // Subsequent idle cron approves the untouched owner turn cleanly.
+  clock.now += 11 * MIN;
+  await flushDueSessions(d, { idleMs: 600_000 });
+  expect(
+    (await memories()).find((m) => m.source_ref === "session:r5.denied")
+      ?.status,
+  ).toBe("approved");
+});
+
+test("Round 5 (3): sweeping expired partial progress never reuses source_seq and preserves recall frame ordering", async () => {
+  const { d, db, clock, api } = await fixture();
+  const spiegel = createSpiegel(d);
+  await spiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+  const oldBody = "OldCedarReport " + "archive ".repeat(366);
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "r5.expiry",
+    session: { retentionDays: 1 },
+    messages: [say("o1", "user", oldBody)],
+  });
+  const first = await api.flush(owner, "r5.expiry", { maxChunks: 1 });
+  expect(first.retained).toBe(1);
+
+  clock.now += 86_400_000 + 1_000;
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "r5.expiry",
+    messages: [
+      say("n1", "user", "NewHarborManifest " + "alpha ".repeat(160)),
+      say("n2", "assistant", "NewHarborSchedule " + "beta ".repeat(160)),
+    ],
+  });
+  const swept = await sweepExpiredSessionTurns(d, { limit: 100 });
+  expect(swept.deleted).toBe(1);
+  expect(await db.all("SELECT * FROM sp_session_progress")).toEqual([]);
+
+  clock.now += 11 * MIN;
+  await flushDueSessions(d, { idleMs: 600_000 });
+  const rows = await db.all<{ source_seq: number }>(
+    "SELECT source_seq FROM sp_memories WHERE source_ref='session:r5.expiry' ORDER BY id",
+  );
+  expect(rows.map((r) => r.source_seq)).toEqual([0, 1, 2]);
+  const recalled = await spiegel.recall(owner, {
+    query: "OldCedarReport",
+    limit: 1,
+    frame: true,
+    frameTokens: 2000,
+    abstain: "off",
+    maxTokens: 4000,
+  });
+  expect(recalled.memories[0]?.frame?.after).toContain("NewHarborManifest");
+});

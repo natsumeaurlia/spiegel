@@ -437,7 +437,8 @@ export function jobs(d: SpiegelDeps): JobsApi {
             );
           for (const task of [
             () => expireWith(qd, { limit }),
-            () => settleAccepting(qd),
+            () =>
+              remaining() > 5 ? settleAccepting(qd, 20) : Promise.resolve(),
             () => sweep(qd, time, rt.sweepLimit),
             () => purge(qd, s, limit),
             () =>
