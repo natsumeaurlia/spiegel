@@ -500,26 +500,32 @@ function admin(d: SpiegelDeps): AdminApi {
         );
         values.push(consent ? now(d) : null, consent ? p.ref : null);
       }
+      const expectedAutoApprove =
+        patch.expected_auto_approve_agent_writes !== undefined
+          ? (check(
+              typeof patch.expected_auto_approve_agent_writes === "boolean",
+            ),
+            sql` AND coalesce(json_extract(config_json,'$.autoApproveAgentWrites'),${+!!d.config?.autoApproveAgentWrites})=${+patch.expected_auto_approve_agent_writes}`)
+          : raw("");
       check(changes.length);
       const list = [
         stmt(
           "admin.settings",
-          sql`UPDATE sp_settings SET ${raw(changes.join(","), ...values)} WHERE id=1 AND consent_generation=${prev.consent_generation}`,
+          sql`UPDATE sp_settings SET ${raw(changes.join(","), ...values)} WHERE id=1 AND consent_generation=${prev.consent_generation}${expectedAutoApprove}`,
         ),
         audit(p.ref, "settings.update"),
       ];
       if (!!prev.consent_at !== consent)
         list.push(audit(p.ref, consent ? "consent.grant" : "consent.withdraw"));
       if (rotate) {
+        const rotated = sql`EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND consent_generation=${prev.consent_generation + 1})`;
         list.push(
           stmt(
             "copies.revoke",
-            raw(
-              "UPDATE sp_memories SET vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE status='approved'",
-            ),
+            sql`UPDATE sp_memories SET vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE status='approved' AND ${rotated}`,
           ),
         );
-        if (consent) list.push(enqueue(raw("1")));
+        if (consent) list.push(enqueue(rotated));
       }
       const [updated] = await db.batch(list);
       check(updated.changes, "CONFLICT");

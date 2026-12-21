@@ -1651,3 +1651,172 @@ test("P2 T1: sessions.search enforces 1024-character query limit for multibyte t
     "INVALID_INPUT",
   );
 });
+
+test("Q1: sessions.search enforces 1024 UTF-16 code units for supplementary characters", async () => {
+  const { api } = await fixture();
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "q1.surrogate",
+    messages: [say("q1", "user", "𠮷野家ノート")],
+  });
+  await expect(
+    api.search(owner, { query: "𠮷".repeat(512) }),
+  ).resolves.toMatchObject({ totalReturned: expect.any(Number) });
+  await expect(api.search(owner, { query: "𠮷".repeat(513) })).rejects.toThrow(
+    "INVALID_INPUT",
+  );
+});
+
+test("P1 AA2: suspending caller between session.open and session.advance aborts append with zero turns and zero cron memories", async () => {
+  const { d, db, clock, memories, turns, indexed } = await fixture();
+  const spiegel = createSpiegel(d);
+  await spiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+
+  let sawOpen = false,
+    fired = false;
+  const interceptedDb: SqlDriver = {
+    all: (q, b) => db.all(q, b),
+    run: (q, b) => db.run(q, b),
+    async batch(ss) {
+      if (sawOpen && !fired && ss.some((s) => s.name === "session.advance")) {
+        fired = true;
+        await spiegel.protect.principal(agent.ref, "suspend");
+      }
+      const res = await db.batch(ss);
+      if (ss.some((s) => s.name === "session.open")) sawOpen = true;
+      return res;
+    },
+  };
+
+  await expect(
+    sessions({ ...d, db: interceptedDb }).append(agent, {
+      scope: "space",
+      sessionId: "aa2.shared",
+      messages: [say("a1", "assistant", "Suspended mid-append payload")],
+    }),
+  ).rejects.toThrow("FORBIDDEN");
+  expect(fired).toBe(true);
+  expect(await turns()).toBe(0);
+  expect(await indexed()).toBe(0);
+  expect(await db.all("SELECT * FROM sp_session_seen")).toEqual([]);
+  const [sess] = await db.all<{ last_seq: number }>(
+    "SELECT last_seq FROM sp_sessions WHERE session_id='aa2.shared'",
+  );
+  expect(sess.last_seq).toBe(0);
+
+  // Idle cron flush afterwards produces zero memories.
+  clock.now += 15 * MIN;
+  expect(await flushDueSessions(d)).toEqual({
+    sessions: 0,
+    chunks: 0,
+    retained: 0,
+    failed: 0,
+  });
+  expect(await memories()).toEqual([]);
+});
+
+test("P1 AA3: explicit status:'proposed' persists per turn across cron, owner flush, 10-turn auto-flush and partial multi-chunk flushes", async () => {
+  const { api, d, db, clock, memories } = await fixture();
+  const spiegel = createSpiegel(d);
+  await spiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+
+  // (a1) Single proposed turn followed by idle cron flush stays proposed.
+  await api.append(agent, {
+    scope: "space",
+    sessionId: "aa3.cron",
+    status: "proposed",
+    messages: [say("c1", "user", "Proposed turn awaiting cron flush")],
+  });
+  clock.now += 11 * MIN;
+  expect(await flushDueSessions(d)).toMatchObject({ sessions: 1, retained: 1 });
+  expect(
+    (await memories()).find((m) => m.source_ref === "session:aa3.cron")?.status,
+  ).toBe("proposed");
+
+  // (a2) Single proposed turn followed by owner manual flush without status stays proposed.
+  await api.append(agent, {
+    scope: "space",
+    sessionId: "aa3.owner",
+    status: "proposed",
+    messages: [say("o1", "user", "Proposed turn awaiting owner flush")],
+  });
+  expect(await api.flush(owner, "aa3.owner")).toMatchObject({ retained: 1 });
+  expect(
+    (await memories()).find((m) => m.source_ref === "session:aa3.owner")
+      ?.status,
+  ).toBe("proposed");
+
+  // (a3) Single proposed turn followed by 9 more turnEnd appends without status stays proposed on the 10th auto-flush.
+  await api.append(agent, {
+    scope: "space",
+    sessionId: "aa3.turnend",
+    status: "proposed",
+    turnEnd: true,
+    messages: [say("t0", "user", "Initial explicit proposed turn")],
+  });
+  let lastRes = { flushed: false, retained: 0 };
+  for (let i = 1; i <= 9; i++) {
+    lastRes = await api.append(agent, {
+      scope: "space",
+      sessionId: "aa3.turnend",
+      turnEnd: true,
+      messages: [say("t" + i, "user", `Follow-up clean turn ${i}`)],
+    });
+  }
+  expect(lastRes.flushed).toBe(true);
+  expect(lastRes.retained).toBe(1);
+  expect(
+    (await memories()).find((m) => m.source_ref === "session:aa3.turnend")
+      ?.status,
+  ).toBe("proposed");
+
+  // Subsequent clean turn after review marks are cleared auto-approves as expected.
+  await api.append(agent, {
+    scope: "space",
+    sessionId: "aa3.owner",
+    messages: [say("o2", "user", "Later clean turn after proposed flushed")],
+  });
+  await api.flush(owner, "aa3.owner");
+  const ownerMems = (await memories()).filter(
+    (m) => m.source_ref === "session:aa3.owner",
+  );
+  expect(ownerMems.map((m) => m.status)).toEqual(["proposed", "approved"]);
+
+  // (b) 3,000-char turn flushed with { status: "proposed", maxChunks: 1 }, then cron resumes chunks 2 & 3 -> ALL stay proposed.
+  const longBody = "segment ".repeat(375);
+  expect(longBody.length).toBe(3000);
+  await api.append(agent, {
+    scope: "space",
+    sessionId: "aa3.partial",
+    messages: [say("p1", "user", longBody)],
+  });
+  const firstChunk = await api.flush(owner, "aa3.partial", {
+    status: "proposed",
+    maxChunks: 1,
+  });
+  expect(firstChunk).toMatchObject({ chunks: 1, retained: 1, flushedSeq: 0 });
+  expect(
+    await db.all<{ seq: number }>(
+      "SELECT seq FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='aa3.partial')",
+    ),
+  ).toEqual([{ seq: 0 }]);
+
+  clock.now += 11 * MIN;
+  const resumed = await flushDueSessions(d);
+  expect(resumed.sessions).toBe(1);
+  expect(resumed.retained).toBe(2);
+  const partialMems = (await memories()).filter(
+    (m) => m.source_ref === "session:aa3.partial",
+  );
+  expect(partialMems).toHaveLength(3);
+  expect(partialMems.every((m) => m.status === "proposed")).toBe(true);
+  expect(
+    await db.all(
+      "SELECT * FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='aa3.partial')",
+    ),
+  ).toEqual([]);
+});

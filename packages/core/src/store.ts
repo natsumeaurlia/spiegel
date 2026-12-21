@@ -398,6 +398,7 @@ export interface RetainInternal {
   forceInternal?: boolean;
   forceOwnerRef?: string | null;
   requireScopeMatch?: boolean;
+  requireAutoApprove?: boolean;
   actorIndependentKey?: boolean;
   extraGuard?: SqlFragment;
   extraStatements?: (fresh: SqlFragment) => Statement[];
@@ -498,15 +499,20 @@ export function store(d: SpiegelDeps) {
       isDerived
         ? "proposed"
         : decision.status;
+    let autoApproved = false;
     if (
       !injection &&
       state !== "held" &&
       !isDerived &&
       i.status !== "proposed" &&
       status === "proposed" &&
+      decision.autoApproveEligible === true &&
       (await settings(d)).auto_approve_agent_writes
-    )
+    ) {
       status = "approved";
+      autoApproved = true;
+    }
+    const needsAutoApprove = autoApproved || !!derived?.requireAutoApprove;
     const content = await hash(JSON.stringify([f, tags]));
     const fp =
       derived?.fingerprint ??
@@ -565,9 +571,13 @@ export function store(d: SpiegelDeps) {
     const extraGuard = derived?.extraGuard
       ? sql` AND (${derived.extraGuard})`
       : raw("");
+    const autoApproveGuard =
+      needsAutoApprove && status === "approved"
+        ? sql` AND (EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND coalesce(json_extract(config_json,'$.autoApproveAgentWrites'),${+!!d.config?.autoApproveAgentWrites})=1))`
+        : raw("");
     const insert = sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(fields.join(","))})
  SELECT ${marker},${key},${+isInternal},coalesce((SELECT owner_ref FROM sp_scopes WHERE scope_key=${key}),${owner}),${origin},${status === "proposed" ? "candidate" : "stated"},${status},${content},${fp},${source?.ref ?? null},${source?.seq ?? null},${p.ref},${status === "approved" ? p.ref : null},${status === "approved" ? time : null},${time},${time},${raw(fields.map(() => "?").join(","), ...values)}
- WHERE ${pinned}${scopeGuard}${extraGuard} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
+ WHERE ${pinned}${scopeGuard}${extraGuard}${autoApproveGuard} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
     const fresh = and(where, sql`m.sync_error=${marker}`);
     const ss = [
       put(
@@ -644,6 +654,17 @@ export function store(d: SpiegelDeps) {
     const results = await db.batch(ss),
       memories = results[receiptIdx].rows as RetainResult["memories"],
       created = results[1].rows.length;
+    if (
+      !memories.length &&
+      needsAutoApprove &&
+      status === "approved" &&
+      !(await settings(d)).auto_approve_agent_writes
+    )
+      return retain(
+        p,
+        { ...i, status: "proposed" },
+        derived ? { ...derived, requireAutoApprove: false } : undefined,
+      );
     check(memories.length, "FORBIDDEN");
     if (derived?.onAfterResults)
       derived.onAfterResults(results.slice(receiptIdx + 1));
