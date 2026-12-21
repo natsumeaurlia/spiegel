@@ -5,7 +5,11 @@ import { now, indexStatements } from "./store";
 import { settings, reserve, timed, defaults } from "./settings";
 import { extractLabels } from "./text";
 import { settleAccepting, nightly } from "./dreaming";
-import { extractAtomicFactsBatch, shouldExtractFacts } from "./extract";
+import {
+  extractAtomicFactsBatch,
+  rowContextHeader,
+  shouldExtractFacts,
+} from "./extract";
 import { flushDueSessions, sweepExpiredSessionTurns } from "./session-store";
 type Target = "vector" | "blob" | "agent_memory";
 type Pending = {
@@ -151,26 +155,28 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
     s.vector_enabled
   ) {
     let sent: Float32Array | undefined;
-    await send("vector", "vector_id", id, async () => {
+    if (m.vector_id !== id) {
       check(await reserve(d.db, s, now(d), false, body.length), "BUDGET");
-      const h = m.context_header
-        ? scrub(d.privacy, await safeTerms(d.privacy), m.context_header)
-        : null;
-      const [values] = await timed(
-        d.embedder!.embed(
-          [
-            h && h.state !== "held" && h.text.trim()
-              ? h.text.trim() + "\n" + target.body
-              : target.body,
-          ],
-          "document",
-          { titles: [target.title] },
-        ),
-        8000,
-      );
-      await timed(d.vectors!.upsert([{ id, values, partition: part }]), 6000);
-      sent = values;
-    });
+      await send("vector", "vector_id", id, async () => {
+        const h = m.context_header
+          ? scrub(d.privacy, await safeTerms(d.privacy), m.context_header)
+          : null;
+        const [values] = await timed(
+          d.embedder!.embed(
+            [
+              h && h.state !== "held" && h.text.trim()
+                ? h.text.trim() + "\n" + target.body
+                : target.body,
+            ],
+            "document",
+            { titles: [target.title] },
+          ),
+          8000,
+        );
+        await timed(d.vectors!.upsert([{ id, values, partition: part }]), 6000);
+        sent = values;
+      });
+    }
     if (sent && s.config.knn?.enabled !== false)
       await link(d, m, id, part, sent, s).catch(() => {});
     if (sent && m.origin === "ai" && v?.skipExtractedParent)
@@ -182,11 +188,12 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
         ),
       );
   }
-  if (d.agentMemory && s.agent_memory_enabled)
+  if (d.agentMemory && s.agent_memory_enabled && m.external_memory_id !== id) {
+    check(await reserve(d.db, s, now(d), false, body.length), "BUDGET");
     await send("agent_memory", "external_memory_id", id, async () => {
-      check(await reserve(d.db, s, now(d), false, body.length), "BUDGET");
       await timed(d.agentMemory!.put(id, body, part), 8000);
     });
+  }
 }
 /**
  * Links a fresh vector to its close neighbours in the same scope. Edges run from the lower id and pin both versions,
@@ -327,8 +334,8 @@ export function jobs(d: SpiegelDeps): JobsApi {
             () => settleAccepting(d),
             () => sweep(d, time, rt.sweepLimit),
             () => purge(d, s, limit),
-            () => flushDueSessions(d),
-            () => sweepExpiredSessionTurns(d),
+            () => flushDueSessions(d, { limit: rt.preset === "free" ? 1 : 20 }),
+            () => sweepExpiredSessionTurns(d, { limit: rt.sweepLimit }),
           ]) {
             try {
               await task();
@@ -372,7 +379,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
                 db,
                 stmt(
                   "queue.target",
-                  sql`SELECT ${columns},(SELECT group_concat(s.visibility_key,' ') FROM sp_memory_sources s WHERE s.memory_id=m.id) source_keys FROM json_each(${JSON.stringify(pending.map((x) => Number(x.target_id)))}) j CROSS JOIN sp_memories m ON m.id=j.value WHERE m.status='approved' AND m.privacy_state IN ('clean','redacted') LIMIT 100`,
+                  sql`SELECT ${columns},(SELECT json_group_array(DISTINCT s.visibility_key ORDER BY s.visibility_key) FROM sp_memory_sources s WHERE s.memory_id=m.id AND s.visibility_key IS NOT NULL) source_keys FROM json_each(${JSON.stringify(pending.map((x) => Number(x.target_id)))}) j CROSS JOIN sp_memories m ON m.id=j.value WHERE m.status='approved' AND m.privacy_state IN ('clean','redacted') LIMIT 100`,
                 ),
               )
             ).map((m) => [String(m.id), m]),
@@ -385,7 +392,8 @@ export function jobs(d: SpiegelDeps): JobsApi {
               ? m
               : undefined;
           };
-          // Up to four chunks of one source and audience go to the model in one call, so a misnumbered fact keeps its readers.
+          // Up to four chunks (two on Free) of one source and audience go to the model in one call, so a misnumbered fact keeps its readers.
+          const maxPack = rt.preset === "free" ? 2 : 4;
           const groups = new Map<Pending, Pending[]>(),
             joined = new Set<Pending>(),
             open = new Map<string, Pending[]>();
@@ -394,11 +402,17 @@ export function jobs(d: SpiegelDeps): JobsApi {
             if (x.task !== "extract_facts") continue;
             const key =
                 m?.source_ref &&
-                JSON.stringify([m.scope_key, m.source_ref, m.source_keys]),
+                JSON.stringify([
+                  m.scope_key,
+                  m.is_internal,
+                  m.owner_ref ?? null,
+                  m.source_ref,
+                  m.source_keys,
+                ]),
               group = key ? open.get(key) : undefined;
             if (
               group &&
-              group.length < 4 &&
+              group.length < maxPack &&
               group.reduce((a, y) => a + target(y)!.body.length, 0) +
                 m!.body.length <=
                 6000
@@ -420,7 +434,11 @@ export function jobs(d: SpiegelDeps): JobsApi {
               sql`id=${y.id} AND generation=${y.generation}`;
             try {
               if (x.task === "extract_facts") {
-                if (items.some((m) => shouldExtractFacts(m.body, m.title))) {
+                if (
+                  items.some((m) =>
+                    shouldExtractFacts(m.body, m.title, rowContextHeader(m)),
+                  )
+                ) {
                   if (calls >= rt.extractLimit) continue;
                   calls++;
                 }
@@ -452,7 +470,18 @@ export function jobs(d: SpiegelDeps): JobsApi {
                 ),
               );
               done += batch.length;
-            } catch {
+            } catch (error) {
+              if (error instanceof Error && error.message === "BUDGET") {
+                await db.batch(
+                  batch.map((y) =>
+                    stmt(
+                      "queue.defer",
+                      sql`UPDATE sp_queue SET run_after=${midnight(time)} WHERE ${guard(y)}`,
+                    ),
+                  ),
+                );
+                continue;
+              }
               failed += batch.length;
               await db.batch(
                 batch.map((y) =>
@@ -464,14 +493,18 @@ export function jobs(d: SpiegelDeps): JobsApi {
               );
             }
           }
-          // The Free plan has no time for a separate consolidation run, so the queue cron does one a day.
-          if (rt.nightlyInCron && now(d) < end)
+          // The Free plan has no time for a separate consolidation run, so an idle queue tick runs it within the remaining budget.
+          if (rt.nightlyInCron && done === 0 && end - now(d) > 2000)
             try {
               await lease(
                 d,
                 "nightly",
                 120000,
-                () => nightly(d, { scopes: rt.nightlyScopes }),
+                () =>
+                  nightly(d, {
+                    scopes: rt.nightlyScopes,
+                    budgetMs: Math.max(2000, end - now(d)),
+                  }),
                 null,
               );
             } catch {

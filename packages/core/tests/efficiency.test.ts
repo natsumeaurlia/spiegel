@@ -21,7 +21,9 @@ import { registry, and, day } from "../src/driver";
 import { visible } from "../src/policy";
 import { clean } from "../src/store";
 import { profileDf, imprintQuery, type UnitDf } from "../src/recall/imprint";
-import { shouldExtractFacts } from "../src/extract";
+import { shouldExtractFacts, extractAtomicFactsBatch } from "../src/extract";
+import { columns, type Row } from "../src/policy";
+import { settings } from "../src/settings";
 import { mrlSlice } from "../../worker/src/ports";
 afterAll(() => {
   if (process.env.SQL_CAPTURE)
@@ -591,22 +593,30 @@ test("a spent background budget defers extraction to the next UTC day without us
   ]);
 });
 
-test("the free preset works in small cron batches and runs the daily consolidation from the queue", async () => {
+test("the free preset works in small cron batches and runs the daily consolidation on an idle tick", async () => {
   const { db, api, deps } = await base({ config: freePreset() });
   for (const scope of ["space", "team"])
     for (let i = 0; i < 3; i++)
       await api.retain(owner, { scope, body: `Weekly note ${scope} ${i}` });
   const queued = async () =>
     (await db.all<{ n: number }>("SELECT count(*) n FROM sp_queue"))[0].n;
+  const consolidation = async () =>
+    (
+      await db.all<{ last_night_day: string | null; night_cursor: string }>(
+        "SELECT last_night_day,night_cursor FROM sp_consolidation_state",
+      )
+    )[0];
   expect(await queued()).toBe(6);
+  // Busy ticks drain the queue without stacking nightly consolidation in the same invocation.
   expect((await api.jobs.queue()).done).toBe(4);
   expect(await queued()).toBe(2);
-  const [state] = await db.all<{
-    last_night_day: string;
-    night_cursor: string;
-  }>("SELECT last_night_day,night_cursor FROM sp_consolidation_state");
-  // One scope per night, so the cursor stops after the first.
-  expect(state).toEqual({
+  expect((await consolidation()).last_night_day).toBeNull();
+  expect((await api.jobs.queue()).done).toBe(2);
+  expect(await queued()).toBe(0);
+  expect((await consolidation()).last_night_day).toBeNull();
+  // An idle tick runs nightly for one scope within the remaining budget.
+  expect((await api.jobs.queue()).done).toBe(0);
+  expect(await consolidation()).toEqual({
     last_night_day: day(deps.clock!()),
     night_cursor: "space",
   });
@@ -618,6 +628,258 @@ test("the free preset works in small cron batches and runs the daily consolidati
     queueLimit: 15,
     nightlyInCron: false,
   });
+});
+
+test("free-tier cron caps idle session flushes to 1 per tick and nightly honors budgetMs", async () => {
+  const { db, api, tick } = await base({ config: freePreset() });
+  for (const sid of ["s1", "s2"])
+    await api.sessions.append(owner, {
+      scope: "team",
+      sessionId: sid,
+      messages: [
+        { id: "m1", role: "user", content: `Idle content for ${sid}` },
+      ],
+    });
+  tick(700000);
+  await api.jobs.queue();
+  const flushed = async () =>
+    (
+      await db.all<{ session_id: string }>(
+        "SELECT session_id FROM sp_sessions WHERE flushed_seq>0 ORDER BY session_id",
+      )
+    ).map((x) => x.session_id);
+  expect(await flushed()).toEqual(["s1"]);
+  await api.jobs.queue();
+  expect(await flushed()).toEqual(["s1", "s2"]);
+  // budgetMs=0 stops nightly immediately without advancing last_night_day or scanning scopes.
+  for (const scope of ["space", "team"])
+    for (let i = 0; i < 2; i++)
+      await api.retain(owner, {
+        scope,
+        body: `Nightly budget note ${scope} ${i}`,
+      });
+  await db.run(
+    "UPDATE sp_consolidation_state SET last_night_day=NULL,night_cursor='' WHERE id=1",
+  );
+  const res = await api.jobs.nightly({ scopes: 2, budgetMs: 0 });
+  expect(res).toEqual({
+    edges: 0,
+    cards: 0,
+    digests: 0,
+    proposals: 0,
+    profiles: 0,
+    timelines: 0,
+  });
+  const [st] = await db.all<{ last_night_day: string | null }>(
+    "SELECT last_night_day FROM sp_consolidation_state WHERE id=1",
+  );
+  expect(st.last_night_day).toBeNull();
+});
+
+test("sync BUDGET defers to UTC midnight without incrementing attempts or staging phantom deletes", async () => {
+  const vectors = vectorStore(),
+    emb = embedder();
+  const { db, api, deps } = await base({
+    embedder: emb.port,
+    vectors: vectors.port,
+  });
+  const time = deps.clock!();
+  await db.run(
+    "INSERT OR REPLACE INTO sp_budget(day,calls,tokens) VALUES(?,?,?)",
+    [day(time), 1000, 1000000],
+  );
+  await api.retain(owner, {
+    scope: "team",
+    body: "Budget exhausted sync test memory.",
+  });
+  expect(await api.jobs.queue()).toEqual({ done: 0, failed: 0 });
+  const t = new Date(time);
+  expect(
+    await db.all(
+      "SELECT attempts,state,run_after FROM sp_queue WHERE task='sync'",
+    ),
+  ).toEqual([
+    {
+      attempts: 0,
+      state: "pending",
+      run_after:
+        Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate() + 1) +
+        60000,
+    },
+  ]);
+  expect(await db.all("SELECT * FROM sp_external_deletes")).toEqual([]);
+  expect(emb.calls).toEqual([]);
+});
+
+test("deleting AI facts restores parent vector while consent withdrawal and suspension stay quiet", async () => {
+  const vectors = vectorStore(),
+    emb = embedder();
+  const generator: Generator = {
+    model: "g",
+    async json<T>() {
+      return {
+        facts: [
+          "Alice moved from Munich to Berlin in March 2025.",
+          "Alice returned her Munich office badge.",
+        ].map((body) => ({
+          title: "",
+          body,
+          kind: "fact",
+          occurred_start: "",
+          occurred_end: "",
+          tags: [],
+          canonical_name: "Alice",
+        })),
+      } as T;
+    },
+  };
+  const { db, api, tick } = await base({
+    config: freePreset(),
+    embedder: emb.port,
+    vectors: vectors.port,
+    generator,
+  });
+  const parent = (
+    await api.retain(owner, {
+      scope: "team",
+      body: "Alice said she moved to Berlin last week. She returned her Munich badge.",
+      source: { ref: "chat-del" },
+      extractFacts: true,
+    })
+  ).memories[0].id;
+  for (let i = 0; i < 3; i++) {
+    await api.jobs.queue({ limit: 20 });
+    tick(600000);
+  }
+  const facts = await db.all<{ id: number; vector_id: string | null }>(
+    "SELECT id,vector_id FROM sp_memories WHERE origin='ai' ORDER BY id",
+  );
+  expect(facts).toHaveLength(2);
+  expect((await memory(db, parent)).vector_id).toBeNull();
+  // Deleting one fact while a sibling still has a vector does not re-queue the parent.
+  await api.forget(owner, { id: facts[0].id });
+  expect(
+    await db.all("SELECT target_id FROM sp_queue WHERE task='sync'"),
+  ).toEqual([]);
+  // Deleting the last vectored fact fires sp_fact_vector_deleted before cascade and restores the parent vector.
+  await api.forget(owner, { id: facts[1].id });
+  expect(
+    await db.all("SELECT target_id FROM sp_queue WHERE task='sync'"),
+  ).toEqual([{ target_id: String(parent) }]);
+  await api.jobs.queue({ limit: 20 });
+  expect((await memory(db, parent)).vector_id).not.toBeNull();
+  // Consent withdrawal clears vectors without queueing a parent restore.
+  const parent2 = (
+    await api.retain(owner, {
+      scope: "team",
+      body: "Alice said she likes Berlin. She commutes by bike.",
+      source: { ref: "chat-consent" },
+      extractFacts: true,
+    })
+  ).memories[0].id;
+  for (let i = 0; i < 3; i++) {
+    await api.jobs.queue({ limit: 20 });
+    tick(600000);
+  }
+  expect((await memory(db, parent2)).vector_id).toBeNull();
+  await api.admin.updateSettings(owner, { consent_at: null });
+  expect(
+    await db.all("SELECT target_id FROM sp_queue WHERE task='sync'"),
+  ).toEqual([]);
+});
+
+test("shouldExtractFacts covers EN/JA/ZH pronouns, relative dates, 50-char CJK and context headers; batch enforces free pack cap, maxTokens and audience isolation", async () => {
+  for (const body of [
+    "I moved to Berlin in March.",
+    "We switched the database to Postgres.",
+    "My dog is named Mochi.",
+    "私は来年からベルリンに住む",
+    "去年ミュンヘンから引っ越した",
+    "今週の金曜日にリリースする",
+    "她去年搬到了柏林",
+    "今天发布了新版本",
+    "我喜欢喝抹茶拿铁",
+    "あ".repeat(50),
+  ])
+    expect(shouldExtractFacts(body)).toBe(true);
+  expect(
+    shouldExtractFacts("ベルリンに引っ越した", "", "Alice | 2025-03-10"),
+  ).toBe(true);
+  expect(
+    shouldExtractFacts("Alice moved to Berlin", "", "Alice | 2025-03-10"),
+  ).toBe(false);
+  const calls: { user: string; maxTokens?: number }[] = [];
+  const generator: Generator = {
+    model: "g",
+    async json<T>(_: string, user: string, opts: { maxTokens?: number }) {
+      calls.push({ user, maxTokens: opts.maxTokens });
+      return { facts: [] } as T;
+    },
+  };
+  const { db, deps, api } = await base({ config: freePreset(), generator });
+  // 3 chunks on Free preset pack at most 2 per call and clamp maxTokens <= 4096.
+  for (let seq = 0; seq < 3; seq++)
+    await api.retain(owner, {
+      scope: "team",
+      body: `We shipped release ${seq} yesterday.`,
+      source: { ref: "rel-doc", seq },
+      chunk: "none",
+      extractFacts: true,
+    });
+  await api.jobs.queue({ limit: 20 });
+  expect(calls).toHaveLength(2);
+  expect(calls[0].user).toContain("Chunk 0");
+  expect(calls[0].user).toContain("Chunk 1");
+  expect(calls[0].user).not.toContain("Chunk 2");
+  expect(calls[1].user).not.toContain("Chunk 0");
+  expect(calls.every((c) => (c.maxTokens ?? 0) <= 4096)).toBe(true);
+  // Audience isolation: differing is_internal and delimiter-colliding visibility_keys never share a prompt.
+  calls.length = 0;
+  const aId = (
+    await api.retain(owner, {
+      scope: "team",
+      body: "We moved billing yesterday.",
+      source: { ref: "shared-doc", seq: 0 },
+      chunk: "none",
+    })
+  ).memories[0].id;
+  const bId = (
+    await api.retain(owner, {
+      scope: "team",
+      body: "We moved reports yesterday.",
+      source: { ref: "shared-doc", seq: 1 },
+      chunk: "none",
+    })
+  ).memories[0].id;
+  await db.run("UPDATE sp_memories SET is_internal=1 WHERE id=?", [aId]);
+  const cId = (
+    await api.retain(owner, {
+      scope: "team",
+      body: "We moved invoices yesterday.",
+      source: { ref: "shared-doc", seq: 2 },
+      chunk: "none",
+    })
+  ).memories[0].id;
+  const dId = (
+    await api.retain(owner, {
+      scope: "team",
+      body: "We moved ledgers yesterday.",
+      source: { ref: "shared-doc", seq: 3 },
+      chunk: "none",
+    })
+  ).memories[0].id;
+  await db.run(
+    "INSERT INTO sp_memory_sources(memory_id,source_type,source_ref,visibility_key) VALUES (?,'doc','s1','a'),(?,'doc','s2','b'),(?,'doc','s3','a b')",
+    [cId, cId, dId],
+  );
+  const rows = await db.all<Row>(
+    "SELECT " +
+      columns.sql +
+      " FROM sp_memories m WHERE m.id IN (?,?,?,?) ORDER BY m.id",
+    [aId, bId, cId, dId],
+  );
+  await extractAtomicFactsBatch(deps, rows, await settings(deps));
+  expect(calls).toHaveLength(4);
 });
 
 test("the ten best rerank candidates get full excerpts and the rest focused ones", async () => {

@@ -105,6 +105,66 @@ try {
   await db.run("DELETE FROM sp_memories WHERE id=1");
   assert.deepEqual(await db.all("SELECT id FROM sp_entities"), []);
   console.log("A12 FK cascade and pruning passed");
+  // Runtime probe for sp_fact_vector_dropped (including ON CONFLICT) and sp_fact_vector_deleted in Miniflare D1.
+  await db.run(
+    "UPDATE sp_settings SET enabled=1,consent_at=1,vector_enabled=1 WHERE id=1",
+  );
+  await db.run(
+    "INSERT INTO sp_memories(id,scope_key,scope_generation,status,privacy_state,content_hash,body) VALUES (100,'unit',2,'approved','clean','p','parent')",
+  );
+  await db.run(
+    "INSERT INTO sp_memories(id,scope_key,origin,status,privacy_state,content_hash,body,vector_id) VALUES (101,'unit','ai','approved','clean','f1','fact 1','v1'),(102,'unit','ai','approved','clean','f2','fact 2','v2')",
+  );
+  await db.run(
+    "INSERT INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state) VALUES (101,100,1,1,'derived_from','ai','accepted'),(102,100,1,1,'derived_from','ai','accepted')",
+  );
+  // While sibling fact 102 still holds a vector, dropping 101's vector does not queue parent 100.
+  await db.run("UPDATE sp_memories SET vector_id=NULL WHERE id=101");
+  assert.deepEqual(
+    await db.all("SELECT target_id FROM sp_queue WHERE task='sync'"),
+    [],
+  );
+  // Dropping the last vectored fact queues parent 100 with a positive delayed run_after.
+  await db.run("UPDATE sp_memories SET vector_id=NULL WHERE id=102");
+  const firstQueue = await db.all(
+    "SELECT target_id,generation,state,attempts,run_after FROM sp_queue WHERE task='sync'",
+  );
+  assert.equal(firstQueue.length, 1);
+  assert.equal(firstQueue[0].target_id, "100");
+  assert.equal(firstQueue[0].generation, 2);
+  assert.equal(firstQueue[0].state, "pending");
+  assert.equal(firstQueue[0].attempts, 0);
+  assert(firstQueue[0].run_after > 0);
+  // ON CONFLICT path resets failed/retried queue row and keeps delayed run_after.
+  await db.run(
+    "UPDATE sp_queue SET state='failed',attempts=5,run_after=0 WHERE task='sync' AND target_id='100'",
+  );
+  await db.run("UPDATE sp_memories SET vector_id='v1b' WHERE id=101");
+  await db.run("UPDATE sp_memories SET vector_id=NULL WHERE id=101");
+  const conflictQueue = await db.all(
+    "SELECT state,attempts,run_after FROM sp_queue WHERE task='sync' AND target_id='100'",
+  );
+  assert.equal(conflictQueue[0].state, "pending");
+  assert.equal(conflictQueue[0].attempts, 0);
+  assert(conflictQueue[0].run_after > 0);
+  // BEFORE DELETE trigger queues parent 100 before sp_edges cascades away.
+  await db.run("DELETE FROM sp_queue");
+  await db.run("UPDATE sp_memories SET vector_id='v2b' WHERE id=102");
+  await db.run("DELETE FROM sp_memories WHERE id=102");
+  const deletedQueue = await db.all(
+    "SELECT target_id,generation,state,attempts,run_after FROM sp_queue WHERE task='sync'",
+  );
+  assert.equal(deletedQueue.length, 1);
+  assert.equal(deletedQueue[0].target_id, "100");
+  assert.equal(deletedQueue[0].generation, 2);
+  assert(deletedQueue[0].run_after > 0);
+  await db.run("DELETE FROM sp_queue");
+  await db.run("DELETE FROM sp_external_deletes");
+  await db.run("DELETE FROM sp_memories WHERE id IN (100,101,102)");
+  await db.run(
+    "UPDATE sp_settings SET enabled=1,consent_at=NULL,vector_enabled=0 WHERE id=1",
+  );
+  console.log("A13 fact vector triggers passed");
   const plan = await db.all(
     "EXPLAIN QUERY PLAN SELECT m.id FROM sp_entity_mentions e CROSS JOIN sp_memories m ON m.id=e.memory_id WHERE e.entity_id=?",
     [1],

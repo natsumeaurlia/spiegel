@@ -40,29 +40,42 @@ const schema = {
 };
 const when = (x: Row) => x.occurred_start ?? x.mentioned_at ?? x.created_at;
 const mark = (x: Row) => `[m${x.id} v${x.version}] `;
+const cut = (s: string, n: number) =>
+  s.length <= n ? s : s.slice(0, n).replace(/[\uD800-\uDBFF]$/, "");
 function fallback(members: Row[]): Card {
   const groups = new Map(Object.values(sections).map((k) => [k, [] as Row[]]));
   for (const x of members)
     groups.get(sections[x.kind] ?? "Observations")!.push(x);
   return {
-    profile: [...groups]
-      .filter(([, a]) => a.length)
-      .map(
-        ([k, a]) =>
-          k +
-          ":\n" +
-          a
-            .map((x) => mark(x) + x.title + " " + x.body.slice(0, 180))
-            .join("\n"),
-      )
-      .join("\n"),
-    timeline: [...members]
-      .sort((a, b) => when(a) - when(b) || a.id - b.id)
-      .map(
-        (x) =>
-          mark(x) + day(when(x)) + ": " + x.title + " " + x.body.slice(0, 180),
-      )
-      .join("\n"),
+    profile: cut(
+      [...groups]
+        .filter(([, a]) => a.length)
+        .map(
+          ([k, a]) =>
+            k +
+            ":\n" +
+            a
+              .map((x) => mark(x) + cut(x.title, 120) + " " + cut(x.body, 180))
+              .join("\n"),
+        )
+        .join("\n"),
+      20000,
+    ),
+    timeline: cut(
+      [...members]
+        .sort((a, b) => when(a) - when(b) || a.id - b.id)
+        .map(
+          (x) =>
+            mark(x) +
+            day(when(x)) +
+            ": " +
+            cut(x.title, 120) +
+            " " +
+            cut(x.body, 180),
+        )
+        .join("\n"),
+      20000,
+    ),
   };
 }
 async function generate(d: SpiegelDeps, s: Settings, members: Row[]) {

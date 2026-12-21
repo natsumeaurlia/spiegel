@@ -157,7 +157,7 @@ export function visible(
     sql`(${m}.origin NOT IN ('source','ai') OR EXISTS(SELECT 1 FROM sp_memory_sources s WHERE s.memory_id=${m}.id))`,
     sql`NOT EXISTS(SELECT 1 FROM sp_memory_sources s WHERE s.memory_id=${m}.id AND (s.visibility_key IS '!deleted' OR NOT coalesce((${d.scope.sourceReadable(p, "s")}),0)))`,
   );
-  const digest = sql`(${m}.origin NOT IN ('digest','dream') OR (EXISTS(SELECT 1 FROM sp_digest_members d WHERE d.digest_id=${m}.id) AND NOT EXISTS(SELECT 1 FROM sp_digest_members d LEFT JOIN sp_memories x ON x.id=d.memory_id WHERE d.digest_id=${m}.id AND (x.id IS NULL OR x.status<>'approved' OR x.scope_key<>${m}.scope_key OR x.version<>d.memory_version OR x.privacy_state NOT IN ('clean','redacted') OR EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=x.owner_ref AND sp.state='suspended') OR x.expires_at<=${now} OR x.valid_until<=${now} OR x.valid_from>${now}))))`;
+  const digest = sql`(${m}.origin NOT IN ('digest','dream','ai') OR (EXISTS(SELECT 1 FROM sp_digest_members d WHERE d.digest_id=${m}.id) AND NOT EXISTS(SELECT 1 FROM sp_digest_members d LEFT JOIN sp_memories x ON x.id=d.memory_id WHERE d.digest_id=${m}.id AND ((x.id IS NULL OR x.status<>'approved' OR x.lifecycle='superseded' OR x.scope_key<>${m}.scope_key OR x.version<>d.memory_version) OR (x.privacy_state NOT IN ('clean','redacted') OR EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=x.owner_ref AND sp.state='suspended') OR x.expires_at<=${now} OR x.valid_until<=${now} OR x.valid_from>${now})))))`;
   return and(
     mode === "visible"
       ? sql`${m}.status='approved' AND ${m}.privacy_state IN ('clean','redacted')`

@@ -77,6 +77,18 @@ export const enqueue = (where: SqlFragment, task = "sync") =>
     sql`INSERT INTO sp_queue(task,target_type,target_id,generation)
  SELECT ${task},'memory',m.id,m.scope_generation FROM sp_memories m WHERE ${where} AND m.status='approved' AND ${clean} AND (EXISTS(SELECT 1 FROM sp_settings WHERE consent_at IS NOT NULL AND enabled=1) OR ${task}='ingest') ON CONFLICT(task,target_type,target_id) DO UPDATE SET state='pending',generation=excluded.generation,attempts=0,run_after=0`,
   );
+const enqueueExtract = (d: SpiegelDeps, where: SqlFragment) => {
+  if (d.config?.extract?.enabled === false) return [];
+  const eligible = and(where, raw("m.origin NOT IN ('digest','dream','ai')"));
+  if (d.config?.extract?.enabled) return [enqueue(eligible, "extract_facts")];
+  return [
+    put(
+      "queue.extract_facts",
+      sql`INSERT INTO sp_queue(task,target_type,target_id,generation)
+ SELECT 'extract_facts','memory',m.id,m.scope_generation FROM sp_memories m WHERE ${eligible} AND m.status='approved' AND ${clean} AND EXISTS(SELECT 1 FROM sp_settings WHERE consent_at IS NOT NULL AND enabled=1 AND json_extract(config_json,'$.extract.enabled')=1) ON CONFLICT(task,target_type,target_id) DO UPDATE SET state='pending',generation=excluded.generation,attempts=0,run_after=0`,
+    ),
+  ];
+};
 const MARK = /^\[m\d+ v\d+\] /gm;
 export const audit = (actor: string, action: string, target: unknown = "") =>
   put(
@@ -191,7 +203,14 @@ function headerOf(
   header: string | null | undefined,
 ) {
   const r = header?.trim()
-    ? scrub(d.privacy, terms, header.trim().slice(0, 320))
+    ? scrub(
+        d.privacy,
+        terms,
+        header
+          .trim()
+          .slice(0, 320)
+          .replace(/[\uD800-\uDBFF]$/, ""),
+      )
     : null;
   return r && r.state !== "held" && !detectInstructionInjection(r.text)
     ? r.text.trim() || null
@@ -676,6 +695,9 @@ export function store(d: SpiegelDeps) {
       storeHeader(where, header),
       ...indexStatements(d, t, where, { ...f, context_header: header }, tags),
       enqueue(where),
+      ...(!["digest", "dream", "ai"].includes(old.origin)
+        ? enqueueExtract(d, where)
+        : []),
     ]);
     check(result[0].rows.length, "CONFLICT");
     return view((await row(p, id, "manage"))!);
@@ -724,6 +746,20 @@ export function store(d: SpiegelDeps) {
         ...indexStatements(d, await safeTerms(d.privacy), where, m, v.tags),
         ...successor(d, p, where, opts.supersedes ?? [], time),
         enqueue(where),
+        ...(!["digest", "dream", "ai"].includes(m.origin)
+          ? enqueueExtract(d, where)
+          : []),
+      );
+    else
+      ss.push(
+        put(
+          "fact.reset",
+          sql`UPDATE sp_memory_state SET extracted_version=0 WHERE memory_id=${id} AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=${id} AND m.version=${m.version} AND m.scope_generation=${m.scope_generation + 1} AND m.status=${status})`,
+        ),
+        put(
+          "fact.prune",
+          sql`DELETE FROM sp_memories WHERE origin='ai' AND status='proposed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id=${id}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=${id} AND m.version=${m.version} AND m.scope_generation=${m.scope_generation + 1} AND m.status=${status})`,
+        ),
       );
     ss.push(audit(p.ref, "memory.decide", id + ":" + status));
     check((await db.batch(ss))[0].rows.length, "CONFLICT");

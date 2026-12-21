@@ -70,23 +70,28 @@ function inline(data: unknown, max: number, mime?: string) {
   );
   return body;
 }
-function thumbnail(m: MediaAttachmentInput) {
-  const data =
-    m.thumbnailBytes ??
-    (m.thumbnailBase64 === undefined
-      ? null
-      : unbase64(inline(m.thumbnailBase64, THUMB_BYTES)));
-  if (!data) return null;
-  const mime = data instanceof Uint8Array ? detectImageMime(data) : null;
-  check(mime && data.length <= THUMB_BYTES);
-  return { data, mime };
+type RawImage = { bytes: Uint8Array; data?: string; mime: MediaMimeType };
+function thumbnail(m: MediaAttachmentInput): RawImage | null {
+  const rawB64 =
+    m.thumbnailBytes === undefined && m.thumbnailBase64 !== undefined
+      ? inline(m.thumbnailBase64, THUMB_BYTES)
+      : undefined;
+  const bytes =
+    m.thumbnailBytes ?? (rawB64 === undefined ? null : unbase64(rawB64));
+  if (!bytes) return null;
+  const mime = bytes instanceof Uint8Array ? detectImageMime(bytes) : null;
+  check(mime && bytes.length <= THUMB_BYTES);
+  return { bytes, data: rawB64, mime };
 }
 type Image = Awaited<ReturnType<typeof decode>>;
 async function decode(m: MediaAttachmentInput) {
   check(m && typeof m === "object" && MIMES.includes(m.mimeType));
   check(m.bytes === undefined || m.bytes instanceof Uint8Array);
-  const bytes =
-    m.bytes ?? unbase64(inline(m.dataBase64, MAX_BYTES, m.mimeType));
+  const rawB64 =
+    m.bytes === undefined
+      ? inline(m.dataBase64, MAX_BYTES, m.mimeType)
+      : undefined;
+  const bytes = m.bytes ?? unbase64(rawB64!);
   check(
     bytes.length > 0 &&
       bytes.length <= MAX_BYTES &&
@@ -99,7 +104,7 @@ async function decode(m: MediaAttachmentInput) {
   const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
   return {
     bytes,
-    data: base64(bytes),
+    data: rawB64,
     thumb: thumbnail(m),
     mime: m.mimeType,
     sha256: Array.from(new Uint8Array(digest), (x) =>
@@ -108,8 +113,11 @@ async function decode(m: MediaAttachmentInput) {
     size: [size(m.width), size(m.height), size(m.pageNumber)],
   };
 }
-const uri = (x: Image) => "data:" + x.mime + ";base64," + x.data;
-async function look(d: SpiegelDeps, s: Settings, x: Image) {
+const sameBytes = (a: Uint8Array, b: Uint8Array) =>
+  a.length === b.length && a.every((v, i) => v === b[i]);
+const uri = (x: RawImage) =>
+  "data:" + x.mime + ";base64," + (x.data ??= base64(x.bytes));
+async function look(d: SpiegelDeps, s: Settings, x: RawImage) {
   try {
     if (!d.vision || !(await reserve(d.db, s, now(d), false, 1500)))
       return null;
@@ -303,6 +311,14 @@ export function media(d: SpiegelDeps): MediaApi {
         (await d.scope.writable(p, input.scope, input)).allowed,
         "FORBIDDEN",
       );
+      const [suspended] = await read<{ n: number }>(
+        d.db,
+        stmt(
+          "media.principal",
+          sql`SELECT 1 n FROM sp_principals WHERE ref=${p.ref} AND state='suspended' LIMIT 1`,
+        ),
+      );
+      check(!suspended, "FORBIDDEN");
       // Every image is checked before anything is written or sent.
       const images = await Promise.all(input.media.map(decode));
       const s = await settings(d),
@@ -341,15 +357,51 @@ export function media(d: SpiegelDeps): MediaApi {
         });
         return { caption: caption[0], ocr: ocr[0], body: [caption[1], ocr[1]] };
       });
+      // Inspect client-supplied thumbnails when Vision is active so untrusted thumbnails cannot bypass PII/injection checks.
+      if (d.vision && s.enabled && s.ai_enabled && s.consent_at) {
+        for (const [i, x] of images.entries()) {
+          if (!x.thumb) continue;
+          const ta = sameBytes(x.thumb.bytes, x.bytes)
+            ? seen[i]
+            : await look(d, s, x.thumb);
+          if (!ta) {
+            x.thumb = null;
+            continue;
+          }
+          const thumbText = [
+            ta.caption,
+            ta.ocr_text,
+            ...ta.entities,
+            ...ta.tags,
+          ];
+          const thumbInjected = thumbText.some(detectInstructionInjection);
+          const thumbHeld = thumbText.some(
+            (w) => scrub(d.privacy, terms, w).state === "held",
+          );
+          if (thumbInjected) injected = true;
+          if (thumbHeld) held = true;
+          if (thumbInjected || thumbHeld) x.thumb = null;
+        }
+      }
       const sections = notes.flatMap(({ body: [caption, ocr] }) => [
         ...(caption ? ["[Image caption] " + caption] : []),
         ...(ocr ? ["[Image OCR] " + ocr] : []),
       ]);
+      // Reserve space inside the 20,000-char body cap so Vision caption/OCR sections are never truncated out of sp_memories.body.
+      const extra = sections
+        .join("\n\n")
+        .slice(0, 20000)
+        .replace(/[\uD800-\uDBFF]$/, "");
+      const lead = input.body.trim()
+        ? extra
+          ? input.body
+              .slice(0, Math.max(0, 20000 - extra.length - 2))
+              .replace(/[\uD800-\uDBFF]$/, "")
+          : input.body.slice(0, 20000).replace(/[\uD800-\uDBFF]$/, "")
+        : "";
       const body =
-        [input.body, ...sections]
-          .filter((x) => x.trim())
-          .join("\n\n")
-          .slice(0, 20000) || "[Image attachment]";
+        [lead, extra].filter((x) => x.trim()).join("\n\n") ||
+        "[Image attachment]";
       const given = input.tags ?? [];
       const { media: _media, ...rest } = input;
       const r = await store(d).retain(p, {
@@ -436,7 +488,7 @@ export function media(d: SpiegelDeps): MediaApi {
               ? [
                   stmt(
                     "media.thumbnail",
-                    sql`INSERT OR IGNORE INTO sp_media_thumbs(asset_id,mime_type,data) SELECT a.id,${t.mime},${t.data} FROM sp_media_assets a CROSS JOIN sp_memories m ON m.id=a.memory_id WHERE a.id=${a.id} AND m.scope_key=a.scope_key AND m.status='approved' AND m.privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=m.owner_ref AND u.state='suspended') AND ${consented(s)}`,
+                    sql`INSERT OR IGNORE INTO sp_media_thumbs(asset_id,mime_type,data) SELECT a.id,${t.mime},${t.bytes} FROM sp_media_assets a CROSS JOIN sp_memories m ON m.id=a.memory_id WHERE a.id=${a.id} AND m.scope_key=a.scope_key AND m.status='approved' AND m.privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=m.owner_ref AND u.state='suspended') AND ${consented(s)}`,
                     "write",
                   ),
                 ]

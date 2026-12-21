@@ -76,24 +76,64 @@ function date(x: unknown) {
 }
 const put = (name: string, s: SqlFragment) => stmt(name, s, "write");
 const pronoun =
-  /\b(he|she|they|him|her|them|his|their|it|this|that|those|these)\b|彼|それ|これ|あれ|他们|这个|那个/i;
+  /\b(i|me|my|mine|we|us|our|ours|you|your|yours|he|she|they|him|her|hers|them|his|their|theirs|it|its|this|that|those|these)\b|私|わたし|僕|俺|自分|彼|ここ|そこ|この|その|あの|それ|これ|あれ|他|她|它|我|你|他们|这个|那个/i;
 const relative =
-  /\b(yesterday|today|tomorrow|last|next|ago|this week|this month)\b|昨日|今日|明日|先週|来週|先月|来月|昨天|明天|上周|下周/i;
-/** A short single statement without a pronoun or a relative date is already an atomic fact; a model would copy it. */
-export function shouldExtractFacts(body: string, title = "") {
+  /\b(yesterday|today|tomorrow|tonight|earlier|recently|last|next|ago|this week|this month|this year|this morning)\b|昨日|今日|明日|一昨日|明後日|先週|今週|来週|先月|今月|来月|昨年|去年|今年|来年|日前|週間前|ヶ月前|年前|昨天|今天|明天|前天|后天|上周|这周|下周|上个月|这个月|下个月|明年|天前|周前/i;
+const cjk = /[\u3040-\u9fff]/;
+/** Strips the bare source-ref stem from a stored context header so only speaker/title/section context counts. */
+export function rowContextHeader(
+  m: Pick<Row, "context_header" | "source_ref">,
+) {
+  if (!m.context_header) return null;
+  const stem = m.source_ref
+    ?.split(/[\\/]/)
+    .pop()
+    ?.replace(/[?#].*$/, "")
+    .replace(/\.\w{1,5}$/, "")
+    .toLowerCase();
+  const parts = m.context_header
+    .split("|")
+    .map((s) => s.trim())
+    .filter(
+      (s) =>
+        s &&
+        (!stem || s.toLowerCase() !== stem) &&
+        (!m.source_ref || s.toLowerCase() !== m.source_ref.toLowerCase()),
+    );
+  return parts.length ? parts.join(" | ") : null;
+}
+/** A short single statement without a pronoun, relative date or external context is already an atomic fact; a model would copy it. */
+export function shouldExtractFacts(
+  body: string,
+  title = "",
+  contextHeader?: string | null,
+) {
   const all = title + "\n" + body;
+  const bodyLow = body.toLowerCase();
+  const hasContext =
+    !!contextHeader &&
+    contextHeader
+      .split("|")
+      .map((s) => s.trim())
+      .some(
+        (s) =>
+          s.length > 0 &&
+          !/^\d{4}-\d{2}-\d{2}$/.test(s) &&
+          !bodyLow.includes(s.toLowerCase()),
+      );
   return (
-    body.length >= 140 ||
+    body.length >= (cjk.test(body) ? 50 : 140) ||
     /[.!?。！？;；\n]\s*\S/.test(body.trim()) ||
     pronoun.test(all) ||
-    relative.test(all)
+    relative.test(all) ||
+    hasContext
   );
 }
 export const extractAtomicFacts = (d: SpiegelDeps, m: Row, s: Settings) =>
   extractAtomicFactsBatch(d, [m], s);
 /**
  * Facts copy every source row of their parent and pin its version, so a source change, an edit, a revocation or a
- * deletion of the parent reaches them in the same statement. Chunks of one source share one model call.
+ * deletion of the parent reaches them in the same statement. Chunks of one source and audience share one model call.
  */
 export async function extractAtomicFactsBatch(
   d: SpiegelDeps,
@@ -106,7 +146,12 @@ export async function extractAtomicFactsBatch(
   /** The background budget of the day is spent. */
   budget?: true;
 }> {
-  const out = { created: 0, skipped_held: 0, degraded: false };
+  const out: {
+    created: number;
+    skipped_held: number;
+    degraded: boolean;
+    budget?: true;
+  } = { created: 0, skipped_held: 0, degraded: false };
   if (!d.generator || !s.enabled || !s.ai_enabled || !s.consent_at) return out;
   const open = items.filter(
     (m) =>
@@ -127,11 +172,25 @@ export async function extractAtomicFactsBatch(
       )
     ).map((x) => x.id),
   );
+  const todo = open.filter((x) => !done.has(x.id));
+  if (!todo.length) return out;
+  // Partition items by full audience key so different visibility sets never share a single LLM prompt.
+  const visMap = new Map<number, string>();
+  if (todo.length > 1) {
+    for (const r of await read<{ id: number; keys: string }>(
+      d.db,
+      stmt(
+        "fact.visibility",
+        sql`SELECT j.value id,(SELECT json_group_array(DISTINCT s.visibility_key ORDER BY s.visibility_key) FROM sp_memory_sources s WHERE s.memory_id=j.value AND s.visibility_key IS NOT NULL) keys FROM json_each(${JSON.stringify(todo.map((m) => m.id))}) j`,
+      ),
+    ))
+      visMap.set(r.id, r.keys);
+  }
   const terms = await safeTerms(d.privacy),
     marked: Row[] = [],
-    chunks: { m: Row; text: string }[] = [];
-  for (const m of open.filter((x) => !done.has(x.id))) {
-    if (!shouldExtractFacts(m.body, m.title)) {
+    byAudience = new Map<string, { m: Row; text: string }[]>();
+  for (const m of todo) {
+    if (!shouldExtractFacts(m.body, m.title, rowContextHeader(m))) {
       marked.push(m);
       continue;
     }
@@ -143,8 +202,17 @@ export async function extractAtomicFactsBatch(
     const header = m.context_header
       ? scrub(d.privacy, terms, m.context_header)
       : null;
-    marked.push(m);
-    chunks.push({
+    const audience =
+      todo.length > 1
+        ? JSON.stringify([
+            m.scope_key,
+            m.is_internal,
+            m.owner_ref ?? null,
+            visMap.get(m.id) ?? "[]",
+          ])
+        : "single";
+    const group = byAudience.get(audience) ?? [];
+    group.push({
       m,
       text:
         "Mentioned: " +
@@ -153,130 +221,151 @@ export async function extractAtomicFactsBatch(
         (header && header.state !== "held" ? quote(header.text) + "\n" : "") +
         quote(target.title + "\n" + target.body),
     });
+    byAudience.set(audience, group);
   }
-  const many = chunks.length > 1,
-    max = bounded(s.config.extract?.maxFacts, 12, 24);
-  let facts: Fact[] = [];
-  if (chunks.length) {
-    const input = many
-      ? chunks.map((x, i) => "Chunk " + i + "\n" + x.text).join("\n\n")
-      : chunks[0].text;
-    if (!(await reserve(d.db, s, now(d), false, input.length)))
-      return { ...out, degraded: true, budget: true };
-    try {
-      facts = (
-        await d.generator.json<{ facts: Fact[] }>(
-          many ? prompt + packed : prompt,
-          input,
-          {
-            schema: schema(max * chunks.length, many),
-            // A 40-word fact with its title, dates, tags and keys runs to about 150 tokens, more in Japanese.
-            maxTokens: 192 * max * chunks.length,
-            temperature: 0,
-            timeoutMs: 25000,
-          },
+  const max = bounded(s.config.extract?.maxFacts, 12, 24),
+    maxPack = s.config.runtime?.preset === "free" ? 2 : 4;
+  for (const group of byAudience.values()) {
+    for (let offset = 0; offset < group.length; offset += maxPack) {
+      const chunks = group.slice(offset, offset + maxPack),
+        many = chunks.length > 1;
+      const input = many
+        ? chunks.map((x, i) => "Chunk " + i + "\n" + x.text).join("\n\n")
+        : chunks[0].text;
+      if (!(await reserve(d.db, s, now(d), false, input.length))) {
+        out.degraded = true;
+        out.budget = true;
+        break;
+      }
+      let facts: Fact[];
+      try {
+        facts = (
+          await d.generator.json<{ facts: Fact[] }>(
+            many ? prompt + packed : prompt,
+            input,
+            {
+              schema: schema(max * chunks.length, many),
+              // A 40-word fact with its title, dates, tags and keys runs to about 150 tokens, more in Japanese.
+              maxTokens: Math.min(4096, 192 * max * chunks.length),
+              temperature: 0,
+              timeoutMs: 25000,
+            },
+          )
+        ).facts;
+        check(Array.isArray(facts));
+      } catch {
+        out.degraded = true;
+        continue;
+      }
+      const counts = chunks.map(() => 0);
+      for (const f of facts) {
+        const at = many ? f?.chunk_index : 0;
+        if (!Number.isInteger(at) || at! < 0 || at! >= chunks.length) continue;
+        const idx = counts[at!]++,
+          m = chunks[at!].m;
+        if (idx >= max) continue;
+        const body = str(f?.body, 1000);
+        if (!body) continue;
+        const tags = (Array.isArray(f.tags) ? f.tags : [])
+          .map((t) => str(t, 40))
+          .filter((t) => normTag(t))
+          .slice(0, 8)
+          .map((t) => "topic:" + t);
+        const parts = [
+          str(f.title, 200) || body.slice(0, 80),
+          body,
+          str(f.canonical_name, 110),
+          ...tags,
+        ].map((x) => scrub(d.privacy, terms, x));
+        if (parts.some((r) => r.state === "held")) {
+          out.skipped_held++;
+          continue;
+        }
+        const [title, clean, name] = parts.map((r) => r.text.trim()),
+          kept = tags.filter((_, i) => parts[3 + i].state === "clean"),
+          start = date(f.occurred_start),
+          end = date(f.occurred_end);
+        const fields = {
+          title,
+          body: clean,
+          kind: (kinds.includes(f.kind) ? f.kind : "fact") as MemoryKind,
+          canonical_name: parts[2].state === "clean" && name ? name : null,
+          aliases: "[]",
+          lang: language(title + "\n" + clean),
+          privacy_state:
+            m.privacy_state === "redacted" ||
+            parts.slice(0, 3).some((r) => r.state === "redacted")
+              ? "redacted"
+              : "clean",
+          occurred_start: start,
+          occurred_end:
+            start !== null && end !== null && end < start ? null : end,
+        };
+        const status = detectInstructionInjection(
+          [title, clean, name, ...kept].join("\n"),
         )
-      ).facts;
-      check(Array.isArray(facts));
-    } catch {
-      return { ...out, degraded: true };
-    }
-  }
-  const counts = chunks.map(() => 0);
-  for (const f of facts) {
-    const at = many ? f?.chunk_index : 0;
-    if (!Number.isInteger(at) || at! < 0 || at! >= chunks.length) continue;
-    const idx = counts[at!]++,
-      m = chunks[at!].m;
-    if (idx >= max) continue;
-    const body = str(f?.body, 1000);
-    if (!body) continue;
-    const tags = (Array.isArray(f.tags) ? f.tags : [])
-      .map((t) => str(t, 40))
-      .filter((t) => normTag(t))
-      .slice(0, 8)
-      .map((t) => "topic:" + t);
-    const parts = [
-      str(f.title, 200) || body.slice(0, 80),
-      body,
-      str(f.canonical_name, 110),
-      ...tags,
-    ].map((x) => scrub(d.privacy, terms, x));
-    if (parts.some((r) => r.state === "held")) {
-      out.skipped_held++;
-      continue;
-    }
-    const [title, clean, name] = parts.map((r) => r.text.trim()),
-      kept = tags.filter((_, i) => parts[3 + i].state === "clean"),
-      start = date(f.occurred_start),
-      end = date(f.occurred_end);
-    const fields = {
-      title,
-      body: clean,
-      kind: (kinds.includes(f.kind) ? f.kind : "fact") as MemoryKind,
-      canonical_name: parts[2].state === "clean" && name ? name : null,
-      aliases: "[]",
-      lang: language(title + "\n" + clean),
-      privacy_state:
-        m.privacy_state === "redacted" ||
-        parts.slice(0, 3).some((r) => r.state === "redacted")
-          ? "redacted"
-          : "clean",
-      occurred_start: start,
-      occurred_end: start !== null && end !== null && end < start ? null : end,
-    };
-    const status = detectInstructionInjection(
-      [title, clean, name, ...kept].join("\n"),
-    )
-      ? "proposed"
-      : "approved";
-    const fp = await hash("fact:" + m.id + ":v" + m.version + ":" + idx),
-      marker = crypto.randomUUID(),
-      time = now(d),
-      fresh = sql`m.source_fingerprint=${fp} AND m.sync_error=${marker}`,
-      names = Object.keys(fields);
-    const results = await d.db.batch([
-      put(
-        "fact.insert",
-        sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,lifecycle,mentioned_at,valid_from,valid_until,expires_at,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(names.join(","))})
+          ? "proposed"
+          : "approved";
+        const fp = await hash(
+            "fact:" +
+              m.id +
+              ":v" +
+              m.version +
+              ":g" +
+              m.scope_generation +
+              ":" +
+              idx,
+          ),
+          marker = crypto.randomUUID(),
+          time = now(d),
+          fresh = sql`m.source_fingerprint=${fp} AND m.sync_error=${marker}`,
+          names = Object.keys(fields);
+        const results = await d.db.batch([
+          put(
+            "fact.insert",
+            sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,lifecycle,mentioned_at,valid_from,valid_until,expires_at,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(names.join(","))})
  SELECT ${marker},p.scope_key,p.is_internal,p.owner_ref,'ai',${status === "approved" ? m.authority : "candidate"},${status},${await hash(JSON.stringify([fields, kept]))},${fp},p.source_ref,p.source_seq,p.lifecycle,p.mentioned_at,p.valid_from,p.valid_until,p.expires_at,'system',${status === "approved" ? m.approved_by : null},${status === "approved" ? time : null},${time},${time},${raw(names.map(() => "?").join(","), ...Object.values(fields))}
  FROM sp_memories p WHERE p.id=${m.id} AND p.version=${m.version} AND p.scope_generation=${m.scope_generation} AND p.status='approved' AND p.privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id`,
-      ),
-      put(
-        "fact.revision",
-        sql`INSERT INTO sp_memory_revisions(memory_id,version,title,body,canonical_name,aliases,tags_json,kind,lifecycle,occurred_start,occurred_end,mentioned_at,valid_from,valid_until,content_hash,privacy_state,edited_by,created_at)
+          ),
+          put(
+            "fact.revision",
+            sql`INSERT INTO sp_memory_revisions(memory_id,version,title,body,canonical_name,aliases,tags_json,kind,lifecycle,occurred_start,occurred_end,mentioned_at,valid_from,valid_until,content_hash,privacy_state,edited_by,created_at)
  SELECT id,version,title,body,canonical_name,aliases,${JSON.stringify(kept)},kind,lifecycle,occurred_start,occurred_end,mentioned_at,valid_from,valid_until,content_hash,privacy_state,'system',updated_at FROM sp_memories m WHERE ${fresh}`,
-      ),
-      put(
-        "fact.sources",
-        sql`INSERT OR IGNORE INTO sp_memory_sources(memory_id,source_type,source_ref,source_version,visibility_key,cited) SELECT m.id,s.source_type,s.source_ref,s.source_version,s.visibility_key,s.cited FROM sp_memories m CROSS JOIN sp_memory_sources s ON s.memory_id=${m.id} WHERE ${fresh} UNION ALL SELECT m.id,'memory','m'||${m.id},${String(m.version)},NULL,1 FROM sp_memories m WHERE ${fresh}`,
-      ),
-      put(
-        "fact.pin",
-        sql`INSERT INTO sp_digest_members(digest_id,memory_id,memory_version) SELECT m.id,${m.id},${m.version} FROM sp_memories m WHERE ${fresh}`,
-      ),
-      put(
-        "fact.edge",
-        sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state) SELECT m.id,${m.id},m.version,${m.version},'derived_from','ai','accepted' FROM sp_memories m WHERE ${fresh}`,
-      ),
-      ...(status === "approved"
-        ? [
-            ...indexStatements(
-              d,
-              terms,
-              fresh,
-              { ...fields, lifecycle: m.lifecycle },
-              kept,
-            ),
-            enqueue(fresh),
-          ]
-        : []),
-      put(
-        "fact.finish",
-        sql`UPDATE sp_memories AS m SET sync_error=NULL WHERE ${fresh}`,
-      ),
-    ]);
-    out.created += results[0].rows.length;
+          ),
+          put(
+            "fact.sources",
+            sql`INSERT OR IGNORE INTO sp_memory_sources(memory_id,source_type,source_ref,source_version,visibility_key,cited) SELECT m.id,s.source_type,s.source_ref,s.source_version,s.visibility_key,s.cited FROM sp_memories m CROSS JOIN sp_memory_sources s ON s.memory_id=${m.id} WHERE ${fresh} UNION ALL SELECT m.id,'memory','m'||${m.id},${String(m.version)},NULL,1 FROM sp_memories m WHERE ${fresh}`,
+          ),
+          put(
+            "fact.pin",
+            sql`INSERT INTO sp_digest_members(digest_id,memory_id,memory_version) SELECT m.id,${m.id},${m.version} FROM sp_memories m WHERE ${fresh}`,
+          ),
+          put(
+            "fact.edge",
+            sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state) SELECT m.id,${m.id},m.version,${m.version},'derived_from','ai','accepted' FROM sp_memories m WHERE ${fresh}`,
+          ),
+          ...(status === "approved"
+            ? [
+                ...indexStatements(
+                  d,
+                  terms,
+                  fresh,
+                  { ...fields, lifecycle: m.lifecycle },
+                  kept,
+                ),
+                enqueue(fresh),
+              ]
+            : []),
+          put(
+            "fact.finish",
+            sql`UPDATE sp_memories AS m SET sync_error=NULL WHERE ${fresh}`,
+          ),
+        ]);
+        out.created += results[0].rows.length;
+      }
+      marked.push(...chunks.map((c) => c.m));
+    }
+    if (out.budget) break;
   }
   if (marked.length)
     await d.db.batch(
