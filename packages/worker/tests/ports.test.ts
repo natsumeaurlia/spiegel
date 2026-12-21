@@ -85,3 +85,101 @@ test("generator parses OpenAI chat completions and legacy Workers AI responses",
     }),
   ).rejects.toThrow();
 });
+test("external HTTP reranker enforces scheme, disables redirects, parses both formats and keeps Workers AI fallback", async () => {
+  expect(() =>
+    service(env({ SPIEGEL_RERANK_URL: "http://example.invalid/rerank" })),
+  ).toThrow("INVALID_INPUT");
+  expect(() =>
+    service(env({ SPIEGEL_RERANK_URL: "ftp://example.invalid/rerank" })),
+  ).toThrow("INVALID_INPUT");
+
+  const orig = globalThis.fetch;
+  const seen: { url: string; init: RequestInit }[] = [];
+  const respond = (payload: unknown, status = 200) => {
+    globalThis.fetch = (async (
+      input: RequestInfo | URL,
+      init?: RequestInit,
+    ) => {
+      seen.push({ url: String(input), init: init ?? {} });
+      return new Response(JSON.stringify(payload), { status });
+    }) as typeof fetch;
+  };
+  try {
+    respond({
+      results: [
+        { index: 1, relevance_score: 0.9 },
+        { index: 0, relevance_score: 0.2 },
+      ],
+    });
+    const ext = service(
+      env({
+        SPIEGEL_RERANK_URL: "https://rerank.example.invalid/v1/rerank",
+        SPIEGEL_RERANK_TOKEN: "tok-1",
+        SPIEGEL_RERANK_MODEL: "bge-reranker-v2-m3",
+        SPIEGEL_RERANK_SCALE: "probability",
+      }),
+    ).deps.reranker!;
+    expect(ext.scale).toBe("probability");
+    expect(await ext.rank("query", ["first", "second"])).toEqual([0.2, 0.9]);
+    expect(seen[0]!.url).toBe("https://rerank.example.invalid/v1/rerank");
+    expect(seen[0]!.init.redirect).toBe("error");
+    expect(
+      (seen[0]!.init.headers as Record<string, string>).Authorization,
+    ).toBe("Bearer tok-1");
+    expect(JSON.parse(String(seen[0]!.init.body))).toEqual({
+      model: "bge-reranker-v2-m3",
+      query: "query",
+      documents: ["first", "second"],
+      top_n: 2,
+    });
+
+    respond({ scores: [1.5, -2.5] });
+    const local = service(
+      env({
+        SPIEGEL_RERANK_URL: "http://127.0.0.1:8080/rerank",
+        SPIEGEL_RERANK_SCALE: "logit",
+      }),
+    ).deps.reranker!;
+    expect(local.scale).toBe("logit");
+    expect(await local.rank("q", ["a", "b"])).toEqual([1.5, -2.5]);
+    expect(
+      (seen[1]!.init.headers as Record<string, string>).Authorization,
+    ).toBeUndefined();
+
+    // Rejects short or malformed responses and non-200 status.
+    respond({ scores: [1.5] });
+    await expect(local.rank("q", ["a", "b"])).rejects.toThrow();
+    respond({
+      results: [
+        { index: 0, relevance_score: 0.5 },
+        { index: 0, relevance_score: 0.5 },
+      ],
+    });
+    await expect(local.rank("q", ["a", "b"])).rejects.toThrow();
+    respond({ scores: [0.1, 0.2] }, 500);
+    await expect(local.rank("q", ["a", "b"])).rejects.toThrow();
+
+    // Fallback to Workers AI when SPIEGEL_RERANK_URL is unset.
+    let aiCalled = false;
+    const fallback = service(
+      env({
+        AI: {
+          async run() {
+            aiCalled = true;
+            return {
+              response: [
+                { id: 0, score: 0.3 },
+                { id: 1, score: 0.7 },
+              ],
+            };
+          },
+        },
+        SPIEGEL_RERANK_SCALE: "probability",
+      }),
+    ).deps.reranker!;
+    expect(await fallback.rank("q", ["a", "b"])).toEqual([0.3, 0.7]);
+    expect(aiCalled).toBe(true);
+  } finally {
+    globalThis.fetch = orig;
+  }
+});

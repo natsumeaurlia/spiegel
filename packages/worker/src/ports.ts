@@ -36,6 +36,49 @@ export interface Env {
   SPIEGEL_RERANK_SCALE?: string;
   SPIEGEL_GENERATION_MODEL?: string;
   SPIEGEL_RERANK_MODEL?: string;
+  /** Optional external reranker endpoint (HTTPS, or HTTP for loopback). Unset uses Workers AI. */
+  SPIEGEL_RERANK_URL?: string;
+  SPIEGEL_RERANK_TOKEN?: string;
+}
+function rerankUrl(raw: string) {
+  const url = new URL(raw);
+  const host = url.hostname.toLowerCase();
+  const loopback =
+    host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  check(
+    url.protocol === "https:" || (url.protocol === "http:" && loopback),
+    "INVALID_INPUT",
+  );
+  return url.toString();
+}
+function parseRerankScores(body: unknown, count: number): number[] {
+  const obj = body as {
+    results?: { index: number; relevance_score: number }[];
+    scores?: number[];
+  };
+  let scores: number[];
+  if (Array.isArray(obj?.results)) {
+    check(obj.results.length === count);
+    const out = Array.from<number | undefined>({ length: count });
+    for (const item of obj.results) {
+      check(
+        Number.isInteger(item?.index) &&
+          item.index >= 0 &&
+          item.index < count &&
+          Number.isFinite(item.relevance_score) &&
+          out[item.index] === undefined,
+      );
+      out[item.index] = item.relevance_score;
+    }
+    scores = out as number[];
+  } else if (Array.isArray(obj?.scores)) {
+    check(obj.scores.length === count);
+    scores = obj.scores;
+  } else {
+    throw Error("INVALID_INPUT");
+  }
+  check(scores.length === count && scores.every(Number.isFinite));
+  return scores;
 }
 export function service(e: Env) {
   const db = d1(e.DB),
@@ -70,29 +113,61 @@ export function service(e: Env) {
       },
     };
     const rank = e.SPIEGEL_RERANK_MODEL ?? "@cf/baai/bge-reranker-base",
-      scale = e.SPIEGEL_RERANK_SCALE;
-    // Workers AI @cf/baai/bge-reranker-base returns probabilities (measured live); wrangler configs set SPIEGEL_RERANK_SCALE="probability".
-    d.reranker = {
-      model: rank,
-      scale: scale === "logit" || scale === "probability" ? scale : undefined,
-      async rank(query, texts) {
-        const r = (await timed(
-          ai.run(rank, {
-            query,
-            contexts: texts.map((text) => ({ text })),
-            top_k: texts.length,
-          }),
-          800,
-        )) as { response: { id: number; score: number }[] };
-        check(r.response.length === texts.length);
-        return r.response
-          .sort((x, y) => x.id - y.id)
-          .map((x, i) => {
-            check(x.id === i && Number.isFinite(x.score));
-            return x.score;
-          });
-      },
-    };
+      scale = e.SPIEGEL_RERANK_SCALE,
+      parsedScale =
+        scale === "logit" || scale === "probability" ? scale : undefined;
+    if (e.SPIEGEL_RERANK_URL) {
+      const endpoint = rerankUrl(e.SPIEGEL_RERANK_URL);
+      const token = e.SPIEGEL_RERANK_TOKEN;
+      d.reranker = {
+        model: rank,
+        scale: parsedScale,
+        async rank(query, texts) {
+          const res = await timed(
+            fetch(endpoint, {
+              method: "POST",
+              redirect: "error",
+              headers: {
+                "Content-Type": "application/json",
+                ...(token ? { Authorization: "Bearer " + token } : {}),
+              },
+              body: JSON.stringify({
+                model: rank,
+                query,
+                documents: texts,
+                top_n: texts.length,
+              }),
+            }),
+            800,
+          );
+          check(res.ok);
+          return parseRerankScores(await res.json(), texts.length);
+        },
+      };
+    } else {
+      // Workers AI @cf/baai/bge-reranker-base returns probabilities (measured live); wrangler configs set SPIEGEL_RERANK_SCALE="probability".
+      d.reranker = {
+        model: rank,
+        scale: parsedScale,
+        async rank(query, texts) {
+          const r = (await timed(
+            ai.run(rank, {
+              query,
+              contexts: texts.map((text) => ({ text })),
+              top_k: texts.length,
+            }),
+            800,
+          )) as { response: { id: number; score: number }[] };
+          check(r.response.length === texts.length);
+          return r.response
+            .sort((x, y) => x.id - y.id)
+            .map((x, i) => {
+              check(x.id === i && Number.isFinite(x.score));
+              return x.score;
+            });
+        },
+      };
+    }
     const gen = e.SPIEGEL_GENERATION_MODEL ?? "@cf/google/gemma-4-26b-a4b-it";
     d.generator = {
       model: gen,
