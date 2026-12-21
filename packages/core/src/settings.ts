@@ -1,5 +1,12 @@
-import type { SpiegelConfig, Settings, SqlDriver, SpiegelDeps } from "./types";
-import { sql, stmt, read, write, day } from "./driver";
+import type {
+  SpiegelConfig,
+  Settings,
+  SqlDriver,
+  SpiegelDeps,
+  SqlFragment,
+  Statement,
+} from "./types";
+import { sql, stmt, read, write, day, raw } from "./driver";
 export const defaults: SpiegelConfig = {
   rrf: {
     k: 10,
@@ -186,6 +193,27 @@ export const settingsStatement = () =>
 export async function settings(d: SpiegelDeps) {
   return unpack((await read<SettingsRow>(d.db, settingsStatement()))[0], d);
 }
+export function reserveStatements(
+  s: Settings,
+  time: number,
+  search: boolean,
+  tokens: number,
+  calls = 1,
+  extraWhere?: SqlFragment,
+): Statement[] {
+  const k = day(time);
+  const x = search
+    ? sql`UPDATE sp_budget SET search_calls=search_calls+${calls},search_tokens=search_tokens+${tokens} WHERE day=${k} AND search_calls+${calls}<=${s.search_daily_calls} AND search_tokens+${tokens}<=${s.search_daily_tokens}`
+    : sql`UPDATE sp_budget SET calls=calls+${calls},tokens=tokens+${tokens} WHERE day=${k} AND calls+${calls}<=${s.daily_calls} AND tokens+${tokens}<=${s.daily_tokens}`;
+  const guard = extraWhere ? sql` AND (${extraWhere})` : raw("");
+  return [
+    stmt("budget.open", sql`INSERT OR IGNORE INTO sp_budget(day) VALUES(${k})`),
+    stmt(
+      "budget.reserve",
+      sql`${x} AND EXISTS(SELECT 1 FROM sp_settings WHERE enabled=1 AND consent_generation=${s.consent_generation} AND consent_at IS NOT NULL AND ai_enabled=1)${guard}`,
+    ),
+  ];
+}
 export async function reserve(
   db: SqlDriver,
   s: Settings,
@@ -195,17 +223,7 @@ export async function reserve(
   calls = 1,
 ) {
   if (!s.enabled || !s.consent_at || !s.ai_enabled) return false;
-  const k = day(time);
-  const x = search
-    ? sql`UPDATE sp_budget SET search_calls=search_calls+${calls},search_tokens=search_tokens+${tokens} WHERE day=${k} AND search_calls+${calls}<=${s.search_daily_calls} AND search_tokens+${tokens}<=${s.search_daily_tokens}`
-    : sql`UPDATE sp_budget SET calls=calls+${calls},tokens=tokens+${tokens} WHERE day=${k} AND calls+${calls}<=${s.daily_calls} AND tokens+${tokens}<=${s.daily_tokens}`;
-  const res = await db.batch([
-    stmt("budget.open", sql`INSERT OR IGNORE INTO sp_budget(day) VALUES(${k})`),
-    stmt(
-      "budget.reserve",
-      sql`${x} AND EXISTS(SELECT 1 FROM sp_settings WHERE enabled=1 AND consent_generation=${s.consent_generation} AND consent_at IS NOT NULL AND ai_enabled=1)`,
-    ),
-  ]);
+  const res = await db.batch(reserveStatements(s, time, search, tokens, calls));
   return res[1].changes === 1;
 }
 export async function breaker(db: SqlDriver, time: number, ok: boolean) {

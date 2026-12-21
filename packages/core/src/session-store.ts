@@ -783,39 +783,55 @@ async function flushSession(
     let curFlushedSeq = fresh.flushed_seq;
     let chunksDone = 0;
     const seqBase = activeProgress ? activeProgress.chunk_index : 0;
+    const ownerActiveGuard =
+      fresh.owner_ref !== null
+        ? sql`NOT EXISTS(SELECT 1 FROM sp_principals su WHERE su.ref=${fresh.owner_ref} AND su.state='suspended')`
+        : raw("1");
+    const leaseGuard = () =>
+      sql`EXISTS(SELECT 1 FROM sp_queue_locks sl WHERE sl.name=${lockKey} AND sl.holder=${holder} AND sl.expires_at>${now(fd)})`;
+    const sessionActiveGuard = (lg: SqlFragment) =>
+      sql`EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref}) AND (${ownerActiveGuard}) AND (${lg})`;
     if (!units.length) {
+      const lg = leaseGuard();
+      const active = sessionActiveGuard(lg);
       const batchStmts = [
         put(
           "session.flushed",
-          sql`UPDATE sp_sessions SET flushed_seq=${upto},pending_turn_ends=iif(${upto}<last_seq,pending_turn_ends,0),flush_batch=${nextBatch} WHERE id=${fresh.id} AND flushed_seq=${curFlushedSeq}`,
+          sql`UPDATE sp_sessions SET flushed_seq=${upto},pending_turn_ends=iif(${upto}<last_seq,pending_turn_ends,0),flush_batch=${nextBatch} WHERE id=${fresh.id} AND scope_key=${fresh.scope_key} AND is_internal=${fresh.is_internal} AND owner_ref IS ${fresh.owner_ref} AND flushed_seq=${curFlushedSeq} AND (${ownerActiveGuard}) AND (${lg})`,
         ),
         put(
           "session.progress_clear",
-          sql`DELETE FROM sp_session_progress WHERE session_pk=${fresh.id}`,
+          sql`DELETE FROM sp_session_progress WHERE session_pk=${fresh.id} AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq>=${upto}) AND (${active})`,
         ),
         ...(fresh.drop_saved_turns
           ? [
               put(
                 "session.drop",
-                sql`DELETE FROM sp_session_turns WHERE session_pk=${fresh.id} AND seq<=min(${upto},(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id})) RETURNING id`,
+                sql`DELETE FROM sp_session_turns WHERE session_pk=${fresh.id} AND seq<=min(${upto},(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id})) AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq>=${upto}) AND (${active}) RETURNING id`,
               ),
             ]
           : []),
       ];
       const res = await fd.db.batch(batchStmts);
+      check(res[0].changes === 1, "FORBIDDEN");
       const dropped = fresh.drop_saved_turns ? res[2] : undefined;
       result.flushedSeq = upto;
       result.droppedTurns += dropped?.rows.length ?? 0;
       if (meta) meta.worked = true;
       return result;
     }
+    let expectedProgress:
+      { turn_seq: number; chunk_index: number } | undefined = activeProgress;
     for (let idx = 0; idx < units.length; idx++) {
       if (chunksDone >= maxChunks) break;
       if (d1Budget !== undefined && d1Budget - d1Calls < 6) break;
       const u = units[idx];
       const isLastOfBatch = idx === units.length - 1;
+      const nextFlushedSeq = isLastOfBatch ? upto : u.endSeq;
       const idempotencyKey =
         "session:" +
+        fresh.id +
+        ":" +
         fresh.scope_key +
         ":" +
         fresh.session_id +
@@ -825,6 +841,13 @@ async function flushSession(
         u.endSeq +
         ":" +
         u.chunkIdx;
+      const lg = leaseGuard();
+      const active = sessionActiveGuard(lg);
+      const progressGuard =
+        expectedProgress && expectedProgress.turn_seq === u.startSeq
+          ? sql`EXISTS(SELECT 1 FROM sp_session_progress pr WHERE pr.session_pk=${fresh.id} AND pr.turn_seq=${expectedProgress.turn_seq} AND pr.chunk_index=${expectedProgress.chunk_index})`
+          : sql`NOT EXISTS(SELECT 1 FROM sp_session_progress pr WHERE pr.session_pk=${fresh.id} AND pr.turn_seq=${u.startSeq})`;
+      const extraGuard = sql`EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref} AND sx.flushed_seq=${curFlushedSeq}) AND (${ownerActiveGuard}) AND (${lg}) AND (${progressGuard})`;
       const retained = await memories.retain(
         p,
         {
@@ -846,43 +869,53 @@ async function flushSession(
           forceOwnerRef: fresh.owner_ref,
           requireScopeMatch: true,
           actorIndependentKey: true,
+          extraGuard,
+          afterReceipt: (_fresh, existing) =>
+            u.isPartialTurn
+              ? [
+                  put(
+                    "session.progress_set",
+                    sql`INSERT INTO sp_session_progress(session_pk,turn_seq,chunk_index) SELECT ${fresh.id},${u.startSeq},${u.chunkIdx + 1} WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE ${existing}) AND (${extraGuard}) ON CONFLICT(session_pk) DO UPDATE SET turn_seq=excluded.turn_seq,chunk_index=excluded.chunk_index`,
+                  ),
+                ]
+              : [
+                  put(
+                    "session.flushed",
+                    sql`UPDATE sp_sessions SET flushed_seq=${nextFlushedSeq},pending_turn_ends=iif(${nextFlushedSeq}<last_seq,pending_turn_ends,0),flush_batch=${nextBatch} WHERE id=${fresh.id} AND scope_key=${fresh.scope_key} AND is_internal=${fresh.is_internal} AND owner_ref IS ${fresh.owner_ref} AND flushed_seq=${curFlushedSeq} AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${existing}) AND (${ownerActiveGuard}) AND (${lg}) AND (${progressGuard})`,
+                  ),
+                  put(
+                    "session.progress_clear",
+                    sql`DELETE FROM sp_session_progress WHERE session_pk=${fresh.id} AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq>=${nextFlushedSeq}) AND (${active})`,
+                  ),
+                  ...(fresh.drop_saved_turns
+                    ? [
+                        put(
+                          "session.drop",
+                          sql`DELETE FROM sp_session_turns WHERE session_pk=${fresh.id} AND seq<=min(${nextFlushedSeq},(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id})) AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${existing}) AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq>=${nextFlushedSeq}) AND (${active}) RETURNING id`,
+                        ),
+                      ]
+                    : []),
+                ],
+          onAfterResults: (afterRes) => {
+            if (!u.isPartialTurn) {
+              const dropped = fresh.drop_saved_turns ? afterRes[2] : undefined;
+              result.droppedTurns += dropped?.rows.length ?? 0;
+            }
+          },
         },
       );
       result.retained += retained.created;
       chunksDone++;
       result.chunks = chunksDone;
       if (u.isPartialTurn) {
-        await fd.db.batch([
-          put(
-            "session.progress_set",
-            sql`INSERT INTO sp_session_progress(session_pk,turn_seq,chunk_index) VALUES(${fresh.id},${u.startSeq},${u.chunkIdx + 1}) ON CONFLICT(session_pk) DO UPDATE SET turn_seq=excluded.turn_seq,chunk_index=excluded.chunk_index`,
-          ),
-        ]);
+        expectedProgress = {
+          turn_seq: u.startSeq,
+          chunk_index: u.chunkIdx + 1,
+        };
       } else {
-        const nextFlushedSeq = isLastOfBatch ? upto : u.endSeq;
-        const persistStmts = [
-          put(
-            "session.flushed",
-            sql`UPDATE sp_sessions SET flushed_seq=${nextFlushedSeq},pending_turn_ends=iif(${nextFlushedSeq}<last_seq,pending_turn_ends,0),flush_batch=${nextBatch} WHERE id=${fresh.id} AND flushed_seq=${curFlushedSeq}`,
-          ),
-          put(
-            "session.progress_clear",
-            sql`DELETE FROM sp_session_progress WHERE session_pk=${fresh.id}`,
-          ),
-          ...(fresh.drop_saved_turns
-            ? [
-                put(
-                  "session.drop",
-                  sql`DELETE FROM sp_session_turns WHERE session_pk=${fresh.id} AND seq<=min(${nextFlushedSeq},(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id})) RETURNING id`,
-                ),
-              ]
-            : []),
-        ];
-        const res = await fd.db.batch(persistStmts);
-        const dropped = fresh.drop_saved_turns ? res[2] : undefined;
         curFlushedSeq = nextFlushedSeq;
         result.flushedSeq = curFlushedSeq;
-        result.droppedTurns += dropped?.rows.length ?? 0;
+        expectedProgress = undefined;
       }
       if (meta) meta.worked = true;
     }
@@ -1283,7 +1316,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         !!req &&
           typeof req.query === "string" &&
           !!req.query.trim() &&
-          new TextEncoder().encode(req.query).length <= 1024 &&
+          req.query.length <= 1024 &&
           (req.sessionId === undefined || validId(req.sessionId)) &&
           (req.role === undefined || ROLES.includes(req.role)) &&
           (req.contextTurns === undefined || Number.isFinite(req.contextTurns)),
