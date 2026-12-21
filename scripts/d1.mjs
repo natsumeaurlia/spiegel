@@ -110,6 +110,8 @@ try {
       "stats.store": "SEARCH m USING",
       "stats.backfill": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.frame": "SEARCH s USING INTEGER PRIMARY KEY",
+      "recall.drilldown": "SEARCH s USING INTEGER PRIMARY KEY",
+      "recall.profile_cards": "SEARCH ",
     };
     const checked = new Set();
     for (const [sql, { name }] of JSON.parse(

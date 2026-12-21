@@ -17,6 +17,7 @@ import {
   type PrincipalClaim,
   type SpiegelRpcStub,
   type RetainInput,
+  type RetainResult,
   type RecallRequest,
   type BriefRequest,
   type SourceChange,
@@ -124,6 +125,66 @@ const type = (c: C) =>
 const lines = (c: C) =>
   c.req.path === "/api/import" &&
   ["application/x-ndjson", "application/jsonl"].includes(type(c));
+/** The one route that takes images, as JSON or as a form, under its own size limit. */
+const uploading = (c: C) =>
+  c.req.path === "/api/retain/media" && c.req.method === "POST";
+const limit = (maxSize: number) =>
+  bodyLimit({
+    maxSize,
+    onError: () => {
+      throw Error("TOO_LARGE");
+    },
+  });
+function parse(text: string) {
+  let body;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw Error("INVALID_INPUT");
+  }
+  check(body && typeof body === "object");
+  valid(body);
+  return body;
+}
+function base64(bytes: Uint8Array) {
+  let s = "";
+  for (let i = 0; i < bytes.length; i += 32768)
+    s += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(s);
+}
+const rasters = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+/** A form carries a `payload` JSON field and up to four `image` or `file` parts, each a raster of at most 5 MB. */
+async function upload(c: C) {
+  if (type(c) !== "multipart/form-data") return parse(await c.req.text());
+  let form: FormData;
+  try {
+    form = await c.req.raw.formData();
+  } catch {
+    throw Error("INVALID_INPUT");
+  }
+  const payload = form.get("payload"),
+    files = [...form.getAll("image"), ...form.getAll("file")];
+  check(
+    (payload === null || typeof payload === "string") &&
+      files.length <= 4 &&
+      files.every(
+        (f) =>
+          typeof f !== "string" &&
+          rasters.includes(f.type) &&
+          f.size > 0 &&
+          f.size <= 5242880,
+      ),
+  );
+  const body = payload ? parse(payload) : {};
+  check(body.media === undefined || Array.isArray(body.media));
+  const media = await Promise.all(
+    (files as File[]).map(async (f) => ({
+      dataBase64: base64(new Uint8Array(await f.arrayBuffer())),
+      mimeType: f.type,
+    })),
+  );
+  return { ...body, media: [...(body.media ?? []), ...media] };
+}
 const bodied = (c: C) =>
   !["GET", "HEAD", "DELETE"].includes(c.req.method) && !!c.req.raw.body;
 const bearer = (c: C) =>
@@ -181,33 +242,34 @@ app.use(async (c, next) => {
   c.set("externalRerank", externalRerank);
   c.set("models", models);
   if (bodied(c))
-    check(type(c) === "application/json" || lines(c), "UNSUPPORTED");
+    check(
+      type(c) === "application/json" ||
+        lines(c) ||
+        (uploading(c) && type(c) === "multipart/form-data"),
+      "UNSUPPORTED",
+    );
   await next();
   c.header("Cache-Control", "no-store");
 });
+const small = limit(262144);
 app.use(
-  bodyLimit({
-    maxSize: 262144,
-    onError: () => {
-      throw Error("TOO_LARGE");
-    },
-  }),
+  // An upload is read by its route, after the token and grant checks.
+  (c, next) => (uploading(c) ? next() : small(c, next)),
   async (c, next) => {
     let body = {};
-    if (bodied(c)) {
+    if (bodied(c) && !uploading(c)) {
       const text = await c.req.text();
-      try {
-        body = lines(c)
-          ? text
-              .split(/\r?\n/)
-              .filter((s) => s.trim())
-              .map((s) => JSON.parse(s))
-          : JSON.parse(text);
-      } catch {
-        throw Error("INVALID_INPUT");
-      }
-      check(body && typeof body === "object");
-      valid(body);
+      if (lines(c)) {
+        try {
+          body = text
+            .split(/\r?\n/)
+            .filter((s) => s.trim())
+            .map((s) => JSON.parse(s));
+        } catch {
+          throw Error("INVALID_INPUT");
+        }
+        valid(body);
+      } else body = parse(text);
     }
     c.set("body", body);
     c.set(
@@ -268,6 +330,8 @@ app.post("/mcp", (c) => {
 for (const path of [
   "/api/memories/:id",
   "/api/memories/:id/revisions",
+  "/api/memories/:id/media",
+  "/api/media/:id",
   "/api/edges/:id/decision",
   "/api/proposals/:id/decision",
   "/api/skills/:id",
@@ -285,6 +349,7 @@ app.use(async (c, next) => {
     [
       "/api/brief",
       "/api/recall",
+      "/api/reflect",
       "/api/usage",
       "/api/decide",
       "/api/audit-trajectory",
@@ -294,22 +359,45 @@ app.use(async (c, next) => {
   check(c.req.method !== "HEAD", "NOT_FOUND");
   await next();
 });
-app.post("/api/retain", async (c) => {
-  const result = await c.var.api.retain(c.var.p, c.var.body);
-  // retain() stored the held candidate, so the caller gets its ID to review or forget it.
-  if (result.privacy_state === "held" && !c.var.body.confirmPrivacy)
-    return c.json(
-      {
-        error: { code: "PRIVACY_HOLD", message: "PRIVACY_HOLD" },
-        memory: result,
-      },
-      409,
-    );
-  return c.json(result);
+// retain() stored the held candidate, so the caller gets its ID to review or forget it.
+const held = (c: C, result: RetainResult, b: RetainInput) =>
+  result.privacy_state === "held" && !b.confirmPrivacy
+    ? c.json(
+        {
+          error: { code: "PRIVACY_HOLD", message: "PRIVACY_HOLD" },
+          memory: result,
+        },
+        409,
+      )
+    : c.json(result);
+app.post("/api/retain", async (c) =>
+  held(c, await c.var.api.retain(c.var.p, c.var.body), c.var.body),
+);
+app.post("/api/retain/media", limit(8 * 1024 * 1024), async (c) => {
+  const b = await upload(c);
+  return held(c, await c.var.api.media.retainWithMedia(c.var.p, b), b);
+});
+app.get(
+  "/api/memories/:id/media",
+  json((api, p, _, c) => api.media.list(p, c.var.id)),
+);
+app.get("/api/media/:id", async (c) => {
+  const r = await c.var.api.media.getBytes(c.var.p, c.var.id);
+  check(r, "NOT_FOUND");
+  return c.body(new Uint8Array(r.data), 200, {
+    "Content-Type": r.mimeType,
+    "Content-Security-Policy": "sandbox",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+  });
 });
 app.post(
   "/api/recall",
   json((api, p, b) => api.recall(p, b)),
+);
+app.post(
+  "/api/reflect",
+  json((api, p, b) => api.reflect(p, b)),
 );
 app.post(
   "/api/brief",

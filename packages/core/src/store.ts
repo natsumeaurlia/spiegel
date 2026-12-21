@@ -532,7 +532,7 @@ export function store(d: SpiegelDeps) {
       );
     }
     const closing = ss.length;
-    if (status === "approved" && state !== "held")
+    if (status === "approved" && state !== "held") {
       ss.push(
         ...successor(d, p, fresh, i.supersedes ?? [], time),
         ...indexStatements(
@@ -545,6 +545,19 @@ export function store(d: SpiegelDeps) {
         ),
         enqueue(fresh),
       );
+      if (!derived && origin !== "ai" && i.extractFacts !== false) {
+        if (i.extractFacts === true || d.config?.extract?.enabled)
+          ss.push(enqueue(fresh, "extract_facts"));
+        else
+          ss.push(
+            put(
+              "queue.extract_facts",
+              sql`INSERT INTO sp_queue(task,target_type,target_id,generation)
+ SELECT 'extract_facts','memory',m.id,m.scope_generation FROM sp_memories m WHERE ${fresh} AND m.status='approved' AND ${clean} AND EXISTS(SELECT 1 FROM sp_settings WHERE consent_at IS NOT NULL AND enabled=1 AND json_extract(config_json,'$.extract.enabled')=1) ON CONFLICT(task,target_type,target_id) DO UPDATE SET state='pending',generation=excluded.generation,attempts=0,run_after=0`,
+            ),
+          );
+      }
+    }
     ss.push(
       put(
         "memory.finish",

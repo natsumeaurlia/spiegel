@@ -28,16 +28,18 @@ CREATE INDEX IF NOT EXISTS idx_sp_media_assets_scope ON sp_media_assets(scope_ke
 
 -- Reuse target='blob' with media/ prefix so existing queue cleanup deletes R2 bytes directly.
 CREATE TRIGGER IF NOT EXISTS sp_media_assets_cleanup AFTER DELETE ON sp_media_assets
+WHEN OLD.status = 'synced'
 BEGIN
   INSERT OR IGNORE INTO sp_external_deletes (target, ref, part, run_after)
     VALUES ('blob', OLD.r2_key, OLD.scope_key, 0);
 END;
 
 CREATE TRIGGER IF NOT EXISTS sp_media_assets_stale
-AFTER UPDATE OF status, privacy_state, scope_key ON sp_memories
+AFTER UPDATE OF status, privacy_state, scope_key, scope_generation ON sp_memories
 WHEN (OLD.status = 'approved' AND NEW.status <> 'approved')
   OR NEW.privacy_state NOT IN ('clean','redacted')
   OR NEW.scope_key <> OLD.scope_key
+  OR NEW.scope_generation <> OLD.scope_generation
 BEGIN
   INSERT OR IGNORE INTO sp_external_deletes (target, ref, part, run_after)
     SELECT 'blob', a.r2_key, a.scope_key, 0

@@ -7,6 +7,8 @@ import type {
   ReviewQueue,
   SkillView,
   RecallResult,
+  ReflectResult,
+  MediaAssetView,
   Settings,
   Health,
   RevisionView,
@@ -34,10 +36,14 @@ async function api<T>(
   body?: unknown,
   method = body ? "POST" : "GET",
 ): Promise<T> {
+  // A form sets its own multipart boundary.
+  const form = body instanceof FormData;
   const r = await fetch("/api/" + path, {
     method,
-    headers: { "Content-Type": "application/json", "X-Spiegel": "1" },
-    body: body ? JSON.stringify(body) : undefined,
+    headers: form
+      ? { "X-Spiegel": "1" }
+      : { "Content-Type": "application/json", "X-Spiegel": "1" },
+    body: form ? body : body ? JSON.stringify(body) : undefined,
   });
   if (!r.ok) {
     const err = (await r.json()) as { error?: { code: string } };
@@ -109,6 +115,28 @@ const Details = ({ m }: { m: MemoryView }) => (
     <Info title="Sources and versions" v={m.sources} />
   </>
 );
+/** Attached images. Caption and OCR text render as plain text; only stored bytes get a thumbnail. */
+const Media = ({ list }: { list: MediaAssetView[] }) =>
+  list.length ? (
+    <div class="row">
+      {list.map((a) => (
+        <figure>
+          {a.status === "synced" ? (
+            <img
+              src={"/api/media/" + a.id}
+              alt={a.caption || "Attached image"}
+              width={160}
+              loading="lazy"
+            />
+          ) : (
+            <small>Image not stored · {a.status}</small>
+          )}
+          {a.caption && <figcaption>{a.caption}</figcaption>}
+          {a.ocr_text && <p class="body">{a.ocr_text}</p>}
+        </figure>
+      ))}
+    </div>
+  ) : null;
 function Form(props: {
   label: string;
   submit: (v: Record<string, string>) => Promise<unknown>;
@@ -323,7 +351,61 @@ function Workspace(props: {
     </Shell>
   );
 }
-function Mirror({ scope }: Props) {
+const rasters = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+function Retain({ scope, reload }: Props) {
+  const files = useRef<HTMLInputElement>(null);
+  return (
+    <article>
+      <h3>Retain a memory</h3>
+      <Form
+        label="Retain"
+        submit={async (v) => {
+          const list = [...(files.current?.files ?? [])];
+          if (
+            list.length > 4 ||
+            list.some((f) => !rasters.includes(f.type) || f.size > 5242880)
+          )
+            throw Error(
+              "Attach up to four PNG, JPEG, WebP or GIF images of at most 5 MB",
+            );
+          const input = {
+            scope: v.scope,
+            title: v.title || undefined,
+            body: v.body,
+          };
+          if (!list.length) await api("retain", input);
+          else {
+            const form = new FormData();
+            form.set("payload", JSON.stringify(input));
+            for (const f of list) form.append("image", f);
+            await api("retain/media", form);
+          }
+          reload();
+        }}
+      >
+        <div class="row">
+          <label>
+            Scope
+            <input name="scope" required defaultValue={scope || "space"} />
+          </label>
+          <label>
+            Title
+            <input name="title" maxLength={1024} />
+          </label>
+        </div>
+        <label>
+          Body
+          <textarea name="body" rows={3} maxLength={20000} />
+        </label>
+        <label>
+          Images
+          <input ref={files} type="file" accept={rasters.join(",")} multiple />
+        </label>
+      </Form>
+    </article>
+  );
+}
+function Mirror({ scope, reload }: Props) {
   const graph = useLoad(() =>
     api<GraphView>("graph" + suffix(scope) + (scope ? "&" : "?") + "limit=400"),
   );
@@ -384,7 +466,10 @@ function Mirror({ scope }: Props) {
           ) : (
             <>
               <Empty title="No memories yet" />
-              <p>Use the CLI or the API to retain your first memory.</p>
+              <p>
+                Use the form below, the CLI or the API to retain your first
+                memory.
+              </p>
             </>
           )}
           <div class="footer">
@@ -444,6 +529,7 @@ function Mirror({ scope }: Props) {
         Drag or use arrows to rotate. Shift-drag to pan. Zoom with the wheel,
         pinch or + / −. Select with [ and ]. Reset with 0 and clear with Esc.
       </p>
+      <Retain scope={scope} reload={reload} />
     </>
   );
 }
@@ -459,6 +545,7 @@ function Picked(props: {
       ? Promise.all([
           api<MemoryView>(path),
           api<RevisionView[]>(path + "/revisions"),
+          api<MediaAssetView[]>(path + "/media"),
         ])
       : undefined,
   );
@@ -468,6 +555,7 @@ function Picked(props: {
         {memory ? (
           <>
             <Details m={memory[0]} />
+            <Media list={memory[2]} />
             <Info title="Revision history" v={memory[1]} />
           </>
         ) : (
@@ -496,7 +584,7 @@ function Picked(props: {
   );
 }
 function Recall({ scope }: Props) {
-  const [result, setResult] = useState<RecallResult>();
+  const [result, setResult] = useState<RecallResult | ReflectResult>();
   return (
     <>
       <article>
@@ -504,27 +592,32 @@ function Recall({ scope }: Props) {
           label="Run recall"
           submit={async (v) => {
             const tags = (k: string) => list(v[k], ",");
-            const filter = {
-              all: tags("all"),
-              none: tags("none"),
-              any: v.any ? [tags("any")] : [],
-              narrow_any: v.narrow_any
-                ? [{ tags: tags("narrow_any"), resolve: "fuzzy" }]
-                : [],
+            const request = {
+              query: v.query,
+              referenceTime: v.ref ? new Date(v.ref).getTime() : undefined,
+              timeZone: v.tz,
+              scope: scope ? [scope] : undefined,
+              filter: {
+                all: tags("all"),
+                none: tags("none"),
+                any: v.any ? [tags("any")] : [],
+                narrow_any: v.narrow_any
+                  ? [{ tags: tags("narrow_any"), resolve: "fuzzy" }]
+                  : [],
+              },
+              includeProfile: !!v.profile || undefined,
             };
             setResult(
-              await api<RecallResult>("recall", {
-                query: v.query,
-                referenceTime: v.ref ? new Date(v.ref).getTime() : undefined,
-                timeZone: v.tz,
-                scope: scope ? [scope] : undefined,
-                filter,
-                focus: v.focus,
-                rerank: v.rerank || undefined,
-                fill: !!v.fill || undefined,
-                frame: !!v.frame || undefined,
-                explain: true,
-              }),
+              v.reflect
+                ? await api<ReflectResult>("reflect", request)
+                : await api<RecallResult>("recall", {
+                    ...request,
+                    focus: v.focus,
+                    rerank: v.rerank || undefined,
+                    fill: !!v.fill || undefined,
+                    frame: !!v.frame || undefined,
+                    explain: true,
+                  }),
             );
           }}
         >
@@ -566,6 +659,12 @@ function Recall({ scope }: Props) {
             <label>
               <input type="checkbox" name="frame" /> Adjacent frames
             </label>
+            <label>
+              <input type="checkbox" name="reflect" /> Reflect (2-step)
+            </label>
+            <label>
+              <input type="checkbox" name="profile" /> Include profile
+            </label>
           </div>
           <details>
             <summary>Tag filters</summary>
@@ -581,8 +680,56 @@ function Recall({ scope }: Props) {
         </Form>
       </article>
       <div id="response" aria-live="polite">
-        {result && <Answer r={result} />}
+        {result &&
+          ("subqueries" in result ? (
+            <Reflection r={result} />
+          ) : (
+            <Answer r={result} />
+          ))}
       </div>
+    </>
+  );
+}
+function Reflection({ r }: { r: ReflectResult }) {
+  return (
+    <>
+      <article>
+        <small>
+          reflect · {r.match_confidence}
+          {r.degraded.reflect ? " · degraded" : ""}
+        </small>
+        <h3>
+          {r.abstained
+            ? "Abstained · " + r.abstained
+            : r.memories.length + " matches"}
+        </h3>
+        {r.synthesis && <p class="body">{r.synthesis}</p>}
+        <dl>
+          <dt>Subqueries</dt>
+          <dd>{r.subqueries.join(" · ") || "None"}</dd>
+          <dt>Missing aspects</dt>
+          <dd>{r.missing_aspects.join(" · ") || "None"}</dd>
+        </dl>
+        <Info title="Fallbacks" v={r.degraded} />
+      </article>
+      {r.memories.map((m) => (
+        <article>
+          <Memory m={m} />
+          <strong>
+            {m.evidence} · {m.score.toFixed(4)}
+          </strong>
+        </article>
+      ))}
+      {!!r.context?.length && (
+        <>
+          <h3>Context (ungrounded)</h3>
+          {r.context.map((m) => (
+            <article>
+              <Memory m={m} />
+            </article>
+          ))}
+        </>
+      )}
     </>
   );
 }

@@ -52,6 +52,7 @@ import { decisions } from "./decisions";
 import { settings } from "./settings";
 import { recall } from "./recall/pipeline";
 import { reflect } from "./recall/reflect";
+import { media } from "./media";
 export function skills(d: SpiegelDeps): SkillsApi {
   const db = d.db;
   async function list(
@@ -684,14 +685,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     },
     brief: (p, r) => brief(d, narrowed(p, r.audience), r),
     reflect: (p, r) => reflect(d, narrowed(p, r.audience), r),
-    media: {
-      retainWithMedia: async () => {
-        throw Error("UNSUPPORTED");
-      },
-      list: async () => [],
-      getAsset: async () => null,
-      getBytes: async () => null,
-    },
+    media: media(d),
     graph: (p, r) => graph(d, p, r),
     review: (p, r) => review(d, p, r),
     decideEdge: (p, id, a) => decideEdge(d, p, id, a),

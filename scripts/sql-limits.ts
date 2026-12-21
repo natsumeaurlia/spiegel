@@ -106,6 +106,8 @@ try {
           "stats.store",
           "stats.backfill",
           "recall.frame",
+          "recall.drilldown",
+          "recall.profile_cards",
         ].includes(x.name),
       ),
     ),
