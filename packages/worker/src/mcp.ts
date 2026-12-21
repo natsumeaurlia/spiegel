@@ -4,8 +4,11 @@ import {
   boundary,
   quote,
   can,
+  type DistillRequest,
   type MemoryKind,
   type Principal,
+  type RetainInput,
+  type SessionAppendRequest,
   type Spiegel,
 } from "@natsumeaurlia/spiegel-core";
 export const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -91,6 +94,29 @@ const sessionConfig = z.looseObject({
   metadata: z.looseObject({}).optional(),
 });
 type ToolContext = { autoApprove: () => Promise<boolean> };
+function pickSource(
+  s:
+    | {
+        ref: string;
+        seq?: number;
+        type?: string;
+        version?: string;
+        visibilityKey?: string | null;
+      }
+    | undefined,
+  includeSeq: boolean,
+) {
+  if (!s) return undefined;
+  return {
+    ref: s.ref,
+    ...(includeSeq && s.seq !== undefined ? { seq: s.seq } : {}),
+    ...(s.type !== undefined ? { type: s.type } : {}),
+    ...(s.version !== undefined ? { version: s.version } : {}),
+    ...(s.visibilityKey !== undefined
+      ? { visibilityKey: s.visibilityKey }
+      : {}),
+  };
+}
 // One schema per tool: tools/list publishes it and tools/call parses with it.
 const tool = <S extends z.ZodType>(
   input: S,
@@ -173,12 +199,26 @@ const tools = {
         })
         .optional(),
     }),
-    // Unattended MCP writes wait for review unless the owner enabled auto_approve_agent_writes.
-    async (api, p, a, ctx) =>
-      api.retain(
-        p,
-        (await ctx.autoApprove()) ? a : { ...a, status: "proposed" },
-      ),
+    // Unattended MCP writes copy only published fields and wait for review unless auto_approve_agent_writes is enabled.
+    async (api, p, a, ctx) => {
+      const auto = await ctx.autoApprove();
+      const input: RetainInput = {
+        scope: a.scope,
+        body: a.body,
+        ...(a.title !== undefined ? { title: a.title } : {}),
+        ...(a.kind !== undefined ? { kind: a.kind } : {}),
+        ...(a.tags !== undefined ? { tags: a.tags } : {}),
+        ...(a.canonicalName !== undefined
+          ? { canonicalName: a.canonicalName }
+          : {}),
+        ...(a.aliases !== undefined ? { aliases: a.aliases } : {}),
+        ...(a.source !== undefined
+          ? { source: pickSource(a.source, true) }
+          : {}),
+        ...(!auto || a.status === "proposed" ? { status: "proposed" } : {}),
+      };
+      return api.retain(p, input);
+    },
     "write",
   ),
   brief: tool(
@@ -238,7 +278,22 @@ const tools = {
         })
         .optional(),
     }),
-    (api, p, a) => api.decisions.distill(p, a),
+    (api, p, a) => {
+      const transcript =
+        typeof a.transcript === "string"
+          ? a.transcript
+          : a.transcript.map((t) => ({ role: t.role, content: t.content }));
+      const input: DistillRequest = {
+        scope: a.scope,
+        transcript,
+        ...(a.maxWindows !== undefined ? { maxWindows: a.maxWindows } : {}),
+        ...(a.propose !== undefined ? { propose: a.propose } : {}),
+        ...(a.source !== undefined
+          ? { source: pickSource(a.source, false) }
+          : {}),
+      };
+      return api.decisions.distill(p, input);
+    },
     "write",
   ),
   list_sessions: tool(
@@ -279,28 +334,80 @@ const tools = {
       turnEnd: z.boolean().optional(),
       session: sessionConfig.optional(),
     }),
-    // Unattended MCP session auto-flushes wait for review unless the owner enabled auto_approve_agent_writes.
-    async (api, p, a, ctx) =>
-      api.sessions.append(
-        p,
-        (await ctx.autoApprove()) ? a : { ...a, status: "proposed" },
-      ),
+    // Unattended MCP session auto-flushes copy only published fields and wait for review unless auto_approve_agent_writes is enabled.
+    async (api, p, a, ctx) => {
+      const auto = await ctx.autoApprove();
+      const messages = a.messages.map((m) => ({
+        id: m.id,
+        role: m.role,
+        ...(m.content !== undefined ? { content: m.content } : {}),
+        ...(m.toolCalls !== undefined
+          ? {
+              toolCalls: m.toolCalls.map((tc) => ({
+                ...(tc.id !== undefined ? { id: tc.id } : {}),
+                name: tc.name,
+                ...(tc.arguments !== undefined
+                  ? { arguments: tc.arguments }
+                  : {}),
+              })),
+            }
+          : {}),
+        ...(m.toolCallId !== undefined ? { toolCallId: m.toolCallId } : {}),
+        ...(m.toolName !== undefined ? { toolName: m.toolName } : {}),
+        ...(m.toolOutput !== undefined ? { toolOutput: m.toolOutput } : {}),
+        ...(m.createdAt !== undefined ? { createdAt: m.createdAt } : {}),
+      }));
+      const session = a.session
+        ? {
+            ...(a.session.document !== undefined
+              ? { document: a.session.document }
+              : {}),
+            ...(a.session.indexToolOutput !== undefined
+              ? { indexToolOutput: a.session.indexToolOutput }
+              : {}),
+            ...(a.session.dropSavedTurns !== undefined
+              ? { dropSavedTurns: a.session.dropSavedTurns }
+              : {}),
+            ...(a.session.retentionDays !== undefined
+              ? { retentionDays: a.session.retentionDays }
+              : {}),
+            ...(a.session.chunking !== undefined
+              ? { chunking: a.session.chunking }
+              : {}),
+            ...(a.session.title !== undefined
+              ? { title: a.session.title }
+              : {}),
+            ...(a.session.metadata !== undefined
+              ? { metadata: a.session.metadata }
+              : {}),
+          }
+        : undefined;
+      const input: SessionAppendRequest = {
+        scope: a.scope,
+        sessionId: a.sessionId,
+        messages,
+        ...(a.turnEnd !== undefined ? { turnEnd: a.turnEnd } : {}),
+        ...(session !== undefined ? { session } : {}),
+        ...(!auto || a.status === "proposed" ? { status: "proposed" } : {}),
+      };
+      return api.sessions.append(p, input);
+    },
     "write",
   ),
 };
 const about: Partial<Record<keyof typeof tools, string>> = {
   recall:
-    "recall in authorized scopes (optional fill adds ungrounded context, frame attaches adjacent chunks)",
+    "recall in authorized scopes (optional fill adds ungrounded context, frame attaches adjacent chunks; query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2)",
   reflect:
-    "two-step recall in authorized scopes: splits the question into subqueries, merges the evidence and lists missing aspects",
+    "two-step recall in authorized scopes: splits the question into subqueries, merges the evidence and lists missing aspects (query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2)",
   audit_trajectory:
     "audit an agent trajectory against recalled memories for grounding, rule violations and prompt injection",
   distill:
-    "scan a session transcript and propose durable long-term memories for human review",
+    "scan a session transcript and extract durable long-term memories (proposed for review by default unless auto_approve_agent_writes is enabled)",
   list_sessions:
     "list conversation sessions in authorized scopes, most recently active first",
   search_sessions:
-    "keyword search over session turns in authorized scopes, with session, role and time filters and neighbouring turns",
+    "keyword search over session turns in authorized scopes, with session, role and time filters and neighbouring turns (query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2)",
   get_session:
     "read a session's turns in order; afterSeq pages forward from a sequence number",
   append_session:

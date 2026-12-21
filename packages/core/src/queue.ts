@@ -376,14 +376,49 @@ export function jobs(d: SpiegelDeps): JobsApi {
         async () => {
           const s = await settings(qd),
             rt = { ...defaults.runtime!, ...s.config.runtime },
+            configuredD1 = rt.d1Budget ?? (rt.preset === "free" ? 44 : 400),
             maxD1 = Math.max(
               12,
-              rt.d1Budget ?? (rt.preset === "free" ? 44 : 400),
+              opts.d1Budget !== undefined
+                ? Math.min(configuredD1, opts.d1Budget)
+                : configuredD1,
             ),
             remaining = () => maxD1 - used,
             time = now(qd),
             end = time + Math.min(opts.budgetMs ?? 20000, 20000),
             limit = bounded(opts.limit, rt.queueLimit, 100);
+          /** Worst-case D1 calls for one sync/ingest item (staging, reserve, commit, cancel, kNN, vector.skip/parent, reindex). */
+          const syncCost = (m: Row, task: string) => {
+            const v = s.config.vector;
+            const prefix =
+              (task === "ingest" ? (qd.generator ? 3 : 2) : 0) +
+              (termsCache ? 0 : 1) +
+              (m.origin === "ai" ? 1 : 0);
+            const blobOn = !!(qd.blobs && s.blob_enabled);
+            const dropOn = !!(
+              v?.skipExtractedParent ||
+              (v?.purgeInactive &&
+                ["superseded", "historical"].includes(m.lifecycle))
+            );
+            const vecOn = !!(
+              qd.embedder &&
+              qd.vectors &&
+              s.ai_enabled &&
+              s.vector_enabled
+            );
+            const amOn = !!(qd.agentMemory && s.agent_memory_enabled);
+            const blobHappy = blobOn ? 2 : 0;
+            const dropCost = dropOn ? 1 : 0;
+            const vecHappy = vecOn
+              ? 3 +
+                (s.config.knn?.enabled !== false ? 1 : 0) +
+                (m.origin === "ai" && v?.skipExtractedParent ? 1 : 0)
+              : 0;
+            const blobAbort = blobOn ? 3 : 0;
+            const vecAbort = blobHappy + dropCost + (vecOn ? 4 : 0);
+            const fullPath = blobHappy + dropCost + vecHappy + (amOn ? 4 : 0);
+            return prefix + Math.max(blobAbort, vecAbort, fullPath);
+          };
           let done = 0,
             failed = 0;
           if (opts.retryExhausted)
@@ -525,9 +560,12 @@ export function jobs(d: SpiegelDeps): JobsApi {
                 shouldExtractFacts(m.body, m.title, rowContextHeader(m)),
               );
               if (needsModel && calls >= rt.extractLimit) continue;
-              if (remaining() < 12) break;
+              if (remaining() < 14) break;
               if (needsModel) calls++;
-            } else if (items[0] && remaining() < 10) {
+            } else if (
+              items[0] &&
+              remaining() < syncCost(items[0], x.task) + 4
+            ) {
               break;
             }
             const guard = (y: Pending) =>
@@ -536,7 +574,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
               if (x.task === "extract_facts") {
                 const r = await extractAtomicFactsBatch(qd, items, s, {
                   remaining,
-                  minRemaining: 5,
+                  minRemaining: 7,
                 });
                 if (r.deferred) {
                   deferred = true;

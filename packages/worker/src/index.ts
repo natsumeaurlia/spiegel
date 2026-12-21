@@ -43,20 +43,53 @@ import {
 } from "./auth";
 import { mcp, versions } from "./mcp";
 const schemas = new WeakMap<Env["DB"], Promise<void>>();
-async function open(e: Env) {
+async function open(e: Env, key: Env["DB"] = e.DB) {
   const ctx = service(e);
-  let init = schemas.get(e.DB);
+  let init = schemas.get(key);
   if (!init) {
     init = ensureSchema(ctx.db);
-    schemas.set(e.DB, init);
+    schemas.set(key, init);
   }
   try {
     await init;
   } catch (error) {
-    schemas.delete(e.DB);
+    schemas.delete(key);
     throw error;
   }
   return ctx;
+}
+function countD1(rawDb: Env["DB"]) {
+  let calls = 0;
+  const native = new WeakMap<object, ReturnType<Env["DB"]["prepare"]>>();
+  const wrapPrepared = (
+    p: ReturnType<Env["DB"]["prepare"]>,
+  ): ReturnType<Env["DB"]["prepare"]> => {
+    const wrapped: ReturnType<Env["DB"]["prepare"]> = {
+      bind(...v) {
+        return wrapPrepared(p.bind(...v));
+      },
+      all() {
+        calls++;
+        return p.all();
+      },
+      run() {
+        calls++;
+        return p.run();
+      },
+    };
+    native.set(wrapped, p);
+    return wrapped;
+  };
+  const db: Env["DB"] = {
+    prepare(s) {
+      return wrapPrepared(rawDb.prepare(s));
+    },
+    batch(ss) {
+      if (ss.length) calls++;
+      return rawDb.batch(ss.map((s) => native.get(s) ?? s));
+    },
+  };
+  return { db, calls: () => calls };
 }
 type P = Principal & { tokenId: number };
 type App = {
@@ -746,17 +779,26 @@ app.all("*", () => {
   throw Error("NOT_FOUND");
 });
 async function scheduled(controller: { cron: string }, e: Env) {
-  const { api, db } = await open(e);
+  const counted = countD1(e.DB);
+  const { api, db } = await open({ ...e, DB: counted.db }, e.DB);
   if (controller.cron === "0 18 * * *") return void (await api.jobs.nightly());
-  const results = await Promise.allSettled([
-    api.jobs.queue(),
-    write(db, pruneSessions()),
-  ]);
-  const errors = results.flatMap((r, i) =>
-    r.status === "rejected"
-      ? [{ task: i === 0 ? "queue" : "pruneSessions", reason: r.reason }]
-      : [],
-  );
+  const errors: { task: string; reason: unknown }[] = [];
+  try {
+    await write(db, pruneSessions());
+  } catch (reason) {
+    errors.push({ task: "pruneSessions", reason });
+  }
+  const freeBudget =
+    e.SPIEGEL_TIER === "free" ? 46 - counted.calls() : undefined;
+  if (freeBudget === undefined || freeBudget >= 12) {
+    try {
+      await api.jobs.queue(
+        freeBudget !== undefined ? { d1Budget: freeBudget } : undefined,
+      );
+    } catch (reason) {
+      errors.push({ task: "queue", reason });
+    }
+  }
   for (const err of errors)
     console.error("scheduled task failed:", err.task, err.reason);
   if (errors.length) throw errors[0].reason;

@@ -1369,14 +1369,23 @@ function Preferences({ reload }: Props) {
         <Form
           label="Save settings"
           submit={async (v) => {
-            const patch: Record<string, unknown> = {
-              rerank_mode: v.rerank_mode,
-              auto_approve_agent_writes: !!v.auto_approve_agent_writes,
-            };
+            const patch: Record<string, unknown> = {};
             for (const k of flags)
-              patch[k] =
-                k === "consent_at" ? (v[k] ? Date.now() : null) : !!v[k];
-            for (const k of limits) patch[k] = Number(v[k]);
+              if (!!v[k] !== !!s[k])
+                patch[k] =
+                  k === "consent_at" ? (v[k] ? Date.now() : null) : !!v[k];
+            for (const k of limits)
+              if (Number(v[k]) !== s[k]) patch[k] = Number(v[k]);
+            if (v.rerank_mode !== s.rerank_mode)
+              patch.rerank_mode = v.rerank_mode;
+            if (
+              !!v.auto_approve_agent_writes !== !!s.auto_approve_agent_writes
+            ) {
+              patch.auto_approve_agent_writes = !!v.auto_approve_agent_writes;
+              patch.expected_auto_approve_agent_writes =
+                !!s.auto_approve_agent_writes;
+            }
+            if (!Object.keys(patch).length) return;
             await api("settings", patch, "PATCH");
             reload();
           }}

@@ -503,6 +503,14 @@ export async function distill(
     });
     check(decision.allowed, "FORBIDDEN");
   }
+  const susp = await read<{ n: number }>(
+    d.db,
+    stmt(
+      "distill.principal",
+      sql`SELECT 1 n FROM sp_principals WHERE ref=${p.ref} AND state='suspended' LIMIT 1`,
+    ),
+  );
+  check(!susp.length, "FORBIDDEN");
   const text = formatState(req.transcript, MAX_TRANSCRIPT_CHARS);
   const maxWindows = bounded(req.maxWindows, 8, 20);
   const windows = splitSession(text, 1600).map((chunk, index) => ({
@@ -567,6 +575,9 @@ export async function distill(
       skipped_held++;
       continue;
     }
+    const windowInjected =
+      detectInstructionInjection(w.text) ||
+      detectInstructionInjection(scrubbed.text);
     const estTokens = Math.ceil(scrubbed.text.length / 3) + 128;
     if (!(await reserve(d.db, s, now(d), false, estTokens))) {
       degraded = true;
@@ -612,18 +623,24 @@ export async function distill(
       salience: w.salience,
     };
     if (propose) {
-      const saved = await store(d).retain(p, {
-        scope: req.scope,
-        kind: candidate.kind,
-        title: candidate.title,
-        body: candidate.body,
-        status: s.auto_approve_agent_writes ? undefined : "proposed",
-        source: req.source ? { ...req.source, seq: w.index } : undefined,
-      });
+      const autoApproveDistill =
+        !!s.auto_approve_agent_writes && !windowInjected;
+      const saved = await store(d).retain(
+        p,
+        {
+          scope: req.scope,
+          kind: candidate.kind,
+          title: candidate.title,
+          body: candidate.body,
+          status: autoApproveDistill ? undefined : "proposed",
+          source: req.source ? { ...req.source, seq: w.index } : undefined,
+        },
+        { requireAutoApprove: autoApproveDistill },
+      );
       if (saved.memories[0]) {
         candidate.memory_id = saved.memories[0].id;
         candidate.status = saved.memories[0].status;
-        candidate.injection_review = saved.injection_review;
+        candidate.injection_review = saved.injection_review || windowInjected;
         proposed += saved.created;
       }
     }

@@ -98,6 +98,19 @@ test("MCP schemas omit unconstrained object flags and implementation limits", as
   );
   expect(recallTool.description).toContain("fill");
   expect(recallTool.description).toContain("frame");
+  expect(recallTool.description).toContain("UTF-16");
+  const reflectTool = result.tools.find(
+    (t: { name: string }) => t.name === "spiegel_reflect",
+  );
+  expect(reflectTool.description).toContain("UTF-16");
+  const searchSessionsTool = result.tools.find(
+    (t: { name: string }) => t.name === "spiegel_search_sessions",
+  );
+  expect(searchSessionsTool.description).toContain("UTF-16");
+  const distillTool = result.tools.find(
+    (t: { name: string }) => t.name === "spiegel_distill",
+  );
+  expect(distillTool.description).toContain("auto_approve_agent_writes");
 });
 test("MCP accepts boolean or counted fill, strict integer IDs and omits null options", async () => {
   for (const fill of [true, false, 5, 50, null]) {
@@ -578,8 +591,13 @@ test("MCP published schemas match real SQLite-backed core boundaries", async () 
     "あ".repeat(341),
     "あ".repeat(342),
     "あ".repeat(1024),
+    "𠮷".repeat(512),
   ];
-  const rejectedQueries = ["a".repeat(1025), "あ".repeat(1025)];
+  const rejectedQueries = [
+    "a".repeat(1025),
+    "あ".repeat(1025),
+    "𠮷".repeat(513),
+  ];
   for (const toolName of [
     "spiegel_search_sessions",
     "spiegel_recall",
@@ -602,4 +620,93 @@ test("MCP published schemas match real SQLite-backed core boundaries", async () 
       );
     }
   }
+});
+
+test("MCP write tools whitelist published fields and strip undocumented options (AA4)", async () => {
+  const autoCall = (name: string, args: Record<string, unknown>) =>
+    mcp(
+      api,
+      p,
+      {
+        jsonrpc: "2.0",
+        method: "tools/call",
+        params: { name: "spiegel_" + name, arguments: args },
+      },
+      { autoApprove: true },
+    );
+
+  const retText = await text(
+    autoCall("retain", {
+      scope: "s",
+      body: "whitelisted body",
+      title: "t",
+      supersedes: [1, 2],
+      confirmPrivacy: true,
+      extractFacts: true,
+      chunk: "none",
+      status: "approved",
+      source: { ref: "doc-1", seq: 0, extra: "drop" },
+    }),
+  );
+  expect(retText).toContain('"body":"whitelisted body"');
+  expect(retText).toContain('"ref":"doc-1"');
+  expect(retText).not.toMatch(
+    /supersedes|confirmPrivacy|extractFacts|chunk|extra|"status":"approved"/,
+  );
+
+  const retProposed = await text(
+    autoCall("retain", {
+      scope: "s",
+      body: "keep proposed",
+      status: "proposed",
+    }),
+  );
+  expect(retProposed).toContain('"status":"proposed"');
+
+  const appText = await text(
+    autoCall("append_session", {
+      scope: "s",
+      sessionId: "sess-1",
+      messages: [
+        {
+          id: "m1",
+          role: "user",
+          content: "hi",
+          extraMsg: "drop",
+          toolCalls: [{ name: "fn", extraTc: "drop" }],
+        },
+      ],
+      turnEnd: true,
+      session: { document: true, extraSess: "drop" },
+      extraTop: true,
+      status: "approved",
+    }),
+  );
+  expect(appText).toContain('"sessionId":"sess-1"');
+  expect(appText).not.toMatch(
+    /extraMsg|extraTc|extraSess|extraTop|"status":"approved"/,
+  );
+
+  const appProposed = await text(
+    autoCall("append_session", {
+      scope: "s",
+      sessionId: "sess-1",
+      messages: [{ id: "m2", role: "user", content: "hi" }],
+      status: "proposed",
+    }),
+  );
+  expect(appProposed).toContain('"status":"proposed"');
+
+  const distText = await text(
+    autoCall("distill", {
+      scope: "s",
+      transcript: [{ role: "user", content: "decision", extraLine: "drop" }],
+      maxWindows: 2,
+      propose: true,
+      source: { ref: "chat-1", seq: 3, extraSrc: "drop" },
+      extraTop: true,
+    }),
+  );
+  expect(distText).toContain('"ref":"chat-1"');
+  expect(distText).not.toMatch(/extraLine|extraSrc|extraTop|"seq"/);
 });

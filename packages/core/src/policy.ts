@@ -58,6 +58,7 @@ export function keysetPolicy(
           input.status !== "proposed"
             ? "approved"
             : "proposed",
+        autoApproveEligible: p.kind === "agent" && input.status !== "proposed",
         ownerRef: /^(user:|agent:|personal-|bot-)/.test(scope) ? p.ref : null,
       };
     },

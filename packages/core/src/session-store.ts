@@ -506,6 +506,7 @@ function matchExpr(q: string) {
 
 interface FlushTurn extends SessionScanTurn {
   seq: number;
+  forceProposed: boolean;
 }
 interface FlushUnit {
   text: string;
@@ -514,6 +515,7 @@ interface FlushUnit {
   endSeq: number;
   chunkIdx: number;
   isPartialTurn: boolean;
+  forceProposed: boolean;
 }
 
 function sliceLongTurn(t: FlushTurn, max: number): FlushUnit[] {
@@ -533,6 +535,7 @@ function sliceLongTurn(t: FlushTurn, max: number): FlushUnit[] {
     endSeq: t.seq,
     chunkIdx: idx,
     isPartialTurn: idx < parts.length - 1,
+    forceProposed: t.forceProposed,
   }));
 }
 
@@ -551,6 +554,7 @@ function buildFlushUnits(
             end: number;
             startSeq: number;
             endSeq: number;
+            forceProposed: boolean;
           }
         | undefined,
       count = 0,
@@ -564,6 +568,7 @@ function buildFlushUnits(
           endSeq: cur.endSeq,
           chunkIdx: 0,
           isPartialTurn: false,
+          forceProposed: cur.forceProposed,
         });
       cur = undefined;
       count = 0;
@@ -596,11 +601,13 @@ function buildFlushUnits(
           end: t.createdAt,
           startSeq: t.seq,
           endSeq: t.seq,
+          forceProposed: t.forceProposed,
         };
       else {
         cur.text += "\n" + t.text;
         cur.end = t.createdAt;
         cur.endSeq = t.seq;
+        cur.forceProposed ||= t.forceProposed;
       }
       count++;
       for (const w of bodyTokens(body)) seen.add(w);
@@ -610,7 +617,13 @@ function buildFlushUnits(
   }
   const max = 1200;
   let cur:
-    | { text: string; start: number; startSeq: number; endSeq: number }
+    | {
+        text: string;
+        start: number;
+        startSeq: number;
+        endSeq: number;
+        forceProposed: boolean;
+      }
     | undefined;
   const pushCur = () => {
     if (cur?.text.trim())
@@ -621,6 +634,7 @@ function buildFlushUnits(
         endSeq: cur.endSeq,
         chunkIdx: 0,
         isPartialTurn: false,
+        forceProposed: cur.forceProposed,
       });
     cur = undefined;
   };
@@ -636,10 +650,12 @@ function buildFlushUnits(
         start: t.createdAt,
         startSeq: t.seq,
         endSeq: t.seq,
+        forceProposed: t.forceProposed,
       };
     else {
       cur.text += "\n" + t.text;
       cur.endSeq = t.seq;
+      cur.forceProposed ||= t.forceProposed;
     }
   }
   pushCur();
@@ -715,21 +731,26 @@ async function flushSession(
   }
   try {
     const time = now(d);
-    const [reloaded, progressRes, turnsRes, settingsRes] = await fd.db.batch([
-      stmt(
-        "session.reload",
-        sql`SELECT s.*,EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=s.owner_ref AND u.state='suspended') owner_suspended FROM sp_sessions s WHERE s.id=${s.id} LIMIT 1`,
-      ),
-      stmt(
-        "session.progress",
-        sql`SELECT turn_seq,chunk_index FROM sp_session_progress WHERE session_pk=${s.id} LIMIT 1`,
-      ),
-      stmt(
-        "session.unflushed",
-        sql`SELECT seq,role,content,tool_calls_json,created_at FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND t.seq<=(SELECT last_seq FROM sp_sessions WHERE id=${s.id}) AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
-      ),
-      settingsStatement(),
-    ]);
+    const [reloaded, progressRes, progressReviewRes, turnsRes, settingsRes] =
+      await fd.db.batch([
+        stmt(
+          "session.reload",
+          sql`SELECT s.*,EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=s.owner_ref AND u.state='suspended') owner_suspended FROM sp_sessions s WHERE s.id=${s.id} LIMIT 1`,
+        ),
+        stmt(
+          "session.progress",
+          sql`SELECT turn_seq,chunk_index FROM sp_session_progress WHERE session_pk=${s.id} LIMIT 1`,
+        ),
+        stmt(
+          "session.progress_review",
+          sql`SELECT 1 ok FROM sp_session_review WHERE session_pk=${s.id} AND seq=0 LIMIT 1`,
+        ),
+        stmt(
+          "session.unflushed",
+          sql`SELECT seq,role,content,tool_calls_json,created_at,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND t.seq<=(SELECT last_seq FROM sp_sessions WHERE id=${s.id}) AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
+        ),
+        settingsStatement(),
+      ]);
     const fresh = reloaded.rows[0] as
       (SessionRow & { owner_suspended: number }) | undefined;
     if (
@@ -742,7 +763,7 @@ async function flushSession(
     result.flushedSeq = fresh.flushed_seq;
     const progress = progressRes.rows[0] as
       { turn_seq: number; chunk_index: number } | undefined;
-    const rows = turnsRes.rows as TurnRow[];
+    const rows = turnsRes.rows as (TurnRow & { force_proposed: number })[];
     // Held turns and tool results are passed over too, or the session would stay due forever.
     let upto = rows.length < FLUSH_TURNS ? fresh.last_seq : rows.at(-1)!.seq,
       size = 0;
@@ -760,6 +781,7 @@ async function flushSession(
           role: r.role,
           text,
           createdAt: r.created_at,
+          forceProposed: !!r.force_proposed,
         });
     }
     const allUnits = buildFlushUnits(turns, fresh.chunking);
@@ -780,10 +802,6 @@ async function flushSession(
       ? unpack(settingsRes.rows[0] as SettingsRow, fd)
       : undefined;
     const extractFacts = flushSettings?.config.extract?.enabled;
-    const flushStatus: MemoryStatus | undefined =
-      flushSettings?.auto_approve_agent_writes && opts.status !== "proposed"
-        ? undefined
-        : "proposed";
     const memories = store(fd);
     const nextBatch = fresh.flush_batch + 1;
     let curFlushedSeq = fresh.flushed_seq;
@@ -817,6 +835,10 @@ async function flushSession(
               ),
             ]
           : []),
+        put(
+          "session.review_clear",
+          sql`DELETE FROM sp_session_review WHERE session_pk=${fresh.id} AND seq>=0 AND seq<=min(${upto},(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id})) AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq>=${upto}) AND (${active})`,
+        ),
       ];
       const res = await fd.db.batch(batchStmts);
       check(res[0].changes === 1, "FORBIDDEN");
@@ -828,12 +850,23 @@ async function flushSession(
     }
     let expectedProgress:
       { turn_seq: number; chunk_index: number } | undefined = activeProgress;
+    let progressForceProposed = progressReviewRes.rows.length > 0;
     for (let idx = 0; idx < units.length; idx++) {
       if (chunksDone >= maxChunks) break;
       if (d1Budget !== undefined && d1Budget - d1Calls < 6) break;
       const u = units[idx];
       const isLastOfBatch = idx === units.length - 1;
       const nextFlushedSeq = isLastOfBatch ? upto : u.endSeq;
+      const unitForceProposed =
+        opts.status === "proposed" ||
+        u.forceProposed ||
+        (!!expectedProgress &&
+          expectedProgress.turn_seq === u.startSeq &&
+          progressForceProposed);
+      const unitStatus: MemoryStatus | undefined =
+        flushSettings?.auto_approve_agent_writes && !unitForceProposed
+          ? undefined
+          : "proposed";
       const idempotencyKey =
         "session:" +
         fresh.id +
@@ -867,13 +900,14 @@ async function flushSession(
           },
           idempotencyKey,
           mentionedAt: u.start,
-          status: flushStatus,
+          status: unitStatus,
           extractFacts,
         },
         {
           forceInternal: !!fresh.is_internal,
           forceOwnerRef: fresh.owner_ref,
           requireScopeMatch: true,
+          requireAutoApprove: unitStatus === undefined,
           actorIndependentKey: true,
           extraGuard,
           afterReceipt: (_fresh, existing) =>
@@ -883,6 +917,14 @@ async function flushSession(
                     "session.progress_set",
                     sql`INSERT INTO sp_session_progress(session_pk,turn_seq,chunk_index) SELECT ${fresh.id},${u.startSeq},${u.chunkIdx + 1} WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE ${existing}) AND (${extraGuard}) ON CONFLICT(session_pk) DO UPDATE SET turn_seq=excluded.turn_seq,chunk_index=excluded.chunk_index`,
                   ),
+                  ...(unitForceProposed
+                    ? [
+                        put(
+                          "session.progress_review_set",
+                          sql`INSERT OR IGNORE INTO sp_session_review(session_pk,seq) SELECT ${fresh.id},0 WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE ${existing}) AND EXISTS(SELECT 1 FROM sp_session_progress pr WHERE pr.session_pk=${fresh.id} AND pr.turn_seq=${u.startSeq} AND pr.chunk_index=${u.chunkIdx + 1}) AND (${active})`,
+                        ),
+                      ]
+                    : []),
                 ]
               : [
                   put(
@@ -901,6 +943,10 @@ async function flushSession(
                         ),
                       ]
                     : []),
+                  put(
+                    "session.review_clear",
+                    sql`DELETE FROM sp_session_review WHERE session_pk=${fresh.id} AND seq>=0 AND seq<=min(${nextFlushedSeq},(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id})) AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq>=${nextFlushedSeq}) AND (${active})`,
+                  ),
                 ],
           onAfterResults: (afterRes) => {
             if (!u.isPartialTurn) {
@@ -918,10 +964,12 @@ async function flushSession(
           turn_seq: u.startSeq,
           chunk_index: u.chunkIdx + 1,
         };
+        if (unitForceProposed) progressForceProposed = true;
       } else {
         curFlushedSeq = nextFlushedSeq;
         result.flushedSeq = curFlushedSeq;
         expectedProgress = undefined;
+        progressForceProposed = false;
       }
       if (meta) meta.worked = true;
     }
@@ -941,7 +989,7 @@ async function flushSession(
   }
 }
 
-/** Learns from sessions that went quiet. Who appended is not recorded, so the result is only ever proposed. */
+/** Learns from sessions that went quiet. Results stay proposed by default; when auto_approve_agent_writes is enabled, eligible clean flushes without an explicit proposed mark may be approved. */
 export async function flushDueSessions(
   d: SpiegelDeps,
   opts: {
@@ -1206,11 +1254,15 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         retained: 0,
       };
       if (!fresh.length) return result;
+      const prevSeq = s.last_seq;
+      const nextSeq = prevSeq + fresh.length;
+      const callerActive = sql`NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended')`;
+      const turnGuard = sql`s.id=${s.id} AND s.last_seq=${nextSeq} AND s.flushed_seq<${nextSeq} AND ${callerActive}`;
       // Each sequence number is taken from the row this batch just advanced, so concurrent appends never share one.
       const ss = [
         put(
           "session.advance",
-          sql`UPDATE sp_sessions SET last_seq=last_seq+${fresh.length},last_activity_at=${time},pending_turn_ends=pending_turn_ends+${+!!req.turnEnd} WHERE id=${s.id} RETURNING *`,
+          sql`UPDATE sp_sessions SET last_seq=last_seq+${fresh.length},last_activity_at=${time},pending_turn_ends=pending_turn_ends+${+!!req.turnEnd} WHERE id=${s.id} AND last_seq=${prevSeq} AND EXISTS(SELECT 1 FROM sp_sessions s WHERE s.id=${s.id} AND ${access(d, p)}) AND ${callerActive} RETURNING *`,
         ),
       ];
       for (const [i, m] of fresh.entries()) {
@@ -1220,13 +1272,20 @@ export function sessions(d: SpiegelDeps): SessionsApi {
           put(
             "session.turn",
             sql`INSERT INTO sp_session_turns(session_pk,scope_key,seq,client_msg_id,role,content,tool_calls_json,tool_call_id,tool_name,tool_output,privacy_state,turn_end,created_at,expires_at)
- SELECT s.id,s.scope_key,s.last_seq-${back},${m.id},${m.role},${m.content.text},${m.state === "held" ? "[]" : m.calls.text},${m.callId},${m.toolName},${m.output.text},${m.state},${+(!!req.turnEnd && !back)},${created},iif(s.retention_days>0,${created}+s.retention_days*86400000,NULL) FROM sp_sessions s WHERE s.id=${s.id}`,
+ SELECT s.id,s.scope_key,s.last_seq-${back},${m.id},${m.role},${m.content.text},${m.state === "held" ? "[]" : m.calls.text},${m.callId},${m.toolName},${m.output.text},${m.state},${+(!!req.turnEnd && !back)},${created},iif(s.retention_days>0,${created}+s.retention_days*86400000,NULL) FROM sp_sessions s WHERE ${turnGuard}`,
           ),
           put(
             "session.seen_insert",
-            sql`INSERT INTO sp_session_seen(session_pk,client_msg_id,expires_at) SELECT s.id,${m.id},iif(s.retention_days>0,${created}+s.retention_days*86400000,NULL) FROM sp_sessions s WHERE s.id=${s.id}`,
+            sql`INSERT INTO sp_session_seen(session_pk,client_msg_id,expires_at) SELECT s.id,${m.id},iif(s.retention_days>0,${created}+s.retention_days*86400000,NULL) FROM sp_sessions s WHERE ${turnGuard}`,
           ),
         );
+        if (req.status === "proposed")
+          ss.push(
+            put(
+              "session.review_mark",
+              sql`INSERT OR IGNORE INTO sp_session_review(session_pk,seq) SELECT s.id,s.last_seq-${back} FROM sp_sessions s WHERE ${turnGuard}`,
+            ),
+          );
         if (m.state === "held") continue;
         const tool = m.role === "tool";
         const calls = toolCalls(m.calls.text)
@@ -1245,17 +1304,21 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         ss.push(
           put(
             "session.index",
-            sql`INSERT INTO sp_session_turns_fts(rowid,content_tokens,tool_tokens) SELECT t.id,${tokens(tool ? "" : m.content.text)},${tokens([calls, m.toolName ?? "", output].join("\n"))} FROM sp_sessions s CROSS JOIN sp_session_turns t ON t.session_pk=s.id AND t.seq=s.last_seq-${back} WHERE s.id=${s.id}`,
+            sql`INSERT INTO sp_session_turns_fts(rowid,content_tokens,tool_tokens) SELECT t.id,${tokens(tool ? "" : m.content.text)},${tokens([calls, m.toolName ?? "", output].join("\n"))} FROM sp_sessions s CROSS JOIN sp_session_turns t ON t.session_pk=s.id AND t.seq=s.last_seq-${back} WHERE ${turnGuard}`,
           ),
         );
       }
-      let advanced: SessionRow;
+      let advanced: SessionRow | undefined;
       try {
-        advanced = (await db.batch(ss))[0].rows[0] as SessionRow;
+        advanced = (await db.batch(ss))[0].rows[0] as SessionRow | undefined;
       } catch (error) {
         // A concurrent retry stored one of these messages first; reading again turns it into a skip.
         if (attempt < 2 && /UNIQUE/.test(String(error))) continue;
         throw error;
+      }
+      if (!advanced) {
+        if (attempt < 2) continue;
+        throw Error("FORBIDDEN");
       }
       result.lastSeq = advanced.last_seq;
       if (advanced.document_enabled && advanced.pending_turn_ends >= 10)
