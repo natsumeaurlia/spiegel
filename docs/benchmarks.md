@@ -71,4 +71,44 @@ Round 3 final, commit `80308c3`, `--rerank on` with a local `bge-reranker-base` 
 - The benchmark runs with an unlimited search budget. In production each reranked recall reserves the tokens it sends against `search_daily_tokens`, and recall falls back to D1 when the budget is spent.
 - The benchmark embeds with a local `multilingual-e5-base`. The Worker defaults to Workers AI `@cf/google/embeddinggemma-2`, which has not been measured here.
 
+## Comparison with other memory systems
+
+Spiegel currently evaluates retrieval alone on development splits, with no write-time LLM, no answering LLM, and no LLM judge. Hindsight, Supermemory, Honcho, and Mem0 primarily publish end-to-end QA accuracy evaluated with different extraction, answering, and judge models, context budgets, and full datasets. Retrieval-only benchmarks and end-to-end QA benchmarks are kept in separate tables below.
+
+### Same-metric retrieval benchmarks (no answer LLM)
+
+PrecisionMemBench (77 single-turn cases, exact memory set retrieval):
+
+| System                     | Setup                                                       | Correct / 77                             | Mean P / R                                                                             | Source                                                 |
+| -------------------------- | ----------------------------------------------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| Tenure                     | Structured belief-store proxy                               | 77/77 (100.0%)                           | 1.00 / 1.00                                                                            | `arXiv:2605.11325v4` (Tables 1 and 3)                  |
+| Hindsight 0.10.0           | Extraction LLM + server-side `tag_groups` fuzzy resolution  | 66/77 (85.7%)                            | 0.85 / 1.00                                                                            | Agent Memory Benchmark (`precisionmembench/hindsight`) |
+| Spiegel (main, dev)        | Zero-LLM text-only / structured (`bge-reranker-base` local) | 53/77 (68.8%) text; 53/77 (68.8%) struct | text empty error 0.48 (degrades to 8/77, 0.88 at 25,008 docs); struct empty error 0.04 | This repo (`80308c3`, dev)                             |
+| Supermemory                | Default evaluation in PrecisionMemBench paper               | 21/77 (27.3%)                            | 0.22 / 0.71                                                                            | `arXiv:2605.11325v4` (Tables 1 and 3)                  |
+| Hindsight (paper baseline) | Default evaluation without `tag_groups` extraction setup    | 9/77 (11.7%)                             | 0.06 / 1.00                                                                            | `arXiv:2605.11325v4` (Tables 1 and 3)                  |
+| Mem0                       | Default evaluation in PrecisionMemBench paper               | 9/77 (11.7%)                             | 0.06 / 0.99                                                                            | `arXiv:2605.11325v4` (Tables 1 and 3)                  |
+| Honcho                     | Not published on PrecisionMemBench                          | n/a                                      | n/a                                                                                    | `https://honcho.dev/evals/`                            |
+
+On `recall-eval` (`found@8`, retrieval only):
+
+- Hindsight (`hindsight-knowledge`, AMB full splits): `funes-memory` 0.800 (192/240), `swe-chat-zh` 0.890 (89/100), `swe-chat-pt` 0.972 (35/36).
+- Spiegel (`main`, dev cited-session bank, zero-LLM): `funes-memory` 0.653 at `80308c3` (0.625, 45/72 after stricter redaction), `swe-chat-zh` 0.833 (25/30); `swe-chat-pt` and held-out splits have not been run.
+- Supermemory, Honcho, and Mem0 do not publish `recall-eval` scores.
+
+### Published end-to-end QA benchmarks and architecture (reference only)
+
+End-to-end QA scores are not directly comparable to Spiegel's retrieval-only `Recall@K` and are listed for positioning only.
+
+| System              | Runtime and storage                                                   | Write-time LLM                                     | LoCoMo (published)                                                                            | LongMemEval-S (published)                                                     | BEAM 10M (published)                                                      | Primary sources                                                                         |
+| ------------------- | --------------------------------------------------------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Spiegel (main, dev) | Cloudflare Workers + D1 + Workers AI (optional Vectorize/R2); MIT     | Optional (off in benchmarks)                       | Retrieval only (dev): R@5 0.838, R@10 0.877, MRR 0.803 (multi-hop R@10 0.598)                 | Retrieval only (dev): R@5 0.953, R@10 0.963, MRR 0.963                        | Not run                                                                   | This repo (dev split only)                                                              |
+| Hindsight           | Open-source (MIT) / Cloud; PostgreSQL + pgvector + graph              | Yes (fact/entity/label extraction)                 | QA 92.0% (AMB, Gemini 3.1 Pro, ~36.2K ctx tokens); 89.6% (`arXiv:2512.12818`)                 | QA 94.6% (AMB, Gemini 3.1 Pro, ~43.6K ctx tokens); 91.4% (`arXiv:2512.12818`) | QA 0.641 (AMB, Gemini 3.1 Pro, ~27.3K ctx tokens)                         | `https://benchmarks.hindsight.ai`, `https://arxiv.org/abs/2512.12818`                   |
+| Supermemory         | Managed Cloud API + connectors (profiles, graph, RAG)                 | Yes                                                | QA 93.0% (Claude Sonnet 5.5, ~4.8K ctx tokens, Nov 2026)                                      | QA 94.0% (~5.0K ctx tokens; earlier 81.6% / 85.2%)                            | QA 0.705 (Claude Sonnet 5.5, ~13.9K ctx tokens, Dec 2026, audited rubric) | `https://supermemory.ai/research`                                                       |
+| Honcho              | Open-source / Cloud memory agent (deriver + dreamer + dialectic chat) | Yes (`gemini-2.5-flash-lite` + `claude-haiku-4.5`) | QA 89.9% (Claude Haiku 4.5, ~9.6K ctx tokens, Dec 2025)                                       | QA 90.4% (Claude Haiku 4.5; 92.6% w/ Gemini 3 Pro)                            | QA 0.406 to 0.409 (Claude Haiku 4.5)                                      | `https://honcho.dev/evals/`, `https://blog.plasticlabs.ai/research/Benchmarking-Honcho` |
+| Mem0                | Open-source SDK / Managed Cloud (vector + graph)                      | Yes (single-pass ADD-only extraction)              | QA 92.5% (Apr 2026 managed platform, ~7.0K ctx tokens); 66.9% (68.4% graph) in Apr 2025 paper | QA 94.4% (Apr 2026 managed platform, ~6.8K ctx tokens); 67.6% earlier         | QA 0.486 (Apr 2026 managed platform, ~6.9K ctx tokens, GPT-5)             | `https://mem0.ai/research`, `https://github.com/mem0ai/mem0`                            |
+
+- Mem0's README states that its April 2026 scores reflect its managed platform with proprietary optimizations not present in the open-source SDK.
+- Supermemory's December 2026 BEAM 10M score uses an audited rubric that excludes faulty questions and evaluates event coverage; other systems keep their published figures.
+- Spiegel's focus is zero-server Cloudflare deployment, pre-storage privacy redaction, strict scope/source isolation, and calibrated abstention without requiring an LLM on every write or recall; end-to-end QA and BEAM evaluations have not been run yet.
+
 These are development numbers. They guide tuning and are not a claim about held-out or production performance.

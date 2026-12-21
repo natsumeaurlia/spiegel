@@ -14,6 +14,18 @@ It aims to return the memories that matter and nothing else. Recall combines ide
 - Dashboard with a knowledge graph, live recall with gate evidence, review queue and settings.
 - CLI and a Tasklog plugin (in-process SDK, service binding or remote MCP).
 
+## Benchmarks and comparison
+
+Spiegel reports retrieval-only metrics on development splits, whereas the four systems below primarily publish end-to-end QA accuracy with different models, context budgets, and setups; full sources and caveats are in `docs/benchmarks.md`.
+
+| System              | Deployment                                | Write-time LLM               | PrecisionMemBench (77q retrieval)                               | LoCoMo                      | LongMemEval-S               |
+| ------------------- | ----------------------------------------- | ---------------------------- | --------------------------------------------------------------- | --------------------------- | --------------------------- |
+| Spiegel (main, dev) | Cloudflare Workers + D1 + Workers AI; MIT | Optional (off in benchmarks) | 53/77 text (empty error 0.48; 8/77 at 25k); 53/77 struct (0.04) | R@10 0.877 (retrieval only) | R@10 0.963 (retrieval only) |
+| Hindsight           | OSS (MIT) / Cloud; PostgreSQL + pgvector  | Yes                          | 66/77 (0.10.0, `tag_groups`); 9/77 (paper baseline)             | QA 92.0% (AMB)              | QA 94.6% (AMB)              |
+| Supermemory         | Managed Cloud API + connectors            | Yes                          | 21/77 (paper baseline)                                          | QA 93.0% (Nov 2026)         | QA 94.0%                    |
+| Honcho              | OSS / Cloud memory agent                  | Yes                          | n/a                                                             | QA 89.9% (Dec 2025)         | QA 90.4%                    |
+| Mem0                | OSS SDK / Managed Cloud                   | Yes                          | 9/77 (paper baseline)                                           | QA 92.5% (Apr 2026 managed) | QA 94.4% (Apr 2026 managed) |
+
 ## Quick start
 
 ```sh
@@ -36,7 +48,7 @@ SETUP_TOKEN=$(openssl rand -hex 32) bun run dev
 - `docs/deployment.md`: deploy, first login, tokens, local development
 - `docs/security.md`: credentials, visibility, privacy redaction, known limits
 - `docs/tasklog-integration.md`: Tasklog plugin modes and host interface
-- `docs/benchmarks.md`: how search quality is measured
+- `docs/benchmarks.md`: development results, methodology and comparison with Hindsight, Supermemory, Honcho and Mem0
 - `docs/sql-limits.md`: generated report of every D1 statement against the platform limits
 - `benchmarks/TUNING.md`: tuning history with accepted and rejected changes
 
