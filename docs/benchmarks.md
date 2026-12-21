@@ -115,32 +115,68 @@ All seven sizes meet the `empty_error <= 0.15` scale target for `--rerank on` (d
 - Full AMB benchmark scores on Workers AI itself have not been measured; the tables above use local `multilingual-e5-base` and `bge-reranker-base` (`logit`) with an unlimited search budget.
 - In production each reranked recall reserves the tokens it sends against `search_daily_tokens`, and recall falls back to D1 when the budget is spent. A new deployment stores `rerank_mode` `off` until enabled on the Settings page.
 
+## Full AMB end-to-end evaluation (Spiegel v2)
+
+All 18 completed runs below used Spiegel v2 (`ed0d14a` / freeze `3cbc2a3`, core hash `ec9554734fd6`; Wave 1A retrieval suites `recall-eval`, `legalbench-rag`, and `vidore-v3-markdown` ran at `4e52ade`), zero write-time LLM, local `multilingual-e5-base` (768d) + `BAAI/bge-reranker-base` (`scale: "logit"`), `--rerank on`, and zero empty contexts.
+
+| Suite                 | Split         | Queries | Metric      |                    Result | Answer / Judge LLM                                 | Avg context tokens |
+| --------------------- | ------------- | ------: | ----------- | ------------------------: | -------------------------------------------------- | -----------------: |
+| LongMemEval S         | `s`           |     500 | QA          |           87.0% (435/500) | `gemini-3.8-flash` / `gemini-3.1-flash-lite`       |            6,554.5 |
+| LoCoMo                | `locomo10`    |   1,540 | QA          |       90.5% (1,393/1,540) | `gemini-3.8-flash` / `gemini-3.1-flash-lite`       |            6,324.3 |
+| PersonaMem 32K        | `32k`         |     589 | QA (MCQ)    |           77.4% (456/589) | `gemini-3.8-flash` / none                          |            6,590.3 |
+| LifeBench EN          | `en`          |   2,003 | QA          |       69.9% (1,401/2,003) | `gemini-3.8-flash` / `gemini-3.1-flash-lite`       |            6,355.6 |
+| BEAM 100K             | `100k`        |     400 | QA (rubric) |   59.7% (0.5974, 262/400) | `gemini-3.8-flash` / `gemini-3.1-flash-lite`       |            7,089.0 |
+| BEAM 500K             | `500k`        |     700 | QA (rubric) |   55.4% (0.5538, 418/700) | `gemini-3.8-flash` / `gemini-3.1-flash-lite`       |            7,170.7 |
+| BEAM 1M               | `1m`          |     700 | QA (rubric) |   53.6% (0.5362, 398/700) | `gemini-3.8-flash` / `gemini-3.1-flash-lite`       |            7,229.7 |
+| BEAM 10M              | `10m`         |     200 | QA (rubric) |    42.2% (0.4216, 90/200) | `gemini-3.8-flash` / `gemini-3.1-flash-lite`       |            7,340.6 |
+| PrecisionMemBench     | `single-turn` |      77 | exact / 77  |        76.6% (59/77 text) | retrieval only                                     |               46.0 |
+| SupportBench          | `nextcloud`   |     114 | QA          |            81.6% (93/114) | `gemini-3.1-pro-preview` / `gemini-3.1-flash-lite` |            9,623.9 |
+| ATM-Bench (retrieval) | `atm-bench`   |   1,013 | R@10        | 73.0% (0.7297, 786/1,013) | retrieval only                                     |            5,219.3 |
+| ATM-Bench (QA)        | `atm-bench`   |   1,013 | QA          |         70.8% (717/1,013) | `gemini-3.8-flash` / `gemini-3.1-flash-lite`       |            5,219.3 |
+| LegalBench-RAG mini   | `mini`        |     776 | R@5         |   32.5% (0.3254, 309/776) | retrieval only                                     |            3,974.9 |
+| ViDoRe V3 (PDF)       | 8 splits      |  14,514 | NDCG@10     |            32.8% (0.3283) | retrieval only                                     | 4,222.6 to 8,495.1 |
+| ViDoRe V3 (text)      | 8 splits      |  14,514 | NDCG@10     |            31.2% (0.3115) | retrieval only                                     | 4,218.3 to 8,162.0 |
+
+- **SupportBench** (`nextcloud`, 114q): `docs_only 84.6%`, `needs_both 76.9%`, `conflict 100.0%`, `exception 69.4%`, `trap_rate 6.1%`.
+- **LifeBench EN** (`en`, 2,003q): `information-extraction 82.9%` (595/718), `unanswerable 96.7%` (29/30), `temporal-updating 65.7%` (282/429), `multi-hop 62.0%` (370/597), `nondeclarative 54.6%` (125/229).
+- **ATM-Bench (QA)** (`atm-bench`, 1,013q, processed text records + emails): `number 77.8%` (280/360), `open_end 74.5%` (383/514), `list_recall 38.9%` (54/139).
+- **ViDoRe V3 (PDF)** (`pypdfium2` text-layer extraction, no VLM page rendering): `computer_science 0.4845`, `pharmaceuticals 0.4012`, `energy 0.4011`, `finance_en 0.3443`, `hr 0.3290`, `industrial 0.2512`, `physics 0.2182`, `finance_fr 0.1969` (mean `0.3283`).
+- **ViDoRe V3 (text)** (OCR markdown): `computer_science 0.4650`, `pharmaceuticals 0.3903`, `energy 0.3598`, `finance_en 0.3150`, `hr 0.2921`, `physics 0.2381`, `industrial 0.2278`, `finance_fr 0.2035` (mean `0.3115`).
+- **SDE-Bench** (`boltons`, 61 tasks): partial OpenCode (`google/gemini-3-flash-preview`, `provided` arm) completed 6/6 solved and 4/6 first-try before hitting the Gemini project monthly spend cap.
+
 ## Comparison with other memory systems
 
-| Benchmark                 | Metric        |   Spiegel | Hindsight | Supermemory | Honcho |  Mem0 |
-| ------------------------- | ------------- | --------: | --------: | ----------: | -----: | ----: |
-| LongMemEval S             | QA (`*` R@10) | 97.7% `*` |     94.6% |       94.0% |  90.4% | 94.4% |
-| LoCoMo                    | QA (`*` R@10) | 92.7% `*` |     92.0% |       93.0% |  89.9% | 92.5% |
-| PersonaMem 32K            | QA            |         - |     86.6% |           - |      - |     - |
-| LifeBench EN              | QA            |         - |     71.5% |           - |      - |     - |
-| BEAM 100K                 | QA            |         - |     73.4% |       75.3% |  63.0% |     - |
-| BEAM 500K                 | QA            |         - |     71.1% |       70.8% |  64.6% |     - |
-| BEAM 1M                   | QA            |         - |     73.9% |       70.6% |  61.8% | 64.1% |
-| BEAM 10M                  | QA            |         - |     64.1% |       70.5% |  40.9% | 48.6% |
-| DolphinBench              | acc           |         - |     69.5% |       83.0% |  68.5% | 70.7% |
-| PrecisionMemBench         | exact / 77    |     76.6% |     85.7% |       27.3% |      - | 11.7% |
-| recall-eval: funes-memory | found@8       | 53.3% `*` |     80.0% |           - |      - |     - |
-| recall-eval: swe-chat-zh  | found@8       | 73.0% `*` |     89.0% |           - |      - |     - |
-| recall-eval: swe-chat-pt  | found@8       | 77.8% `*` |     97.2% |           - |      - |     - |
-| ATM-Bench (retrieval)     | R@10          |         - |     93.1% |           - |      - |     - |
-| ATM-Bench (QA)            | QA            |         - |         - |       76.8% |      - | 43.5% |
-| LegalBench-RAG mini       | R@5           |         - |     95.0% |           - |      - |     - |
-| ViDoRe V3 (PDF)           | NDCG@10       |         - |     68.0% |           - |      - |     - |
-| ViDoRe V3 (text)          | NDCG@10       |         - |     66.2% |           - |      - |     - |
-| SupportBench              | QA            |         - |     85.1% |           - |      - |     - |
-| SDE-Bench (Claude)        | 1st-try       |         - |     80.3% |           - |      - |     - |
+| Benchmark                 | Metric     | Spiegel | Hindsight | Supermemory | Honcho |  Mem0 |
+| ------------------------- | ---------- | ------: | --------: | ----------: | -----: | ----: |
+| LongMemEval S             | QA         |   87.0% |     94.6% |       94.0% |  90.4% | 94.4% |
+| LoCoMo                    | QA         |   90.5% |     92.0% |       93.0% |  89.9% | 92.5% |
+| PersonaMem 32K            | QA         |   77.4% |     86.6% |           - |      - |     - |
+| LifeBench EN              | QA         |   69.9% |     71.5% |           - |      - |     - |
+| BEAM 100K                 | QA         |   59.7% |     73.4% |       75.3% |  63.0% |     - |
+| BEAM 500K                 | QA         |   55.4% |     71.1% |       70.8% |  64.6% |     - |
+| BEAM 1M                   | QA         |   53.6% |     73.9% |       70.6% |  61.8% | 64.1% |
+| BEAM 10M                  | QA         |   42.2% |     64.1% |       70.5% |  40.9% | 48.6% |
+| DolphinBench              | acc        |       - |     69.5% |       83.0% |  68.5% | 70.7% |
+| PrecisionMemBench         | exact / 77 |   76.6% |     85.7% |       27.3% |      - | 11.7% |
+| recall-eval: funes-memory | found@8    |   53.3% |     80.0% |           - |      - |     - |
+| recall-eval: swe-chat-zh  | found@8    |   73.0% |     89.0% |           - |      - |     - |
+| recall-eval: swe-chat-pt  | found@8    |   77.8% |     97.2% |           - |      - |     - |
+| ATM-Bench (retrieval)     | R@10       |   73.0% |     93.1% |           - |      - |     - |
+| ATM-Bench (QA)            | QA         |   70.8% |         - |       76.8% |      - | 43.5% |
+| LegalBench-RAG mini       | R@5        |   32.5% |     95.0% |           - |      - |     - |
+| ViDoRe V3 (PDF)           | NDCG@10    |   32.8% |     68.0% |           - |      - |     - |
+| ViDoRe V3 (text)          | NDCG@10    |   31.2% |     66.2% |           - |      - |     - |
+| SupportBench              | QA         |   81.6% |     85.1% |           - |      - |     - |
+| SDE-Bench (Claude)        | 1st-try    |       - |     80.3% |           - |      - |     - |
 
-- `*` **Spiegel** (`3cbc2a3`, core hash `ec9554734fd6`, zero write-time or answer LLM, local `multilingual-e5-base` + `bge-reranker-base`, `--rerank on`): LongMemEval S (`n=479`) and LoCoMo (`n=1,493`) are full (`all`) `R@10` with `memories + context` (`fill=true`), not end-to-end QA accuracy (held-out `R@10`: `97.6%` / `91.8%`; `memories` only: `62.1%` / `40.5%`). PrecisionMemBench has no held-out split (`59/77` = `76.6%` text, `ee 0.12`; `55/77` = `71.4%` `structured` zero-LLM, `ee 0.00`; `77/77` = `100.0%` `structured_fields`, `ee 0.04`). `recall-eval` runs against full official session banks with `--frame` (default without `--frame`: `funes-memory` `52.5%`, `swe-chat-zh` `71.0%`, `swe-chat-pt` `77.8%`).
+- **Spiegel** (frozen v2 core hash `ec9554734fd6`, commit `ed0d14a` / freeze `3cbc2a3`, zero write-time LLM, local `multilingual-e5-base` + `bge-reranker-base`, `--rerank on`, ~5.2k to 7.3k average context tokens on QA suites, zero empty contexts):
+  - QA suites (`LongMemEval S` 435/500, `LoCoMo` 1,393/1,540, `PersonaMem 32K` 456/589 MCQ without judge, `LifeBench EN` 1,401/2,003, `BEAM 100K` 0.5974 / `500K` 0.5538 / `1M` 0.5362 / `10M` 0.4216, and `ATM-Bench QA` 717/1,013) used `gemini-3.8-flash` (answer) and `gemini-3.1-flash-lite` (judge).
+  - `SupportBench` (93/114, trap rate 6.1%, conflict 100.0%) used `gemini-3.1-pro-preview` (answer) and `gemini-3.1-flash-lite` (judge) with `pypdfium2` text extraction for the two manuals.
+  - Retrieval-only `R@10` (`memories + context`) on `LongMemEval S` is `97.7%` all (`97.6%` held-out) and on `LoCoMo` is `92.7%` all (`91.8%` held-out).
+  - `PrecisionMemBench` (all 77 queries used in dev tuning): `76.6%` (`59/77`, `ee 0.12`) text-only, `71.4%` (`55/77`, `ee 0.00`) `structured` zero-LLM, `100.0%` (`77/77`, `ee 0.04`) `structured_fields`.
+  - `recall-eval` reports frozen v2 full-bank `--frame` scores (`53.3%`, `73.0%`, `77.8%`; default without `--frame`: `52.5%`, `71.0%`, `77.8%`; AMB default chunker without `--frame`: `53.8%`, `63.0%`, `80.6%`).
+  - `ATM-Bench` uses the benchmark's processed text records and emails (no raw image/video encoder); `ViDoRe V3 (PDF)` uses `pypdfium2` text-layer extraction (no VLM page rendering, 8-split mean over 14,514 queries; `ViDoRe V3 (text)` is 8-split mean over OCR markdown).
+  - `DolphinBench` (requires Hermes and `CLAUDE_CODE_OAUTH_TOKEN`) and full `SDE-Bench` (61 tasks; partial OpenCode `gemini-3-flash-preview` run completed 6/6 solved and 4/6 first-try before hitting the Gemini project monthly spend cap) are not included in the table.
 - **Hindsight**: AMB runs (`https://benchmarks.hindsight.ai`, Gemini 3.1 Pro on QA suites). PrecisionMemBench 0.10.0 `85.7%` uses an extraction LLM and `tag_groups`; the PMB paper baseline without `tag_groups` is `11.7%`. DolphinBench `69.5%` is the shared 600-test comparison table (AMB Hermes plugin run is `71.3%`). LegalBench-RAG `95.0%` is with filenames (`87.2%` without). SDE-Bench is `80.3%` Claude Code (`62.8%` Codex, `93.4%` OpenCode).
 - **Supermemory**: `https://supermemory.ai/research` (Claude Sonnet 5.5 on LoCoMo and BEAM; BEAM uses an audited rubric). PrecisionMemBench `27.3%` is from `arXiv:2605.11325v4` (Tables 1 and 3).
 - **Honcho**: `https://honcho.dev/evals/` (Claude Haiku 4.5 + `gemini-2.5-flash-lite`; LongMemEval S is `92.6%` with Gemini 3 Pro). DolphinBench `68.5%` is from the published 600-test comparison.

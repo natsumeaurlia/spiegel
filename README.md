@@ -19,30 +19,30 @@ It aims to return the memories that matter and nothing else. Recall combines ide
 
 ## Benchmarks and comparison
 
-| Benchmark                 | Metric        |   Spiegel | Hindsight | Supermemory | Honcho |  Mem0 |
-| ------------------------- | ------------- | --------: | --------: | ----------: | -----: | ----: |
-| LongMemEval S             | QA (`*` R@10) | 97.7% `*` |     94.6% |       94.0% |  90.4% | 94.4% |
-| LoCoMo                    | QA (`*` R@10) | 92.7% `*` |     92.0% |       93.0% |  89.9% | 92.5% |
-| PersonaMem 32K            | QA            |         - |     86.6% |           - |      - |     - |
-| LifeBench EN              | QA            |         - |     71.5% |           - |      - |     - |
-| BEAM 100K                 | QA            |         - |     73.4% |       75.3% |  63.0% |     - |
-| BEAM 500K                 | QA            |         - |     71.1% |       70.8% |  64.6% |     - |
-| BEAM 1M                   | QA            |         - |     73.9% |       70.6% |  61.8% | 64.1% |
-| BEAM 10M                  | QA            |         - |     64.1% |       70.5% |  40.9% | 48.6% |
-| DolphinBench              | acc           |         - |     69.5% |       83.0% |  68.5% | 70.7% |
-| PrecisionMemBench         | exact / 77    |     76.6% |     85.7% |       27.3% |      - | 11.7% |
-| recall-eval: funes-memory | found@8       | 53.3% `*` |     80.0% |           - |      - |     - |
-| recall-eval: swe-chat-zh  | found@8       | 73.0% `*` |     89.0% |           - |      - |     - |
-| recall-eval: swe-chat-pt  | found@8       | 77.8% `*` |     97.2% |           - |      - |     - |
-| ATM-Bench (retrieval)     | R@10          |         - |     93.1% |           - |      - |     - |
-| ATM-Bench (QA)            | QA            |         - |         - |       76.8% |      - | 43.5% |
-| LegalBench-RAG mini       | R@5           |         - |     95.0% |           - |      - |     - |
-| ViDoRe V3 (PDF)           | NDCG@10       |         - |     68.0% |           - |      - |     - |
-| ViDoRe V3 (text)          | NDCG@10       |         - |     66.2% |           - |      - |     - |
-| SupportBench              | QA            |         - |     85.1% |           - |      - |     - |
-| SDE-Bench (Claude)        | 1st-try       |         - |     80.3% |           - |      - |     - |
+| Benchmark                 | Metric     | Spiegel | Hindsight | Supermemory | Honcho |  Mem0 |
+| ------------------------- | ---------- | ------: | --------: | ----------: | -----: | ----: |
+| LongMemEval S             | QA         |   87.0% |     94.6% |       94.0% |  90.4% | 94.4% |
+| LoCoMo                    | QA         |   90.5% |     92.0% |       93.0% |  89.9% | 92.5% |
+| PersonaMem 32K            | QA         |   77.4% |     86.6% |           - |      - |     - |
+| LifeBench EN              | QA         |   69.9% |     71.5% |           - |      - |     - |
+| BEAM 100K                 | QA         |   59.7% |     73.4% |       75.3% |  63.0% |     - |
+| BEAM 500K                 | QA         |   55.4% |     71.1% |       70.8% |  64.6% |     - |
+| BEAM 1M                   | QA         |   53.6% |     73.9% |       70.6% |  61.8% | 64.1% |
+| BEAM 10M                  | QA         |   42.2% |     64.1% |       70.5% |  40.9% | 48.6% |
+| DolphinBench              | acc        |       - |     69.5% |       83.0% |  68.5% | 70.7% |
+| PrecisionMemBench         | exact / 77 |   76.6% |     85.7% |       27.3% |      - | 11.7% |
+| recall-eval: funes-memory | found@8    |   53.3% |     80.0% |           - |      - |     - |
+| recall-eval: swe-chat-zh  | found@8    |   73.0% |     89.0% |           - |      - |     - |
+| recall-eval: swe-chat-pt  | found@8    |   77.8% |     97.2% |           - |      - |     - |
+| ATM-Bench (retrieval)     | R@10       |   73.0% |     93.1% |           - |      - |     - |
+| ATM-Bench (QA)            | QA         |   70.8% |         - |       76.8% |      - | 43.5% |
+| LegalBench-RAG mini       | R@5        |   32.5% |     95.0% |           - |      - |     - |
+| ViDoRe V3 (PDF)           | NDCG@10    |   32.8% |     68.0% |           - |      - |     - |
+| ViDoRe V3 (text)          | NDCG@10    |   31.2% |     66.2% |           - |      - |     - |
+| SupportBench              | QA         |   81.6% |     85.1% |           - |      - |     - |
+| SDE-Bench (Claude)        | 1st-try    |       - |     80.3% |           - |      - |     - |
 
-`*` Spiegel values are frozen v2 (`3cbc2a3`, core hash `ec9554734fd6`, zero-LLM retrieval with local `multilingual-e5-base` and `bge-reranker-base`, `--rerank on`, unlimited search budget), not end-to-end QA accuracy. LongMemEval S (`n=479`) and LoCoMo (`n=1,493`) report full (`all`) `R@10` with `memories + context` (`fill=true`); held-out `R@10` is `97.6%` (`n=379`) and `91.8%` (`n=754`), and `memories`-only `R@10` is `62.1%` and `40.5%`. PrecisionMemBench has no held-out split (all 77 queries used in dev tuning): `76.6%` (`59/77`, `ee 0.12`) text-only, `71.4%` (`55/77`, `ee 0.00`) `structured` (`zero-llm`), and `100.0%` (`77/77`, `ee 0.04`) `structured_fields` (ideal-extraction upper bound). `recall-eval` runs against the full official session bank with `--frame` (`default` without `--frame`: `funes-memory` `52.5%`, `swe-chat-zh` `71.0%`, `swe-chat-pt` `77.8%`). Other columns are published AMB / vendor figures from different models and setups. See `docs/benchmarks.md` and `benchmarks/FREEZE.md` for full splits, methodology and sources.
+Spiegel values are frozen v2 (`ed0d14a` / freeze `3cbc2a3`, core hash `ec9554734fd6`, zero write-time LLM, local `multilingual-e5-base` and `bge-reranker-base`, `--rerank on`, ~5.2k to 7.3k average context tokens on QA suites, zero empty contexts). QA suites (`LongMemEval S` 435/500, `LoCoMo` 1,393/1,540, `PersonaMem 32K` 456/589 MCQ without judge, `LifeBench EN` 1,401/2,003, `BEAM 100K` 0.5974 / `500K` 0.5538 / `1M` 0.5362 / `10M` 0.4216, and `ATM-Bench QA` 717/1,013) used `gemini-3.8-flash` (answer) and `gemini-3.1-flash-lite` (judge). `SupportBench` (93/114, trap rate 6.1%, conflict 100.0%) used `gemini-3.1-pro-preview` (answer) and `gemini-3.1-flash-lite` (judge) with `pypdfium2` text extraction. Retrieval-only `R@10` (`memories + context`) is `97.7%` all (`97.6%` held-out) on `LongMemEval S` and `92.7%` all (`91.8%` held-out) on `LoCoMo`. `PrecisionMemBench` has no held-out split (`59/77` = `76.6%` text, `ee 0.12`; `55/77` = `71.4%` `structured` zero-LLM, `ee 0.00`; `77/77` = `100.0%` `structured_fields`, `ee 0.04`). `recall-eval` reports frozen v2 full-bank `--frame` scores (default without `--frame`: `52.5%`, `71.0%`, `77.8%`; AMB default chunker without `--frame`: `53.8%`, `63.0%`, `80.6%`). `ATM-Bench` uses the benchmark's processed text records and emails; `ViDoRe V3 (PDF)` uses `pypdfium2` text-layer extraction (8-split mean over 14,514 queries; `ViDoRe V3 (text)` is OCR markdown). `DolphinBench` (requires Hermes and `CLAUDE_CODE_OAUTH_TOKEN`) and full `SDE-Bench` (61 tasks; partial OpenCode `gemini-3-flash-preview` run completed 6/6 solved and 4/6 first-try before hitting the Gemini project monthly spend cap) are not included in the table. Other columns are published AMB / vendor figures from different models and setups. See `docs/benchmarks.md` and `benchmarks/FREEZE.md` for full splits, methodology and sources.
 
 ## Quick start
 
