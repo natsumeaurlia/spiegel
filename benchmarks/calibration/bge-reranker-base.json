@@ -8,11 +8,11 @@
     "margin": 6,
     "band": 2,
     "near": -6,
-    "shift": 0.207,
-    "temp": 3.465
+    "shift": 0.223,
+    "temp": 3.472
   },
   "source": "dev",
-  "commit": "c3e04e25022d3278e0fb2b649f330cc2c23d478b",
-  "config": "9887b9eb638cf42a81ddb193c86e375cc0fe6c3f506d4d447b66a1be43659ef0",
-  "pairs": 23642
+  "commit": "5fbf16523631ac83113d1748b29b141d3e3ed7b8",
+  "config": "543f754c483e7ca58fe841060ac3e46a1a1c5f035a4d241a898e97c952678326",
+  "pairs": 23697
 }
