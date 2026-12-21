@@ -1,6 +1,13 @@
 # Tuning log
 
-Every change below was measured on the development split only (`benchmarks/amb/run.sh --split dev`). Held-out documents and questions were not loaded. Metrics:
+Every change below was measured on the development split only (`benchmarks/amb/run.sh --split dev`). Held-out documents and questions were not loaded. Twelve iterations are allowed; rounds 1 and 2 used eight and round 3 one (iteration 9).
+
+Adoptions that did not meet the acceptance rule in force at the time:
+
+1. Round 1 final: against `verified`, LoCoMo R10 -0.0163 (SE 0.0112), LME R5 -0.0125 (SE 0.0075) and multi-hop -0.0530, accepted for the PrecisionMemBench gain.
+2. Round 3 final (iteration 9): against the round 2 values, LoCoMo R10 -0.0165 (SE 0.0053), LME R5 -0.0100 (SE 0.0068) and multi-hop -0.0852, accepted for the scale ladder (17 and 9 correct at 100 and 200 documents against 10 and 8) and for the narrowed near-top trigger the audit asked for. No measured setting passed the round 3 rule; see Round 3 below.
+
+Metrics:
 
 - PMB text and PMB structured: exact-set correct count out of 77 (PrecisionMemBench, text-only and structured requests).
 - LoCoMo and LME: R@5, R@10 and MRR over distinct parent documents among twenty chunks (LoCoMo-dev, LongMemEval-dev).
@@ -323,3 +330,72 @@ Text-only lost ground at 50 to 200 documents. Attribution at 100 documents (corr
 | round 2 final | 0.625         | 0.700          | 15,188 / 10,009                  |
 
 The scorer reads the first 8 hits, each a chunk of at most 512 tokens, so a reply stays inside the 5,300-token budget of the scoring contract.
+
+## Round 3
+
+Round 3 came from an external audit. It changed code for correctness and safety (privacy rules, calibration keys, the rerank budget, per-source cap as a setting, dense partitions, the near-top trigger) and re-decided the tuned values with a stricter rule. Only the development split was used.
+
+### Acceptance rule
+
+`benchmarks/amb/tuning.py BASE CANDIDATE...` now compares every candidate with the same base, the starting point of the round, so small losses cannot add up across accepted steps. A candidate is accepted only if the mean delta of the six primary metrics exceeds its own bootstrap SE, multi-hop does not fall, and no metric, including the PrecisionMemBench text-only correctness and empty-gold correctness at 100 and 200 ladder documents (read from `TAG-scale`), falls by more than its SE. The round 3 base is `opus-r3-base`: the round 3 code with the round 2 values (near-top trigger on any admission, anchored at the best reranked logit, 10 dense seeds). It reproduces the round 2 final exactly (J 0.8410764).
+
+### Effect of the code changes
+
+- The stricter number rules (audit P1-1) hold no PrecisionMemBench or LoCoMo chunk, before or after; they hold more conversation chunks (LongMemEval 92 of 24,558 instead of 54, funes-memory 2,375 of 26,285 instead of 1,907, swe-chat-zh 2,795 of 66,937 instead of 1,544). With the round 2 values the six primary metrics are unchanged.
+- The per-source cap of 8 (audit P2-23) changes nothing on PrecisionMemBench, LoCoMo or LongMemEval against no cap. On recall-eval no cap finds one more swe-chat-zh session (0.867 against 0.833) and two more funes-memory sessions (0.667 against 0.639). The cap stays at 8, because one long thread should not fill the reranker window in the Tasklog use.
+- The recall-eval bank now holds only sessions cited by development questions (audit P2-19), so funes-memory and swe-chat-zh are not comparable with rounds 1 and 2.
+
+### Iteration 9: near-top trigger and dense seeds
+
+The audit (P2-22) asked that the near-top band fire only when an R1, R2 or R6 admission stands, anchored at that admission's logit, instead of on any admission anchored at the best reranked logit. Since the new anchor is never above the old one, the band admits at least as much when it fires; the difference is that weak (dense, joint, graph) admissions alone no longer trigger it.
+
+| Setting                                         | PMB text (empty) | LoCoMo R10 | multi-hop R10 | LME R5 | ladder 100 / 200 |
+| ----------------------------------------------- | ---------------- | ---------- | ------------- | ------ | ---------------- |
+| round 2 values (old near-top trigger, seeds 10) | 53 (0.44)        | 0.894      | 0.684         | 0.963  | 10 / 8           |
+| seeds 0, no near-top band                       | 53 (0.48)        | 0.861      | 0.610         | 0.953  | 17 / 9           |
+| old trigger, seeds 3                            | 50 (0.52)        | 0.893      | 0.678         | 0.963  | 14 / 8           |
+| narrowed trigger, seeds 10                      | 55 (0.44)        | 0.876      | 0.604         | 0.958  | 11 / 8           |
+| narrowed trigger, seeds 6                       | 53 (0.48)        | 0.876      | 0.604         | 0.958  | 11 / 8           |
+| narrowed trigger, seeds 3                       | 52 (0.52)        | 0.876      | 0.598         | 0.958  | 15 / 8           |
+| narrowed trigger, seeds 0 (adopted)             | 53 (0.48)        | 0.877      | 0.598         | 0.953  | 17 / 9           |
+| narrowed trigger, seeds 3, near -2.73           | 52 (0.52)        | 0.864      | 0.604         | 0.958  | 15 / 8           |
+| narrowed trigger, seeds 3, no band              | 52 (0.52)        | 0.857      | 0.604         | 0.958  | 15 / 8           |
+
+Every candidate is rejected against the round 3 base, and also against `seeds 0, no near-top band`, the round 2 starting point. The narrowed trigger costs LoCoMo R10 0.017 and multi-hop 0.08 against the old trigger at the same seeds, and gains two PrecisionMemBench questions and one to two ladder questions. Dense seeds pull noise into the graph walk at scale: at 100 documents 0 seeds give 17 correct, 3 give 15, 6 and 10 give 11. Between 0 and 3 seeds, 0 is ahead on PrecisionMemBench (53 against 52), the ladder (17 / 9 against 15 / 8) and empty-gold correctness, and behind on LME R5 by one question in 200 (0.953 against 0.958).
+
+Adopted as a rule exception: the narrowed trigger with 0 dense seeds (only dense hits that stand out seed the walk). It keeps PrecisionMemBench at the round 2 level and has the best measured ladder, and it trades multi-hop recall (0.598, below `verified` 0.657) for it. The near-top floor stays at -6 (a calibrated probability of 0.143): the audit's suggestion of probability 0.30 (logit -2.73) lost LoCoMo R10 0.012 beyond its SE, and removing the band lost 0.020.
+
+### Calibration
+
+`calibrate.py --folds` splits the development questions into two halves by position, fits on one and checks the other. On the round 3 final run, fitted on half 0: accept 1.49, shift -0.08, temp 3.39; on half 1: accept 1.79, shift 0.52, temp 3.55; the floor is -10.195 in both. On the other half, pairs above `accept` are relevant at 0.85 and 0.92 (target 0.9) and the Platt log loss is 0.330 and 0.334 (0.333 and 0.329 on the fitted half). Measured end to end, running each half's constants and scoring the other half gives exactly the in-sample numbers on PrecisionMemBench, LoCoMo and LongMemEval, so the in-sample fit adds no measurable optimism to these metrics. The constants refitted on the round 3 code (shift 0.223, temp 3.472, accept and floor unchanged) are in `packages/core/src/settings.ts` and `benchmarks/calibration/bge-reranker-base.json`, whose `commit` is the run that produced them.
+
+### Lifecycle cue words
+
+`lifecycleOf` differs from the original design table on purpose: `previously` and a bare `replaced` describe a current decision ("we replaced X with Y"), so they keep a memory current, while `historical record`, `debating` and `unresolved` mark it historical or open. The round 1 change came from reading development failures (see Round 1). The words are generic, and `packages/core/tests/text.test.ts` now checks each cue on made-up sentences in English, Japanese, Chinese and Portuguese. PrecisionMemBench has no held-out split, so their effect there cannot be confirmed.
+
+### Round 3 final development run
+
+Commit `046d110`, `--rerank on`, local `bge-reranker-base` returning logits, unlimited search budget.
+
+| Run           | PMB text  | PMB struct | LoCoMo R5 / R10 / MRR | LME R5 / R10 / MRR    | funes | swe-zh |
+| ------------- | --------- | ---------- | --------------------- | --------------------- | ----- | ------ |
+| round 2 final | 53 (0.44) | 53 (0.04)  | 0.848 / 0.894 / 0.813 | 0.963 / 0.973 / 0.965 |       |        |
+| round 3 final | 53 (0.48) | 53 (0.04)  | 0.838 / 0.877 / 0.803 | 0.953 / 0.963 / 0.963 | 0.653 | 0.833  |
+| `auto`        | 53 (0.48) | 53 (0.04)  | 0.838 / 0.876 / 0.802 | 0.953 / 0.963 / 0.963 |       |        |
+| `off`         | 30 (0.56) | 53 (0.04)  | 0.828 / 0.865 / 0.771 | 0.966 / 0.981 / 0.919 |       |        |
+
+No leaks. Multi-hop R10 0.598 (`off` 0.610). With `auto` the reranker ran for 58 of 77 PrecisionMemBench text questions, 718 of 739 LoCoMo questions and all 100 LongMemEval questions (`on`: 72, 729 and 100; structured requests never need it). Against `verified` the round 3 final is also rejected (LME R5 -0.0125, SE 0.0077; multi-hop -0.0587; empty-gold at 200 documents -0.08, SE 0.055).
+
+### Round 3 scale ladder
+
+| Documents | text correct, empty error | structured |
+| --------- | ------------------------- | ---------- |
+| 35        | 53, 0.48                  | 53, 0.04   |
+| 50        | 42, 0.60                  | 53, 0.04   |
+| 100       | 17, 0.80                  | 53, 0.04   |
+| 200       | 9, 0.88                   | 53, 0.04   |
+| 350       | 11, 0.88                  | 53, 0.04   |
+| 3,500     | 7, 0.88                   | 53, 0.04   |
+| 25,008    | 8, 0.88                   | 53, 0.04   |
+
+The design target of an empty-answer error of 0.15 or less at scale is not met: text-only requests return something for 80 to 88 percent of empty-gold questions from 100 documents on. Structured requests, which carry scope tags and a retrieval filter, stay at 0.04.
