@@ -191,12 +191,36 @@ if (serve) {
       }),
     });
     assert.equal(imported.status, 200);
-    const copy = (await (await request("/api/export", null, token)).text())
-      .trim()
-      .split("\n")
-      .map((x) => JSON.parse(x))
-      .find((x) => x.body === line.body + " copy");
+    const exportAll = async () => {
+      const res = await request("/api/export", null, token);
+      return {
+        skipped: Number(res.headers.get("x-skipped")),
+        lines: (await res.text())
+          .trim()
+          .split("\n")
+          .map((x) => JSON.parse(x)),
+      };
+    };
+    const before = await exportAll();
+    const copy = before.lines.find((x) => x.body === line.body + " copy");
     assert.equal(copy.source.visibilityKey, "user:owner");
+    // A source change that marked a memory internal, and a second source, cannot travel in one line.
+    const raw = await mf.getD1Database("DB");
+    await raw
+      .prepare("UPDATE sp_memories SET is_internal=1 WHERE body=?")
+      .bind(line.body)
+      .run();
+    await raw
+      .prepare(
+        "INSERT INTO sp_memory_sources(memory_id,source_type,source_ref) SELECT id,'document','doc:8' FROM sp_memories WHERE body=?",
+      )
+      .bind(copy.body)
+      .run();
+    const after = await exportAll();
+    assert.equal(after.skipped, before.skipped + 2);
+    assert.ok(
+      !after.lines.some((x) => [line.body, copy.body].includes(x.body)),
+    );
     assert.equal((await request("/mcp", null, token)).status, 405);
     const rpc = {
       jsonrpc: "2.0",

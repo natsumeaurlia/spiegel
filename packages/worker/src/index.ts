@@ -6,6 +6,7 @@ import {
   write,
   check,
   can,
+  internal,
   ensureSchema,
   hash,
   type PrincipalClaim,
@@ -369,8 +370,7 @@ async function route(r: Request, e: Env) {
       );
     case "GET /api/export": {
       admin();
-      const page = await api.list(p, { scope, cursor, limit: 100 }),
-        items = page.items.filter((x) => x.privacy_state !== "held");
+      const page = await api.list(p, { scope, cursor, limit: 100 });
       const sources = await read<{
         memory_id: number;
         source_type: string;
@@ -381,8 +381,16 @@ async function route(r: Request, e: Env) {
         db,
         stmt(
           "export.sources",
-          sql`SELECT memory_id,source_type,source_ref,source_version,visibility_key FROM sp_memory_sources WHERE cited=1 AND memory_id IN (SELECT value FROM json_each(${JSON.stringify(items.map((m) => m.id))}))`,
+          sql`SELECT memory_id,source_type,source_ref,source_version,visibility_key FROM sp_memory_sources WHERE memory_id IN (SELECT value FROM json_each(${JSON.stringify(page.items.map((m) => m.id))}))`,
         ),
+      );
+      // A line can carry one source, and an import derives the internal flag from the scope name. Memories that
+      // need more (held text, several sources, an internal flag set by a source change) are counted, not widened.
+      const items = page.items.filter(
+        (m) =>
+          m.privacy_state !== "held" &&
+          sources.filter((x) => x.memory_id === m.id).length <= 1 &&
+          m.is_internal === internal(m.scope),
       );
       await write(db, audit(p.ref, "export", items.length));
       return new Response(
@@ -403,6 +411,7 @@ async function route(r: Request, e: Env) {
                 valid: { from: m.valid_from, until: m.valid_until },
                 lifecycle:
                   m.lifecycle === "superseded" ? "historical" : m.lifecycle,
+                internal: m.is_internal,
                 // The source keeps its visibility key, so an import stays as narrow as the original.
                 source: s && {
                   ref: s.source_ref,
@@ -421,6 +430,7 @@ async function route(r: Request, e: Env) {
             "Content-Type": "application/x-ndjson",
             "Cache-Control": "no-store",
             "X-Next-Cursor": page.next_cursor ?? "",
+            "X-Skipped": String(page.items.length - items.length),
           },
         },
       );
@@ -429,7 +439,10 @@ async function route(r: Request, e: Env) {
       admin();
       check(Array.isArray(b) && b.length <= 100);
       const results = [];
-      for (const i of b) results.push(await api.retain(p, i));
+      for (const { internal: flag, ...i } of b) {
+        check(flag === undefined || flag === internal(i.scope));
+        results.push(await api.retain(p, i));
+      }
       await write(db, audit(p.ref, "import", results.length));
       return json(results);
     }
