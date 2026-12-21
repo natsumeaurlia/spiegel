@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 515 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 538 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,6 +41,7 @@ budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (w
 recall.frame SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
+checked_shapes 61
 optimize available
 ```
 
@@ -50,7 +51,7 @@ optimize available
 | ------------------------ | -----: | ----: | ----: | ------- |
 | admin.backfill           |      1 |    36 |     9 | visible |
 | admin.overview           |      1 |    34 |     7 | review  |
-| admin.settings           |      7 |     3 |    13 | system  |
+| admin.settings           |      8 |     3 |    13 | system  |
 | admin.state              |      1 |     2 |     0 | system  |
 | agent.create             |      1 |     1 |     1 | system  |
 | agent.revoke             |      1 |     3 |     2 | system  |
@@ -70,7 +71,7 @@ optimize available
 | auth.verify              |      1 |     8 |     2 | system  |
 | blob.done                |      1 |     2 |     1 | system  |
 | blob.stage               |      1 |     1 |     3 | system  |
-| blob.written             |      1 |     2 |     1 | system  |
+| blob.written             |      1 |     8 |     3 | system  |
 | brief.approved           |      2 |    39 |    10 | visible |
 | brief.epoch              |      1 |    11 |     1 | system  |
 | budget.expire            |      1 |     2 |     1 | system  |
@@ -79,7 +80,8 @@ optimize available
 | context.clear            |      1 |    11 |     3 | write   |
 | context.store            |      2 |     5 |     4 | write   |
 | copies.revoke            |      1 |    21 |     0 | system  |
-| copy.commit              |      2 |    13 |     5 | system  |
+| copy.commit              |      5 |    25 |    10 | system  |
+| copy.parents             |      1 |    25 |     8 | system  |
 | copy.release             |      3 |     8 |     4 | system  |
 | decisions.audit_memories |      1 |    36 |     8 | visible |
 | delete.done              |      1 |     2 |     1 | system  |
@@ -95,9 +97,9 @@ optimize available
 | export.sources           |      1 |     3 |     1 | system  |
 | fact.done                |      1 |     5 |     1 | system  |
 | fact.edge                |      1 |     4 |     4 | write   |
-| fact.extracted           |      1 |     4 |     3 | system  |
+| fact.extracted           |      1 |    14 |     5 | system  |
 | fact.finish              |      1 |     4 |     2 | write   |
-| fact.insert              |      1 |    10 |    22 | write   |
+| fact.insert              |      1 |    16 |    24 | write   |
 | fact.pin                 |      1 |     4 |     4 | write   |
 | fact.prune               |      1 |    21 |     5 | write   |
 | fact.reset               |      1 |    14 |     5 | write   |
@@ -126,23 +128,26 @@ optimize available
 | leg.temporal             |      2 |    38 |    34 | visible |
 | media.asset              |      2 |    36 |     8 | visible |
 | media.cancel             |      1 |     3 |     2 | system  |
-| media.commit             |      1 |    21 |     4 | system  |
-| media.hold               |      1 |    21 |     3 | write   |
-| media.insert             |      1 |     3 |     3 | write   |
-| media.list               |      1 |     4 |     1 | system  |
+| media.commit             |      1 |    25 |     8 | system  |
+| media.created            |      1 |     4 |     1 | system  |
+| media.insert             |      1 |     5 |     4 | write   |
 | media.memory             |      1 |    11 |     1 | system  |
 | media.principal          |      1 |     3 |     1 | system  |
+| media.recheck_blob       |      1 |    17 |     6 | system  |
+| media.recheck_vector     |      1 |    17 |     5 | system  |
 | media.release            |      1 |     8 |     2 | system  |
 | media.stage              |      1 |     2 |     4 | system  |
-| media.thumb              |      2 |    37 |     8 | visible |
-| media.thumbnail          |      1 |    14 |     4 | write   |
+| media.thumb              |      2 |    38 |     9 | visible |
+| media.thumbnail          |      1 |    21 |    10 | write   |
 | media.unstage            |      1 |     8 |     3 | system  |
-| media.vector             |      1 |    21 |     5 | system  |
+| media.vector             |      1 |    21 |     6 | system  |
+| media.verify_r2          |      1 |    37 |    11 | visible |
+| media.verify_thumb       |      1 |    38 |     9 | visible |
 | memory.decide            |      1 |    36 |    15 | write   |
 | memory.edit              |      1 |    35 |    27 | write   |
 | memory.finish            |      1 |     4 |     2 | write   |
 | memory.forget            |      2 |    35 |     8 | write   |
-| memory.insert            |      2 |    18 |    38 | write   |
+| memory.insert            |      4 |    18 |    38 | write   |
 | memory.list              |      4 |    36 |     9 | visible |
 | memory.listed            |      1 |    35 |     8 | visible |
 | memory.manage            |      3 |    35 |     8 | review  |
@@ -157,7 +162,7 @@ optimize available
 | night.members            |      1 |    39 |    10 | system  |
 | night.pairs              |      1 |     3 |     1 | system  |
 | night.pins               |      1 |     3 |     2 | system  |
-| night.propose            |      1 |    12 |     8 | system  |
+| night.propose            |      1 |    13 |     9 | system  |
 | night.read               |      1 |     8 |     1 | system  |
 | night.scopes             |      1 |     3 |     2 | system  |
 | night.status             |      1 |     2 |     0 | system  |
@@ -184,10 +189,12 @@ optimize available
 | recall.frame             |      2 |    39 |    10 | visible |
 | recall.imprint           |      6 |    39 |    11 | visible |
 | recall.linked            |      3 |    38 |    10 | visible |
-| recall.profile_cards     |      4 |    39 |    11 | visible |
+| recall.profile_cards     |      4 |    39 |    12 | visible |
 | recall.profile_df        |      4 |    38 |    10 | visible |
 | recall.recheck           |     11 |    39 |    28 | visible |
 | recall.vector_scopes     |      1 |    11 |     1 | system  |
+| reflect.consent          |      1 |     6 |     1 | system  |
+| reflect.verify           |      3 |    37 |     9 | visible |
 | rerank.breaker           |      2 |     3 |     1 | system  |
 | review.edge              |      1 |    57 |    18 | review  |
 | review.edges             |      1 |    39 |    15 | review  |
@@ -227,12 +234,15 @@ optimize available
 | schema.0006.8            |      1 |     3 |     0 | system  |
 | schema.0007.0            |      1 |     3 |     0 | system  |
 | schema.0007.1            |      1 |     7 |     0 | system  |
+| schema.0007.10           |      1 |     1 |     0 | system  |
 | schema.0007.2            |      1 |    11 |     0 | system  |
 | schema.0007.3            |      1 |    11 |     0 | system  |
 | schema.0007.4            |      1 |     8 |     0 | system  |
 | schema.0007.5            |      1 |     4 |     0 | system  |
 | schema.0007.6            |      1 |     2 |     0 | system  |
 | schema.0007.7            |      1 |     3 |     0 | system  |
+| schema.0007.8            |      1 |     1 |     0 | system  |
+| schema.0007.9            |      1 |     2 |     0 | system  |
 | schema.1                 |      1 |     2 |     0 | system  |
 | schema.10                |      1 |     1 |     0 | system  |
 | schema.11                |      1 |     1 |     0 | system  |
@@ -342,20 +352,26 @@ optimize available
 | session.drop             |      1 |     8 |     3 | write   |
 | session.find             |      2 |    13 |     4 | visible |
 | session.flush_due        |      1 |    11 |     2 | system  |
-| session.flushed          |      1 |     3 |     4 | write   |
+| session.flushed          |      1 |     3 |     5 | write   |
 | session.index            |      1 |     6 |     4 | write   |
 | session.issue            |      1 |     5 |     4 | system  |
 | session.list             |      3 |    13 |     6 | visible |
 | session.open             |      2 |    13 |     5 | visible |
+| session.progress         |      1 |     2 |     1 | system  |
+| session.progress_clear   |      1 |     2 |     1 | write   |
+| session.progress_set     |      1 |     2 |     3 | write   |
 | session.prune            |      1 |     4 |     1 | system  |
+| session.reload           |      1 |     9 |     1 | system  |
 | session.remove           |      1 |     3 |     1 | write   |
 | session.revoke           |      1 |     4 |     2 | system  |
 | session.search           |      6 |    17 |     7 | visible |
-| session.seen             |      1 |     7 |     3 | visible |
+| session.seen             |      1 |     7 |     6 | visible |
+| session.seen_insert      |      1 |     5 |     3 | write   |
 | session.sweep            |      1 |     7 |     2 | system  |
+| session.sweep_seen       |      1 |     7 |     2 | system  |
 | session.turn             |      1 |     5 |    13 | write   |
 | session.turns            |      1 |     6 |     4 | visible |
-| session.unflushed        |      1 |     7 |     5 | system  |
+| session.unflushed        |      1 |    10 |     5 | system  |
 | settings                 |      1 |     2 |     0 | system  |
 | skill.activate           |      1 |    10 |     4 | system  |
 | skill.append             |      1 |     9 |     6 | system  |

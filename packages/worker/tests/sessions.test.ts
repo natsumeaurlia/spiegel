@@ -337,6 +337,16 @@ test("a search-only session stores no memory, a flush keeps tool calls but never
       409,
       { error: { code: "PRIVACY_HOLD", message: "PRIVACY_HOLD" } },
     ]);
+    for (const [path, method, json] of [
+      ["sessions/" + pii, "GET", undefined],
+      ["sessions/" + pii + "/flush", "POST", {}],
+      ["sessions/" + pii, "DELETE", undefined],
+      ["sessions/search", "POST", { query: "orchard", sessionId: pii }],
+    ] as const)
+      expect(await call(path, { token, method, json })).toEqual([
+        409,
+        { error: { code: "PRIVACY_HOLD", message: "PRIVACY_HOLD" } },
+      ]);
     expect(
       raw
         .query<{ n: number }, [string]>(

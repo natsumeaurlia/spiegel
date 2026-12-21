@@ -1074,3 +1074,129 @@ test("Free-tier queue enforces D1 call budget under a strict 50-call D1 cap acro
   expect(st.last_night_day).toBe(day(clock));
   expect(maxSeen).toBeLessThan(48);
 });
+
+test("Free-tier queue drains a 60-turn scan session and a 20k-char turn under a strict 50-call D1 cap (P1 F1)", async () => {
+  const h = new Database(":memory:"),
+    rawDb = sqlite(h);
+  await ensureSchema(rawDb);
+  let tickCalls = 0,
+    enforcing = false,
+    maxSeen = 0;
+  const count = () => {
+    if (!enforcing) return;
+    tickCalls++;
+    maxSeen = Math.max(maxSeen, tickCalls);
+    if (tickCalls > 50) throw Error("D1_LIMIT_EXCEEDED: " + tickCalls);
+  };
+  const strictDb: SqlLike = {
+    all(s, v) {
+      count();
+      return rawDb.all(s, v);
+    },
+    run(s, v) {
+      count();
+      return rawDb.run(s, v);
+    },
+    batch(ss) {
+      if (ss.length) count();
+      return rawDb.batch(ss);
+    },
+  };
+  let clock = Date.now() + 60000;
+  const deleted: string[] = [];
+  const deps: SpiegelDeps = {
+    db: strictDb,
+    scope: keysetPolicy({ partitionMode: "coarse" }),
+    privacy: defaultPrivacy(strictDb),
+    clock: () => clock,
+    config: freePreset(),
+    vectors: {
+      upsert: async () => {},
+      query: async () => [],
+      delete: async (ids) => {
+        deleted.push(...ids);
+      },
+    },
+  };
+  const api = createSpiegel(deps);
+  // 60-turn scan session
+  await api.sessions.append(owner, {
+    scope: "space",
+    sessionId: "scan60",
+    session: { chunking: "scan" },
+    messages: Array.from({ length: 60 }, (_, i) => ({
+      id: "s" + i,
+      role: "user" as const,
+      content: `Next task number ${i} about warehouse inventory audit`,
+      createdAt: clock,
+    })),
+  });
+  // Single 20,000-char turn session
+  await api.sessions.append(owner, {
+    scope: "space",
+    sessionId: "big20k",
+    session: { chunking: "scan" },
+    messages: [
+      {
+        id: "b1",
+        role: "user" as const,
+        content: "Long deployment runbook section ".repeat(625),
+        createdAt: clock + 1000,
+      },
+    ],
+  });
+  // Stage a pending external delete so every completed tick verifies delete handling runs.
+  await rawDb.run(
+    "INSERT INTO sp_external_deletes(target,ref,part,run_after) VALUES('vector','orphan-1','public',0)",
+  );
+  // Wait 11 minutes so both sessions are idle and due.
+  clock += 11 * 60000;
+  const readSess = async (id: string) =>
+    (
+      await rawDb.all<{ flushed_seq: number; last_seq: number }>(
+        "SELECT flushed_seq,last_seq FROM sp_sessions WHERE session_id=?",
+        [id],
+      )
+    )[0];
+  let prevScan = 0,
+    prevBig = 0,
+    sawProgress = false;
+  for (let tick = 0; tick < 40; tick++) {
+    tickCalls = 0;
+    enforcing = true;
+    try {
+      await api.jobs.queue();
+    } finally {
+      enforcing = false;
+    }
+    expect(tickCalls).toBeLessThanOrEqual(50);
+    expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+    const [health] = await rawDb.all<{ q: number | null }>(
+      "SELECT health_json->>'$.queue' q FROM sp_consolidation_state WHERE id=1",
+    );
+    expect(health.q).toBe(clock);
+    const s = await readSess("scan60"),
+      b = await readSess("big20k");
+    expect(s.flushed_seq).toBeGreaterThanOrEqual(prevScan);
+    expect(b.flushed_seq).toBeGreaterThanOrEqual(prevBig);
+    prevScan = s.flushed_seq;
+    prevBig = b.flushed_seq;
+    const prog = await rawDb.all("SELECT * FROM sp_session_progress");
+    if (prog.length) sawProgress = true;
+    if (
+      s.flushed_seq === s.last_seq &&
+      b.flushed_seq === b.last_seq &&
+      !prog.length
+    )
+      break;
+    clock += 300000;
+  }
+  const sEnd = await readSess("scan60"),
+    bEnd = await readSess("big20k");
+  expect(sEnd.flushed_seq).toBe(sEnd.last_seq);
+  expect(bEnd.flushed_seq).toBe(bEnd.last_seq);
+  expect(await rawDb.all("SELECT * FROM sp_session_progress")).toEqual([]);
+  expect(sawProgress).toBe(true);
+  expect(deleted).toContain("orphan-1");
+  expect(maxSeen).toBeLessThanOrEqual(50);
+});

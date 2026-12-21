@@ -174,7 +174,7 @@ export async function verifyToken(
     await limit(db, ip, TOKEN_FAILURES);
     throw Error("UNAUTHORIZED");
   }
-  await spend(db, r.id);
+  await spend(db, r.id, r.token_hash);
   return {
     tokenId: r.id,
     ref: r.ref,
@@ -183,17 +183,17 @@ export async function verifyToken(
     grants: JSON.parse(r.grants),
   };
 }
-const used = new Map<number, { window: number; count: number }>();
+const used = new Map<string, { window: number; count: number }>();
 /**
  * Counts requests with a valid token in memory and adds them to D1 thirty at a time, so most requests write nothing.
  * The limit of 120 a minute per token is shared across isolates in those steps.
  */
-async function spend(db: SqlDriver, id: number) {
+async function spend(db: SqlDriver, id: number, key: string) {
   const window = Math.floor(Date.now() / 60000),
-    u = used.get(id),
+    u = used.get(key),
     count = u?.window === window ? u.count + 1 : 1;
   if (used.size > 1000) used.clear();
-  used.set(id, { window, count });
+  used.set(key, { window, count });
   check(count <= 120, "RATE_LIMIT");
   if (count % 30 === 0) await limit(db, "token:" + id, 120, 30);
 }
