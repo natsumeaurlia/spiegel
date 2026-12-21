@@ -10,6 +10,7 @@ import {
   sessionsSchema,
   efficiencySchema,
   sessionsHardeningSchema,
+  sessionsReviewSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -58,6 +59,10 @@ try {
     sessionsHardeningSchema.join("").replace(/\s/g, ""),
     file("0008_sessions_hardening.sql"),
   );
+  assert.equal(
+    sessionsReviewSchema.join("").replace(/\s/g, ""),
+    file("0009_sessions_review.sql"),
+  );
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
   for (const s of [
     ...hardeningSchema,
@@ -67,6 +72,7 @@ try {
     ...sessionsSchema,
     ...efficiencySchema,
     ...sessionsHardeningSchema,
+    ...sessionsReviewSchema,
   ])
     await db.run(s);
   const migrations = await db.all(
@@ -83,6 +89,7 @@ try {
       "0006_sessions",
       "0007_efficiency",
       "0008_sessions_hardening",
+      "0009_sessions_review",
     ],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));

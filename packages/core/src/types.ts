@@ -100,6 +100,8 @@ export interface ScopePolicy<P extends Principal = Principal> {
 export interface WriteDecision {
   allowed: boolean;
   status: "proposed" | "approved";
+  /** True only when a caller's proposed status may be promoted by auto_approve_agent_writes. */
+  autoApproveEligible?: boolean;
   forceScope?: string;
   ownerRef?: string | null;
   reason?: string;
@@ -687,7 +689,12 @@ export interface AdminApi {
     top: { id: number; title: string; used: number }[];
   }>;
   settings(p: Principal): Promise<Settings>;
-  updateSettings(p: Principal, patch: Partial<Settings>): Promise<Settings>;
+  updateSettings(
+    p: Principal,
+    patch: Partial<Settings> & {
+      expected_auto_approve_agent_writes?: boolean;
+    },
+  ): Promise<Settings>;
   processNow(
     p: Principal,
     opts?: { limit?: number; retryExhausted?: boolean },
@@ -718,6 +725,8 @@ export interface JobsApi {
   queue(opts?: {
     limit?: number;
     budgetMs?: number;
+    /** Optional per-invocation D1 call budget cap; combined with runtime.d1Budget via Math.min. */
+    d1Budget?: number;
     /** Try external deletes that ran out of attempts again. */
     retryExhausted?: boolean;
   }): Promise<{ done: number; failed: number }>;

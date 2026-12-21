@@ -9,25 +9,42 @@ import {
   sessionsSchema,
   efficiencySchema,
   sessionsHardeningSchema,
+  sessionsReviewSchema,
 } from "./migration.ts";
 export const vocabSQL =
   "CREATE VIRTUAL TABLE IF NOT EXISTS sp_memory_fts_vocab USING fts5vocab(sp_memory_fts, 'row')";
-const applied = async (db: SqlDriver, name: string) =>
-  (await db.all("SELECT 1 FROM sp_migrations WHERE name=? LIMIT 1", [name]))
-    .length > 0;
+const MIGRATIONS = [
+  ["0002_hardening", hardeningSchema],
+  ["0003_indexes", indexSchema],
+  ["0004_profile", profileSchema],
+  ["0005_v3", v3Schema],
+  ["0006_sessions", sessionsSchema],
+  ["0007_efficiency", efficiencySchema],
+  ["0008_sessions_hardening", sessionsHardeningSchema],
+  ["0009_sessions_review", sessionsReviewSchema],
+] as const;
 export async function ensureSchema(db: SqlDriver) {
-  await db.run(initialSchema[0]);
-  if (!(await applied(db, "0001_init"))) await initial(db);
-  for (const [name, list] of [
-    ["0002_hardening", hardeningSchema],
-    ["0003_indexes", indexSchema],
-    ["0004_profile", profileSchema],
-    ["0005_v3", v3Schema],
-    ["0006_sessions", sessionsSchema],
-    ["0007_efficiency", efficiencySchema],
-    ["0008_sessions_hardening", sessionsHardeningSchema],
-  ] as const)
-    if (!(await applied(db, name)))
+  let names: Set<string>;
+  try {
+    names = new Set(
+      (
+        await db.all<{ name: string }>(
+          "SELECT name FROM sp_migrations LIMIT 64",
+        )
+      ).map((x) => x.name),
+    );
+  } catch {
+    await db.run(initialSchema[0]);
+    names = new Set();
+  }
+  if (names.has("0001_init") && MIGRATIONS.every(([name]) => names.has(name)))
+    return;
+  if (!names.has("0001_init")) {
+    await db.run(initialSchema[0]);
+    await initial(db);
+  }
+  for (const [name, list] of MIGRATIONS)
+    if (!names.has(name))
       await db.batch([
         ...list.map((s, i) => stmt(`schema.${name.slice(0, 4)}.${i}`, raw(s))),
         stmt(

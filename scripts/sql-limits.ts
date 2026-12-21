@@ -61,6 +61,7 @@ try {
     "0006_sessions.sql",
     "0007_efficiency.sql",
     "0008_sessions_hardening.sql",
+    "0009_sessions_review.sql",
   ]
     .map((f) => readFileSync("packages/core/migrations/" + f, "utf8"))
     .join("\n");

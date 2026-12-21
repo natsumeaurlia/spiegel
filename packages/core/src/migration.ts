@@ -157,3 +157,7 @@ export const sessionsHardeningSchema = [
   "CREATE TABLE IF NOT EXISTS sp_session_progress (\n  session_pk INTEGER PRIMARY KEY REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  turn_seq INTEGER NOT NULL,\n  chunk_index INTEGER NOT NULL DEFAULT 0\n);",
   "INSERT OR IGNORE INTO sp_session_seen (session_pk, client_msg_id, expires_at)\n  SELECT session_pk, client_msg_id, expires_at FROM sp_session_turns;",
 ];
+// Generated from migrations/0009_sessions_review.sql.
+export const sessionsReviewSchema = [
+  "CREATE TABLE IF NOT EXISTS sp_session_review (\n  session_pk INTEGER NOT NULL REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  seq INTEGER NOT NULL,\n  PRIMARY KEY (session_pk, seq)\n);",
+];
