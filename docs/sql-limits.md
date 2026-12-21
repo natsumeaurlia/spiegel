@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 585 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 593 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -9,7 +9,7 @@ The harness captures statement shapes exercised by the SDK, HTTP, contract and b
 A1 checks vocabulary availability, A2 checks JSON joins and membership, A12 checks cascading removal and A14 checks indexed loop order. Plans below include the actual graph statements.
 
 ```text
-A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions 0007_efficiency 0008_sessions_hardening 0009_sessions_review
+A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions 0007_efficiency 0008_sessions_hardening 0009_sessions_review 0010_session_window
 A1 {"fts5vocab":true}
 A2 JOIN and IN passed
 A12 FK cascade and pruning passed
@@ -37,11 +37,11 @@ sweep.next SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH q USING INTEGER PR
 stats.backfill SEARCH m USING INTEGER PRIMARY KEY (rowid>? AND rowid<?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?)
 digest.stale SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH b USING PRIMARY KEY (digest_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target (target_id=?) -> SEARCH sp_pair_reads USING PRIMARY KEY (memory_id=?)
 proposal.orphaned SEARCH q USING INTEGER PRIMARY KEY (rowid>?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?)
-queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
-budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
-media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
-checked_shapes 585
+budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
+queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
+media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+checked_shapes 593
 optimize available
 ```
 
@@ -249,6 +249,7 @@ optimize available
 | schema.0008.2                 |      1 |     1 |     0 | system  |
 | schema.0008.3                 |      1 |     1 |     0 | system  |
 | schema.0009.0                 |      1 |     1 |     0 | system  |
+| schema.0010.0                 |      1 |     1 |     0 | system  |
 | schema.1                      |      1 |     2 |     0 | system  |
 | schema.10                     |      1 |     1 |     0 | system  |
 | schema.11                     |      1 |     1 |     0 | system  |
@@ -355,7 +356,7 @@ optimize available
 | session.caller_check          |      1 |     3 |     1 | system  |
 | session.cap                   |      1 |    13 |     2 | system  |
 | session.context               |      1 |     7 |     4 | visible |
-| session.create                |      1 |     8 |    14 | write   |
+| session.create                |      2 |    12 |    16 | write   |
 | session.drop                  |      2 |    16 |    15 | write   |
 | session.find                  |      2 |    13 |     4 | visible |
 | session.flush_due             |      1 |    11 |     2 | system  |
@@ -388,8 +389,11 @@ optimize available
 | session.sweep_seen            |      1 |     7 |     2 | system  |
 | session.turn                  |      1 |     9 |    16 | write   |
 | session.turns                 |      1 |     6 |     4 | visible |
-| session.unflushed             |      1 |    10 |     5 | system  |
+| session.unflushed             |      1 |    18 |     7 | system  |
 | session.unflushed_page        |      1 |     9 |     5 | system  |
+| session.window                |      1 |     2 |     1 | system  |
+| session.window_clear          |      2 |    16 |    10 | write   |
+| session.window_set            |      3 |    19 |    15 | write   |
 | settings                      |      1 |     2 |     0 | system  |
 | skill.activate                |      1 |    10 |     4 | system  |
 | skill.append                  |      1 |     9 |     6 | system  |

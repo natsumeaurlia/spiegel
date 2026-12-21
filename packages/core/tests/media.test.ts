@@ -175,7 +175,7 @@ async function base(consent = true) {
         [id],
       )
     )[0];
-  return { db, api, log, hooks, r2, deletes, asset, memory };
+  return { db, deps, api, log, hooks, r2, deletes, asset, memory };
 }
 const fails = (p: Promise<unknown>) =>
   p.then(
@@ -1152,4 +1152,70 @@ test("M4: consent withdrawal during upload stops next image and during getBytes 
     return res;
   };
   expect(await env5.api.media.getBytes(owner, ok5.media[0].id)).toBeNull();
+});
+
+test("Round 8 C: invalid forceScope rejects before Vision calls and budget reservation", async () => {
+  const basePolicy = keysetPolicy();
+  const invalidScopes: unknown[] = ["", "!team", "x".repeat(65), 123];
+  for (const bad of invalidScopes) {
+    const env = await base();
+    let visionCalls = 0;
+    env.hooks.see = async () => {
+      visionCalls++;
+      return seeing();
+    };
+    const badApi = createSpiegel({
+      ...env.deps,
+      scope: {
+        ...basePolicy,
+        async writable() {
+          return {
+            allowed: true,
+            status: "proposed" as const,
+            forceScope: bad as string,
+          };
+        },
+      },
+    });
+    await expect(
+      badApi.media.retainWithMedia(owner, {
+        scope: "space",
+        body: "Photo with invalid forceScope",
+        media: [{ bytes: png, mimeType: "image/png", thumbnailBytes: gif }],
+      }),
+    ).rejects.toThrow("FORBIDDEN");
+    expect(visionCalls).toBe(0);
+    expect(await env.db.all("SELECT * FROM sp_budget")).toEqual([]);
+    expect(await env.db.all("SELECT * FROM sp_memories")).toEqual([]);
+    expect(await env.db.all("SELECT * FROM sp_media_assets")).toEqual([]);
+  }
+
+  // Control: matching forceScope:"space" proceeds through Vision and stores memory + asset.
+  const okEnv = await base();
+  let okCalls = 0;
+  okEnv.hooks.see = async () => {
+    okCalls++;
+    return seeing();
+  };
+  const okApi = createSpiegel({
+    ...okEnv.deps,
+    scope: {
+      ...basePolicy,
+      async writable() {
+        return {
+          allowed: true,
+          status: "proposed" as const,
+          forceScope: "space",
+        };
+      },
+    },
+  });
+  const ok = await okApi.media.retainWithMedia(owner, {
+    scope: "space",
+    body: "Photo with valid forceScope",
+    media: [{ bytes: png, mimeType: "image/png", thumbnailBytes: gif }],
+  });
+  expect(okCalls).toBeGreaterThan(0);
+  expect(ok.memories).toHaveLength(1);
+  expect(ok.media).toHaveLength(1);
 });

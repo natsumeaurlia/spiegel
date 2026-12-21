@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { test, expect, afterAll } from "bun:test";
 import { appendFileSync } from "node:fs";
-import { createSpiegel } from "../src";
+import { createSpiegel, freePreset } from "../src";
 import { sqlite } from "../src/drivers/sqlite";
 import { ensureSchema, vocabSQL } from "../src/schema";
 import {
@@ -1391,6 +1391,16 @@ test("P1 X1: upgrading a 0001..0007 database applies 0008_sessions_hardening, ba
     ),
   ).toEqual([{ name: "0008_sessions_hardening" }]);
   expect(
+    await db.all<{ name: string }>(
+      "SELECT name FROM sp_migrations WHERE name='0010_session_window'",
+    ),
+  ).toEqual([{ name: "0010_session_window" }]);
+  expect(
+    await db.all<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='sp_session_window'",
+    ),
+  ).toEqual([{ name: "sp_session_window" }]);
+  expect(
     await db.all<{ client_msg_id: string }>(
       "SELECT client_msg_id FROM sp_session_seen WHERE session_pk=?",
       [sessionPk],
@@ -1854,6 +1864,14 @@ test("Round 4 AA3: manual flush with status proposed at maxChunks=16 keeps turn 
     messages: [say("t18", "user", `${chunkText} #17`)],
   });
   clock.now += 11 * MIN;
+  // Pass 1 completes the pinned page (turn 17) and clears sp_session_window; pass 2 flushes turn 18 as approved.
+  await flushDueSessions(d, { idleMs: 600_000 });
+  const afterPage = (await memories()).filter(
+    (m) => m.source_ref === "session:aa3.manual17",
+  );
+  expect(afterPage).toHaveLength(17);
+  expect(afterPage.every((m) => m.status === "proposed")).toBe(true);
+  expect(await db.all("SELECT * FROM sp_session_window")).toEqual([]);
   await flushDueSessions(d, { idleMs: 600_000 });
   const rows = (await memories()).filter(
     (m) => m.source_ref === "session:aa3.manual17",
@@ -2929,4 +2947,422 @@ test("Round 7 (4): empty forceScope is rejected across retain, append and flush 
   expect(
     await db.all("SELECT scope_key FROM sp_memories WHERE scope_key='space'"),
   ).toEqual([{ scope_key: "space" }]);
+});
+
+test("Round 8 A: sp_session_window preserves chunk boundaries across Free-tier queue resumes and retries", async () => {
+  const { d, db, clock, api } = await fixture();
+  const base = keysetPolicy();
+  const freeDeps: SpiegelDeps = { ...d, config: freePreset() };
+  const freeSpiegel = createSpiegel(freeDeps);
+  await freeSpiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+
+  // 502 turns: 15,990 x's + 500 'a' + 'Special note'
+  const msgs502 = [
+    say("c1", "user", "x".repeat(15_990)),
+    ...Array.from({ length: 500 }, (_, i) => say(`a${i + 2}`, "user", "a")),
+    say("last", "user", "Special note"),
+  ];
+  for (let i = 0; i < msgs502.length; i += 100) {
+    await api.append(owner, {
+      scope: "space",
+      sessionId: "r8.split",
+      messages: msgs502.slice(i, i + 100),
+    });
+  }
+
+  const bot: Principal = {
+    kind: "agent",
+    ref: "agent:split-bot",
+    scopeKeys: ["space"],
+    grants: ["read", "write"],
+  };
+  const preChunks: [number, string, string][] = [];
+  const preSeen = new Set<string>();
+  const actualChunks: [number, string, string][] = [];
+  const actualSeen = new Set<string>();
+  const recordActual = (input: Parameters<typeof base.writable>[2]) => {
+    const k = input.idempotencyKey;
+    if (k && !actualSeen.has(k)) {
+      actualSeen.add(k);
+      actualChunks.push([input.source?.seq ?? -1, k, input.body]);
+    }
+  };
+  const botPolicy = {
+    ...base,
+    async writable(
+      p: Principal,
+      k: string,
+      input: Parameters<typeof base.writable>[2],
+    ) {
+      if (
+        p.ref === bot.ref &&
+        input.body.includes("Special note") &&
+        input.body !== "user: Special note"
+      )
+        return { allowed: false, status: "proposed" as const };
+      if (p.ref === bot.ref && input.body !== "session") {
+        const key = input.idempotencyKey!;
+        if (!preDone && !preSeen.has(key)) {
+          preSeen.add(key);
+          preChunks.push([input.source?.seq ?? -1, key, input.body]);
+        } else {
+          recordActual(input);
+        }
+      }
+      return base.writable(p, k, input);
+    },
+  };
+  const queueSpiegel = createSpiegel({
+    ...freeDeps,
+    scope: {
+      ...base,
+      async writable(p, k, input) {
+        if (input.body !== "session" && input.idempotencyKey)
+          recordActual(input);
+        return base.writable(p, k, input);
+      },
+    },
+  });
+  let preDone = false;
+  const first = await sessions({ ...freeDeps, scope: botPolicy }).flush(
+    bot,
+    "r8.split",
+    { status: "proposed" },
+  );
+  preDone = true;
+  expect(first.retained).toBe(14);
+  expect(preChunks).toHaveLength(19);
+  expect(preChunks.at(-1)?.[0]).toBe(18);
+  expect(preChunks.at(-1)?.[1]).toEndWith(":502:502:0");
+  expect(preChunks.at(-1)?.[2]).toBe("user: Special note");
+
+  // Advance 11m and run Free-tier queue tick 1 (maxChunks=2), then verify bot retry succeeds.
+  clock.now += 11 * MIN;
+  await queueSpiegel.jobs.queue();
+  const afterTick1 = (await api.get(owner, "r8.split"))!.session.flushedSeq;
+  expect(afterTick1).toBeLessThan(502);
+  expect(
+    await db.all<{ page_upto: number }>(
+      "SELECT page_upto FROM sp_session_window WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r8.split')",
+    ),
+  ).toEqual([{ page_upto: 501 }]);
+  await sessions({ ...freeDeps, scope: botPolicy }).flush(bot, "r8.split", {
+    status: "proposed",
+  });
+
+  // Drain remaining chunks through Free-tier queue.
+  for (let i = 0; i < 6; i++) {
+    if ((await api.get(owner, "r8.split"))!.session.flushedSeq >= 502) break;
+    await queueSpiegel.jobs.queue();
+  }
+  expect((await api.get(owner, "r8.split"))!.session.flushedSeq).toBe(502);
+  expect(actualChunks).toEqual(preChunks);
+  const saved502 = await db.all<{
+    source_seq: number;
+    body: string;
+    status: string;
+  }>(
+    "SELECT source_seq,body,status FROM sp_memories WHERE source_ref='session:r8.split' ORDER BY source_seq",
+  );
+  expect(saved502).toHaveLength(19);
+  expect(saved502.map((r) => [r.source_seq, r.body])).toEqual(
+    preChunks.map(([seq, , body]): [number, string] => [seq, body]),
+  );
+  expect(saved502.every((r) => r.status === "proposed")).toBe(true);
+  expect(await db.all("SELECT * FROM sp_session_window")).toEqual([]);
+  expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+
+  // 501 short turns (no long turn) with initial maxChunks=1 also keeps exact pre-check parity.
+  const msgs501 = Array.from({ length: 501 }, (_, i) =>
+    say(`s${i + 1}`, "user", "b"),
+  );
+  for (let i = 0; i < msgs501.length; i += 100) {
+    await api.append(owner, {
+      scope: "space",
+      sessionId: "r8.short501",
+      messages: msgs501.slice(i, i + 100),
+    });
+  }
+  const preShort: [number, string, string][] = [];
+  const preShortSeen = new Set<string>();
+  const actualShort: [number, string, string][] = [];
+  const actualShortSeen = new Set<string>();
+  let shortDone = false;
+  await sessions({
+    ...freeDeps,
+    scope: {
+      ...base,
+      async writable(p, k, input) {
+        if (!shortDone && input.body !== "session" && input.idempotencyKey) {
+          if (!preShortSeen.has(input.idempotencyKey)) {
+            preShortSeen.add(input.idempotencyKey);
+            preShort.push([
+              input.source?.seq ?? -1,
+              input.idempotencyKey,
+              input.body,
+            ]);
+          } else if (!actualShortSeen.has(input.idempotencyKey)) {
+            actualShortSeen.add(input.idempotencyKey);
+            actualShort.push([
+              input.source?.seq ?? -1,
+              input.idempotencyKey,
+              input.body,
+            ]);
+          }
+        }
+        return base.writable(p, k, input);
+      },
+    },
+  }).flush(bot, "r8.short501", { status: "proposed", maxChunks: 1 });
+  shortDone = true;
+  expect(
+    await db.all<{ page_upto: number }>(
+      "SELECT page_upto FROM sp_session_window WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r8.short501')",
+    ),
+  ).toEqual([{ page_upto: 500 }]);
+  const shortQueue = createSpiegel({
+    ...freeDeps,
+    scope: {
+      ...base,
+      async writable(p, k, input) {
+        if (
+          input.body !== "session" &&
+          input.idempotencyKey &&
+          !actualShortSeen.has(input.idempotencyKey)
+        ) {
+          actualShortSeen.add(input.idempotencyKey);
+          actualShort.push([
+            input.source?.seq ?? -1,
+            input.idempotencyKey,
+            input.body,
+          ]);
+        }
+        return base.writable(p, k, input);
+      },
+    },
+  });
+  clock.now += 11 * MIN;
+  for (let i = 0; i < 6; i++) {
+    if ((await api.get(owner, "r8.short501"))!.session.flushedSeq >= 501) break;
+    await shortQueue.jobs.queue();
+  }
+  expect(actualShort).toEqual(preShort);
+  const savedShort = await db.all<{
+    source_seq: number;
+    body: string;
+    status: string;
+  }>(
+    "SELECT source_seq,body,status FROM sp_memories WHERE source_ref='session:r8.short501' ORDER BY source_seq",
+  );
+  expect(savedShort.map((r) => [r.source_seq, r.body])).toEqual(
+    preShort.map(([seq, , body]): [number, string] => [seq, body]),
+  );
+  expect(savedShort.every((r) => r.status === "proposed")).toBe(true);
+  expect(await db.all("SELECT * FROM sp_session_window")).toEqual([]);
+  expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+});
+
+test("Round 8 B: flushDueSessions deducts D1 calls on failed sessions so strict budgets release all locks", async () => {
+  const { d, db, clock, api } = await fixture();
+  const base = keysetPolicy();
+  const makeLimited = (limit: number) => {
+    let calls = 0;
+    let enforcing = false;
+    const bump = () => {
+      if (!enforcing) return;
+      if (++calls > limit) throw Error("D1_LIMIT_" + limit);
+    };
+    const driver: SqlDriver = {
+      all: (q, b) => {
+        bump();
+        return db.all(q, b);
+      },
+      run: (q, b) => {
+        bump();
+        return db.run(q, b);
+      },
+      batch: (ss) => {
+        if (ss.length) bump();
+        return db.batch(ss);
+      },
+    };
+    return {
+      driver,
+      start: () => {
+        calls = 0;
+        enforcing = true;
+      },
+      stop: () => {
+        enforcing = false;
+        return calls;
+      },
+    };
+  };
+
+  // 3 due sessions with forceScope:"" under strict d1Budget:9.
+  for (let i = 1; i <= 3; i++) {
+    await api.append(owner, {
+      scope: "space",
+      sessionId: `r8.b3.${i}`,
+      messages: [say(`m${i}`, "user", `Failing empty scope turn ${i}`)],
+    });
+  }
+  clock.now += 11 * MIN;
+  const emptyForce = {
+    ...base,
+    async writable() {
+      return {
+        allowed: true,
+        status: "proposed" as const,
+        forceScope: "",
+      };
+    },
+  };
+  const lim9 = makeLimited(9);
+  lim9.start();
+  const dueRes = await flushDueSessions(
+    { ...d, db: lim9.driver, scope: emptyForce },
+    { d1Budget: 9 },
+  );
+  const used9 = lim9.stop();
+  expect(dueRes.failed).toBeGreaterThan(0);
+  expect(used9).toBeLessThanOrEqual(9);
+  expect(await db.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+
+  // 9 due sessions with forceScope:"" under jobs.queue({ d1Budget: 26 }).
+  for (let i = 4; i <= 9; i++) {
+    await api.append(owner, {
+      scope: "space",
+      sessionId: `r8.b9.${i}`,
+      messages: [say(`m${i}`, "user", `Queue budget turn ${i}`)],
+    });
+  }
+  clock.now += 11 * MIN;
+  const lim26 = makeLimited(26);
+  const qEmpty = createSpiegel({ ...d, db: lim26.driver, scope: emptyForce });
+  lim26.start();
+  await qEmpty.jobs.queue({ d1Budget: 26 });
+  const used26 = lim26.stop();
+  expect(used26).toBeLessThanOrEqual(26);
+  expect(await db.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+  const [st1] = await db.all<{ health_json: string }>(
+    "SELECT health_json FROM sp_consolidation_state WHERE id=1",
+  );
+  expect(JSON.parse(st1.health_json).queue).toBe(clock.now);
+
+  // Same 9 sessions with standard policy + MAX_SAFE_INTEGER collision -> stays <= 26, no leaked locks.
+  const spiegel = createSpiegel(d);
+  const dueIds = await db.all<{ session_id: string }>(
+    "SELECT session_id FROM sp_sessions WHERE session_id LIKE 'r8.b%'",
+  );
+  for (const { session_id } of dueIds) {
+    await spiegel.retain(owner, {
+      scope: "space",
+      body: "Existing max seq session record",
+      source: {
+        type: "session",
+        ref: "session:" + session_id,
+        seq: Number.MAX_SAFE_INTEGER,
+      },
+      chunk: "none",
+    });
+  }
+  const lim26Std = makeLimited(26);
+  const qStd = createSpiegel({ ...d, db: lim26Std.driver });
+  lim26Std.start();
+  await qStd.jobs.queue({ d1Budget: 26 });
+  const used26Std = lim26Std.stop();
+  expect(used26Std).toBeLessThanOrEqual(26);
+  expect(await db.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+  const [st2] = await db.all<{ health_json: string }>(
+    "SELECT health_json FROM sp_consolidation_state WHERE id=1",
+  );
+  expect(JSON.parse(st2.health_json).queue).toBe(clock.now);
+});
+
+test("Round 8 D: rejected forced-scope append leaves no sp_sessions row so owner settings apply", async () => {
+  const { d, db, clock, api, memories } = await fixture();
+  const base = keysetPolicy();
+  const spaceBot: Principal = {
+    kind: "agent",
+    ref: "agent:space-only",
+    scopeKeys: ["space"],
+    grants: ["read", "write"],
+  };
+  const forceTeam = {
+    ...base,
+    async writable(
+      p: Principal,
+      k: string,
+      input: Parameters<typeof base.writable>[2],
+    ) {
+      if (p.ref === spaceBot.ref)
+        return {
+          allowed: true,
+          status: "proposed" as const,
+          forceScope: "team",
+        };
+      return base.writable(p, k, input);
+    },
+  };
+  await expect(
+    sessions({ ...d, scope: forceTeam }).append(spaceBot, {
+      scope: "space",
+      sessionId: "draft",
+      session: {
+        retentionDays: 0,
+        document: false,
+        dropSavedTurns: true,
+        title: "Injected settings",
+      },
+      messages: [say("x1", "user", "Should not create team session")],
+    }),
+  ).rejects.toThrow("FORBIDDEN");
+  expect(
+    await db.all("SELECT * FROM sp_sessions WHERE session_id='draft'"),
+  ).toEqual([]);
+
+  // Owner subsequently creates draft in team with retentionDays:2 and document:true.
+  const ownerTeam: Principal = {
+    kind: "owner",
+    ref: "owner",
+    scopeKeys: ["space", "team"],
+  };
+  await api.append(ownerTeam, {
+    scope: "team",
+    sessionId: "draft",
+    session: { retentionDays: 2, document: true, dropSavedTurns: false },
+    messages: [say("o1", "user", "Owner draft note for team")],
+  });
+  const got = await api.get(ownerTeam, "draft");
+  expect(got?.session).toMatchObject({
+    scope: "team",
+    retentionDays: 2,
+    documentEnabled: true,
+    dropSavedTurns: false,
+  });
+  expect(got?.turns[0].expiresAt).toBe(got!.turns[0].createdAt + 2 * DAY);
+  clock.now += 11 * MIN;
+  expect((await flushDueSessions(d)).sessions).toBe(1);
+  expect(
+    (await memories()).filter((m) => m.source_ref === "session:draft"),
+  ).toHaveLength(1);
+
+  // Control: bot that IS readable on team succeeds on first append.
+  const teamBot: Principal = {
+    kind: "agent",
+    ref: "agent:space-only",
+    scopeKeys: ["space", "team"],
+    grants: ["read", "write"],
+  };
+  const ok = await sessions({ ...d, scope: forceTeam }).append(teamBot, {
+    scope: "space",
+    sessionId: "draft.ok",
+    session: { retentionDays: 3 },
+    messages: [say("ok1", "user", "Allowed team forced append")],
+  });
+  expect(ok.scope).toBe("team");
+  expect(ok.inserted).toBe(1);
 });

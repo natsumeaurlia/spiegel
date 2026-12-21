@@ -161,3 +161,7 @@ export const sessionsHardeningSchema = [
 export const sessionsReviewSchema = [
   "CREATE TABLE IF NOT EXISTS sp_session_review (\n  session_pk INTEGER NOT NULL REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  seq INTEGER NOT NULL,\n  PRIMARY KEY (session_pk, seq)\n);",
 ];
+// Generated from migrations/0010_session_window.sql.
+export const sessionWindowSchema = [
+  "CREATE TABLE IF NOT EXISTS sp_session_window (\n  session_pk INTEGER PRIMARY KEY REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  page_upto INTEGER NOT NULL\n);",
+];

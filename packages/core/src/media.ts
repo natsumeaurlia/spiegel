@@ -513,6 +513,14 @@ export function media(d: SpiegelDeps): MediaApi {
       );
       const decision = await d.scope.writable(p, input.scope, input);
       check(decision.allowed, "FORBIDDEN");
+      const scopeKey = decision.forceScope ?? input.scope;
+      check(
+        typeof scopeKey === "string" &&
+          scopeKey.length > 0 &&
+          scopeKey.length <= 64 &&
+          !scopeKey.startsWith("!"),
+        "FORBIDDEN",
+      );
       const [suspended] = await read<{ n: number }>(
         d.db,
         stmt(
@@ -576,14 +584,6 @@ export function media(d: SpiegelDeps): MediaApi {
         "[Image attachment]";
       const given = input.tags ?? [];
       const { media: _media, ...rest } = input;
-      const scopeKey = decision.forceScope ?? input.scope;
-      check(
-        typeof scopeKey === "string" &&
-          scopeKey.length > 0 &&
-          scopeKey.length <= 64 &&
-          !scopeKey.startsWith("!"),
-        "FORBIDDEN",
-      );
       const part = encodeURIComponent(d.scope.partitionOf(scopeKey));
       const time = now(d);
       const rows = images.map((x, i) => [
