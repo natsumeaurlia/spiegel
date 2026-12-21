@@ -409,6 +409,42 @@ test("held image text answers 409 and keeps the bytes out of R2", async () => {
   expect(
     (await send("/api/media/" + r.memory.media[0].id, { token })).status,
   ).toBe(404);
+
+  // M1: sensitive text past the 2000-char OCR storage cut and Vision overflow (> 64000 chars) both hold without R2 put.
+  see({ ...seeing, ocr_text: "a".repeat(2500) + "病歴" });
+  const pastCut = await send("/api/retain/media", {
+    token,
+    json: {
+      scope: "space",
+      body: "Long OCR photo",
+      media: [{ dataBase64: b64(png), mimeType: "image/png" }],
+    },
+  });
+  expect(pastCut.status).toBe(409);
+  const pastCutBody = (await pastCut.json()) as {
+    error: { code: string };
+    memory: { privacy_state: string; media: Asset[] };
+  };
+  expect(pastCutBody.error.code).toBe("PRIVACY_HOLD");
+  expect(pastCutBody.memory.privacy_state).toBe("held");
+
+  see({ ...seeing, ocr_text: "a".repeat(64001) });
+  const overflow = await send("/api/retain/media", {
+    token,
+    json: {
+      scope: "space",
+      body: "Overflow OCR photo",
+      media: [{ dataBase64: b64(png), mimeType: "image/png" }],
+    },
+  });
+  expect(overflow.status).toBe(409);
+  const overflowBody = (await overflow.json()) as {
+    error: { code: string };
+    memory: { privacy_state: string };
+  };
+  expect(overflowBody.error.code).toBe("PRIVACY_HOLD");
+  expect(overflowBody.memory.privacy_state).toBe("held");
+  expect([...r2.keys()].filter((k) => k.startsWith("media/"))).toEqual([]);
 });
 
 test("reflect is a read: a read token may call it, a write-only token may not", async () => {
