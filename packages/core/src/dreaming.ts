@@ -597,7 +597,8 @@ export const nightly = (async (
       ),
       stmt(
         "brief.epoch",
-        sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND (SELECT count(*) FROM sp_memories WHERE status='approved' AND kind IN ('rule','decision','denial') AND (approved_at>brief_epoch_at OR lifecycle='superseded'))>=20`,
+        // The second half settles the additions before they outgrow their own share, which would push the first of them out.
+        sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND ((SELECT count(*) FROM sp_memories WHERE status='approved' AND kind IN ('rule','decision','denial','preference') AND (approved_at>brief_epoch_at OR (lifecycle='superseded' AND updated_at>brief_epoch_at)))>=20 OR (SELECT total(min(length(title)+length(body),300)+24) FROM sp_memories WHERE status='approved' AND lifecycle='current' AND authority<>'observed' AND kind IN ('rule','decision','denial','preference') AND approved_at>brief_epoch_at)>${s.config.brief.tokens * 3 * (s.config.brief.shares.append ?? 0)})`,
       ),
     ]);
   }

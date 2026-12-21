@@ -97,14 +97,17 @@ export const defaults: SpiegelConfig = {
     tokens: 1500,
     shares: {
       rule: 0.25,
-      denial: 0.15,
-      decision: 0.2,
-      exception: 0.1,
-      index: 0.05,
-      recent: 0.1,
-      card: 0.05,
-      topic: 0.05,
-      skills: 0.05,
+      denial: 0.13,
+      decision: 0.18,
+      preference: 0.07,
+      append: 0.1,
+      exception: 0.06,
+      open: 0.04,
+      index: 0.02,
+      recent: 0.07,
+      card: 0.03,
+      topic: 0.03,
+      skills: 0.02,
     },
   },
   calibration: {
@@ -175,6 +178,16 @@ export type SettingsRow = Omit<
   rerank_paused_until: number | null;
   rerank_failures: number;
 };
+/** A stored `{tokens}` keeps the default shares, so a share added in a new version reaches old installations. */
+function nested(...layers: unknown[]) {
+  const all = layers.filter(
+    (x): x is Partial<SpiegelConfig["brief"]> => !!x && typeof x === "object",
+  );
+  return {
+    ...Object.assign({}, ...all),
+    shares: Object.assign({}, ...all.map((x) => x.shares)),
+  } as SpiegelConfig["brief"];
+}
 export function unpack(r: SettingsRow, d: SpiegelDeps) {
   const { config_json, ...x } = r;
   const stored = JSON.parse(config_json) as Record<string, unknown>;
@@ -194,6 +207,7 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
       ...defaults,
       ...stored,
       ...d.config,
+      brief: nested(defaults.brief, stored.brief, d.config?.brief),
       autoApproveAgentWrites: auto_approve_agent_writes,
     } as SpiegelConfig,
   };

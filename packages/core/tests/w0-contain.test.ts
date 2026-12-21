@@ -6,6 +6,7 @@ import { ensureSchema } from "../src/schema";
 import { createSpiegel } from "../src/api";
 import { defaultPrivacy, keysetPolicy } from "../src/policy";
 import { flushDueSessions } from "../src/session-store";
+import { nightly } from "../src/dreaming";
 import { extractAtomicFacts } from "../src/extract";
 import { settings } from "../src/settings";
 import { store } from "../src/store";
@@ -682,4 +683,124 @@ test("review attaches pending successor candidates across revise and empty appro
       .query("SELECT state FROM sp_edges WHERE src_id=? AND dst_id=?")
       .get(prop.id, targetA.id),
   ).toEqual({ state: "rejected" });
+});
+
+test("brief shows the newest rule, stays stable until the epoch and never lists unconfirmed rules", async () => {
+  const f = await boot();
+  for (let i = 0; i < 400; i++)
+    await save(f, owner, `note ${i} about topic ${i % 17}`);
+  const first = await save(f, owner, "Never force push to main", "rule", {
+    title: "Force push",
+  });
+  const has = async (id: number) =>
+    (await f.api.brief(owner, {})).segments.some((s) => s.ids.includes(id));
+  expect(await has(first.id)).toBe(true);
+  const ids: number[] = [];
+  for (let i = 1; i <= 80; i++)
+    ids.push(
+      (
+        await save(
+          f,
+          owner,
+          `Rule ${i}: ` +
+            "keep the deployment steps in the release checklist and confirm the region before running any schema change for shared DB".slice(
+              0,
+              120,
+            ),
+          "rule",
+        )
+      ).id,
+    );
+  expect(await has(ids.at(-1)!)).toBe(true);
+  f.raw.run("UPDATE sp_settings SET brief_epoch_at=? WHERE id=1", [f.now()]);
+  const a = await f.api.brief(owner, {});
+  expect(a.segments[0].ids).toContain(ids.at(-1)!);
+  expect(a.segments[0].ids).toEqual(
+    [...a.segments[0].ids].sort((x, y) => x - y),
+  );
+  const late = await save(f, owner, "Use bun for every script", "rule");
+  const b = await f.api.brief(owner, {});
+  expect(b.text.startsWith(a.text.slice(0, a.cache.stable_chars))).toBe(true);
+  expect(b.segments.find((s) => s.name === "append")?.ids).toEqual([late.id]);
+  expect(b.text.length).toBeLessThanOrEqual(1500 * 3 + 200);
+});
+
+test("additions settle before pushing each other from brief", async () => {
+  const f = await boot();
+  const text = (kind: string, i: number) =>
+    `${kind} ${i}: ` +
+    "keep the release checklist open and confirm the region before running any schema change for shared DB";
+  for (const kind of ["rule", "denial", "decision", "preference"])
+    for (let i = 0; i < 20; i++) await save(f, owner, text(kind, i), kind);
+  f.raw.run("UPDATE sp_settings SET brief_epoch_at=? WHERE id=1", [f.now()]);
+  const added: number[] = [];
+  for (let i = 100; i < 106; i++)
+    added.push((await save(f, owner, text("rule", i), "rule")).id);
+  const shown = async () => {
+    const ids = (await f.api.brief(owner, {})).segments
+      .filter((s) => s.stable)
+      .flatMap((s) => s.ids);
+    return added.filter((id) => ids.includes(id)).length;
+  };
+  // Six changes are too few for the count, but they no longer fit in the list of additions.
+  expect(await shown()).toBeLessThan(6);
+  f.tick(86400_000);
+  await nightly(f.deps as any);
+  expect(await shown()).toBe(6);
+});
+
+test("the epoch counts replacements once", async () => {
+  const f = await boot();
+  for (let i = 0; i < 25; i++) {
+    const o = await save(
+      f,
+      owner,
+      `Decision ${i}: the shard ${i} lives in Osaka`,
+      "decision",
+    );
+    await save(
+      f,
+      owner,
+      `Decision ${i}: the shard ${i} lives in Tokyo`,
+      "decision",
+      { supersedes: [o.id] },
+    );
+  }
+  const epoch = () =>
+    (f.raw.query("SELECT brief_epoch e FROM sp_settings").get() as any).e;
+  const seen = [epoch()];
+  for (let n = 0; n < 4; n++) {
+    f.tick(86400_000);
+    await nightly(f.deps as any);
+    seen.push(epoch());
+  }
+  // The first night sees the 25 replacements; the nights after it see nothing new.
+  expect(seen).toEqual([0, 1, 1, 1, 1]);
+});
+
+test("a stored brief size keeps the default shares", async () => {
+  const f = await boot(false);
+  f.raw.run(
+    "UPDATE sp_settings SET config_json=json_set(config_json,'$.brief',json('{\"tokens\":2000}')) WHERE id=1",
+  );
+  const r = await save(f, owner, "Never force push to main", "rule");
+  f.raw.run("UPDATE sp_settings SET brief_epoch_at=? WHERE id=1", [f.now()]);
+  const b = await f.api.brief(owner, {});
+  expect(b.segments.find((s) => s.name === "rule")?.ids).toEqual([r.id]);
+});
+
+test("five owner rules stay visible in brief after 200 auto-approved observations", async () => {
+  const f = await boot(true);
+  const rules: number[] = [];
+  for (let i = 0; i < 5; i++)
+    rules.push(
+      (await save(f, owner, `Owner rule ${i}: run checks in CI`, "rule")).id,
+    );
+  for (let i = 0; i < 200; i++)
+    await save(f, bot, `Auto note ${i} about port ${7000 + i}`, "observation");
+  f.raw.run("UPDATE sp_settings SET brief_epoch_at=? WHERE id=1", [f.now()]);
+  const b = await f.api.brief(owner, {});
+  const shown = b.segments.find((s) => s.name === "rule")?.ids ?? [];
+  expect(shown).toEqual(rules);
+  expect(b.text).toContain("unconfirmed");
 });

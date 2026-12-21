@@ -174,91 +174,124 @@ export function skills(d: SpiegelDeps): SkillsApi {
     },
   };
 }
+const LISTED = 60;
+/** Kinds a person states and every session must follow, in the order they are read. */
+const STATED = ["rule", "denial", "decision", "preference"] as const;
 export async function brief(
   d: SpiegelDeps,
   p: Principal,
   r: BriefRequest,
 ): Promise<BriefResult> {
   const s = await settings(d),
+    time = now(d),
     segments: BriefResult["segments"] = [];
   const max =
     Math.max(200, Math.min(r.tokens ?? s.config.brief.tokens, 8000)) * 3;
-  const rows = await read<Row>(
-    d.db,
-    stmt(
-      "brief.approved",
-      sql`SELECT ${columns} FROM sp_memories m WHERE ${visible(d, p)} AND ${scopeClause(r.scope)} AND ${clean} AND (m.valid_from IS NULL OR m.valid_from<=${now(d)}) AND (m.valid_until IS NULL OR m.valid_until>${now(d)}) AND m.lifecycle='current' ORDER BY m.id LIMIT 400`,
-      "visible",
-    ),
-  );
-  const records = rows.map(view);
-  let text = boundary + "\n";
-  function append(
-    name: string,
-    m: Pick<MemoryView, "title" | "id" | "body">[],
-    stable = false,
-  ) {
-    const begin = text.length,
-      ids: number[] = [];
-    for (const x of m) {
-      const line = `- [m${x.id}] ${quote(x.title + ": " + x.body.slice(0, 300))}\n`;
-      if (text.length + line.length > max * (stable ? 0.6 : 1)) break;
-      ids.push(x.id);
-      text += line;
-    }
-    if (ids.length)
-      segments.push({ name, stable, chars: text.length - begin, ids });
-  }
-  const ordered = ["rule", "denial", "decision"];
-  for (const k of ordered)
-    append(
-      k,
-      records.filter(
-        (x) =>
-          x.kind === k &&
-          x.authority !== "observed" &&
-          (x.approved_at ?? 0) <= s.brief_epoch_at,
-      ),
-      true,
+  const share = (k: string) =>
+    Math.floor(
+      max * ((s.config.brief.shares as Record<string, number>)[k] ?? 0),
     );
-  append(
-    "append",
-    records.filter(
-      (x) =>
-        ordered.includes(x.kind) &&
-        x.authority !== "observed" &&
-        (x.approved_at ?? 0) > s.brief_epoch_at,
-    ),
-    true,
+  const live = and(
+    visible(d, p),
+    scopeClause(r.scope),
+    clean,
+    sql`(m.valid_from IS NULL OR m.valid_from<=${time})`,
+    sql`(m.valid_until IS NULL OR m.valid_until>${time})`,
   );
+  // Newest first, so a full list drops older entries rather than recent ones.
+  const newest = (where: ReturnType<typeof sql>) =>
+    stmt(
+      "brief.kind",
+      sql`SELECT ${columns} FROM sp_memories m WHERE +m.lifecycle='current' AND ${where} AND ${live} ORDER BY m.pinned DESC,m.approved_at DESC,m.id DESC LIMIT ${LISTED}`,
+      "visible",
+    );
+  const settled = sql`coalesce(m.approved_at,0)<=${s.brief_epoch_at}`;
+  const [
+    rule,
+    denial,
+    decision,
+    preference,
+    added,
+    exception,
+    card,
+    open,
+    recent,
+  ] = (
+    await d.db.batch([
+      // The settled lists and the additions are read apart, so an addition never pushes a settled entry out.
+      ...STATED.map((k) =>
+        newest(sql`m.kind=${k} AND m.authority<>'observed' AND ${settled}`),
+      ),
+      newest(
+        sql`m.kind IN ('rule','denial','decision','preference') AND m.authority<>'observed' AND m.approved_at>${s.brief_epoch_at}`,
+      ),
+      newest(sql`m.kind='exception' AND m.authority<>'observed'`),
+      newest(raw("m.kind='card'")),
+      stmt(
+        "brief.open",
+        sql`SELECT ${columns} FROM sp_memories m WHERE m.lifecycle='open_question' AND ${live} ORDER BY +m.updated_at DESC,m.id DESC LIMIT 20`,
+        "visible",
+      ),
+      // What a session chunk said is found by recall; the list keeps notes someone chose to save.
+      stmt(
+        "brief.recent",
+        sql`SELECT ${columns} FROM sp_memories m INDEXED BY idx_sp_memories_notes WHERE m.status='approved' AND m.lifecycle='current' AND (m.title<>'' OR m.source_ref IS NULL) AND m.kind IN ('observation','fact','handoff') AND ${live} ORDER BY m.updated_at DESC,m.id DESC LIMIT 10`,
+        "visible",
+      ),
+    ])
+  ).map((x) => (x.rows as Row[]).map(view));
+  let text = boundary + "\n",
+    spare = 0;
+  type Entry = Pick<MemoryView, "title" | "id" | "body"> & {
+    authority?: MemoryView["authority"];
+  };
+  const line = (x: Entry, mark: string) =>
+    `- [${mark}${x.id}${x.authority === "observed" ? " unconfirmed" : ""}] ${quote(x.title + ": " + x.body.slice(0, 300))}\n`;
+  /** Fills one list from its own share plus what earlier lists left over, and notes overflow without a count. */
+  function append(name: string, m: Entry[], stable = false, mark = "m") {
+    const begin = text.length,
+      room = Math.min(share(name) + spare, max - text.length),
+      picked: Entry[] = [];
+    let used = 0;
+    for (const x of m) {
+      const n = line(x, mark).length;
+      if (used + n > room) continue;
+      used += n;
+      picked.push(x);
+    }
+    // Entries come out in ID order, so appending an entry leaves prior rows untouched.
+    for (const x of picked.sort((a, b) => a.id - b.id)) text += line(x, mark);
+    // A fixed line, so the text stays the same while entries nobody sees come and go.
+    if (picked.length < m.length) text += `- more ${name}: use recall\n`;
+    spare = Math.max(0, room - used);
+    if (picked.length)
+      segments.push({
+        name,
+        stable,
+        chars: text.length - begin,
+        ids: picked.map((x) => x.id),
+      });
+  }
+  append("rule", rule, true);
+  append("denial", denial, true);
+  append("decision", decision, true);
+  append("preference", preference, true);
+  append("append", added, true);
   const cache = {
     stable_chars: text.length,
     stable_hash: await hash(text),
     epoch: s.brief_epoch,
   };
-  append(
-    "exception",
-    records.filter((x) => x.kind === "exception" && x.authority !== "observed"),
-  );
+  append("exception", exception);
+  append("open", open);
   append(
     "index",
-    records
+    [...rule, ...denial, ...decision, ...preference, ...exception]
       .filter((x) => x.canonical_name)
       .map((x) => ({ ...x, body: x.canonical_name! })),
   );
-  if (r.include?.recent !== false)
-    append(
-      "recent",
-      records
-        .filter((x) => !ordered.includes(x.kind) && x.kind !== "card")
-        .slice(-10)
-        .reverse(),
-    );
-  if (r.include?.cards !== false)
-    append(
-      "card",
-      records.filter((x) => x.kind === "card"),
-    );
+  if (r.include?.recent !== false) append("recent", recent);
+  if (r.include?.cards !== false) append("card", card);
   if (r.topic)
     append(
       "topic",
@@ -287,6 +320,8 @@ export async function brief(
       (await skills(d).list(p, { status: "active", scope: r.scope }))
         .filter((x) => x.version?.state === "approved")
         .map((x) => ({ ...x, body: x.version!.description })),
+      false,
+      "k",
     );
   return { text, segments, cache };
 }
