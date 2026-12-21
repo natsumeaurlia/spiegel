@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { lifecycleOf, namesOf } from "../src/text";
+import { lifecycleOf, namesOf, subjectNames } from "../src/text";
 
 test("lifecycle changes only on stated status", () => {
   for (const [text, state] of [
@@ -43,4 +43,31 @@ test("names come from headings and fields, not every identifier", () => {
     canonical: "",
     aliases: [],
   });
+  expect(
+    namesOf("QueueKit (also called BatchRunner) replaced older workers.")
+      .aliases,
+  ).toEqual(["BatchRunner"]);
+  expect(
+    namesOf("Renamed from LegacyPipe to ModernFlow last quarter.").aliases,
+  ).toEqual(["LegacyPipe"]);
+});
+
+test("subjectNames reads opening clauses and skips late identifiers", () => {
+  expect(
+    subjectNames(
+      "Dead letter queue requires manual replay. ".padEnd(130, "x") +
+        "Later mentions OtherSvc.",
+    ),
+  ).toEqual(["Dead letter queue", "Dead letter", "letter queue"]);
+  expect(
+    subjectNames("Token adapter (TA) caches leases inside CacheStore."),
+  ).toEqual(["Token adapter", "TA", "CacheStore"]);
+  expect(subjectNames("Retry policy: backoff with jitter via NetLib.")).toEqual(
+    ["Retry policy", "NetLib"],
+  );
+  expect(subjectNames("The legacy cache adapter expires entries.")).toEqual([
+    "legacy cache adapter",
+    "legacy cache",
+    "cache adapter",
+  ]);
 });

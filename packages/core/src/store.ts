@@ -48,6 +48,7 @@ import {
   lifecycleOf,
   extractRules,
   namesOf,
+  subjectNames,
   unique,
   normTag,
   queryTerms,
@@ -239,10 +240,10 @@ export function indexStatements(
   for (const tag of extractRules(text, labels))
     if (scrub(d.privacy, terms, tag).state === "clean")
       add(tag, "value", "rule");
-  // Identifiers that a body only mentions stay in ident_tokens and entities. They become names only when the caller
-  // asks for a name label, which is the rule extractor standing in for a model.
-  if (labels.some((l) => l.key === "name" && l.tag))
-    for (const n of names.slice(0, 16)) add("name:" + n, "alias", "rule");
+  // Body identifiers stay in ident_tokens and entities; fallback name tags come from subjectNames().
+  if (labels.some((l) => l.key === "name" && l.tag) && !canonical.length)
+    for (const n of subjectNames(text).filter(safe))
+      add("name:" + n, "alias", "rule");
   const data = JSON.stringify([...items.values()]);
   const counts = new Map<string, number>();
   for (const t of body)

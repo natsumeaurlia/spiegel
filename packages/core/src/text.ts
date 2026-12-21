@@ -156,7 +156,65 @@ export function lifecycleOf(text: string): Lifecycle {
 const fields =
   /^[ \t>*-]*(canonical(?:[ _]name)?|title|aliases|alias|also known as|aka|a\.k\.a\.)[ \t]*[:：][ \t]*(.+)$/gim;
 const inlineAlias =
-  /\((?:also|aka|a\.k\.a\.|also known as|alias(?:es)?)\s*[:：]?\s+([^()\n]{1,80})\)|,\s*(?:also known as|a\.k\.a\.)\s+([^,.;()\n]{1,60})/gi;
+  /\((?:also known as|also called|a\.k\.a\.|aka|alias(?:es)?|formerly known as|formerly|previously called|previously|short for|abbrev\.?|also)\s*[:：]?\s+([^()\n]{1,80})\)|,\s*(?:also known as|a\.k\.a\.|also called|also referred to as|formerly known as|previously called)\s+([^,.;()\n]{1,60})|\b(?:renamed from|formerly called|previously named)\s+([^,.;()\n]{1,60}?)\s+(?:to|as)\b/gi;
+const subjectBreak =
+  /^(.*?)(?:\s*[,;:\u2014：]\s*|\s+-\s+|\s+(?:is|are|was|were|be|been|has|have|had|uses|handles|runs|means|requires|supports|should|must|shall|can|could|will|would|may|might|needs|stores|keeps|prefers|depends|replaces|provides|exposes|returns|sends|writes|reads|tracks|enforces|avoids|defaults|maps|routes|parses|renders|validates|persists|caches|logs|emits|targets|follows|wraps|allows|prevents|blocks|triggers|schedules|processes|manages|controls|loads|saves|builds|deploys|serves|hosts|proxies|forwards|accepts|rejects|checks|fetches|computes|generates|creates|deletes|updates|drops|retries|fails|works|lives|sits|starts|stops|expires|rotates|scales|splits|merges|applies|belongs|relies|points|refers|matches|connects|listens|binds|mounts|exports|imports|inherits|extends|implements|overrides)\b)/i;
+const leadingFiller =
+  /^(?:(?:the|a|an|our|this|that|these|those|my|your|their|its|all|every|each|we|they|team|always|never|prefer|avoid|use|using|for|in|on|with|when|by|from|switch|switched|migrated|moved|replaced|to)\s+)+/i;
+const stopTail = new Set(
+  "and or for in on of to with by from as at if is are was were be been has have had do does did".split(
+    " ",
+  ),
+);
+/** Extract opening clause label phrases prior to a predicate. */
+export function subjectNames(text: string): string[] {
+  const first =
+    text
+      .split("\n")
+      .map((l) => l.trim().replace(/^[-*>#\s]+/, ""))
+      .find(Boolean) ?? "";
+  if (!first) return [];
+  const head = first.replace(leadingFiller, "");
+  const clause = (
+    head.match(subjectBreak)?.[1] ?? head.split(/[.;!?]/)[0]
+  ).trim();
+  const stripped = clause
+    .replace(/\([^()]{1,80}\)/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/^["'`「『]+|["'`」』,.;:]+$/g, "")
+    .replace(leadingFiller, "")
+    .trim();
+  const out: string[] = [];
+  const ok = (s: string) => {
+    const words = s.split(/\s+/).filter(Boolean);
+    return (
+      s.length >= 2 &&
+      s.length <= 64 &&
+      words.length >= 1 &&
+      words.length <= 5 &&
+      words.some((w) => w.length >= 2 && !en.has(w.toLowerCase())) &&
+      !stopTail.has(words[0].toLowerCase()) &&
+      !stopTail.has(words.at(-1)!.toLowerCase())
+    );
+  };
+  if (ok(stripped)) {
+    out.push(stripped);
+    const ws = stripped.split(/\s+/);
+    for (const n of [2, 3])
+      for (let i = 0; i + n <= ws.length; i++) {
+        const sub = ws.slice(i, i + n).join(" ");
+        if (ok(sub)) out.push(sub);
+      }
+  }
+  for (const m of clause.matchAll(/\(([^()\n]{2,40})\)/g)) {
+    const inner = m[1]
+      .replace(/^(?:also|aka|a\.k\.a\.|alias)\s*[:：]?\s*/i, "")
+      .trim();
+    if (ok(inner)) out.push(inner);
+  }
+  for (const id of identifiers(first.slice(0, 120))) if (ok(id)) out.push(id);
+  return unique(out).slice(0, 12);
+}
 /** Names the text gives itself: field lines near the top, a Markdown heading, and parenthesised aliases. */
 export function namesOf(text: string) {
   const head = text.split("\n").slice(0, 12).join("\n");
@@ -174,7 +232,7 @@ export function namesOf(text: string) {
     else aliases.push(...split(m[2]));
   }
   for (const m of text.slice(0, 4000).matchAll(inlineAlias))
-    aliases.push(...split(m[1] ?? m[2]));
+    aliases.push(...split(m[1] ?? m[2] ?? m[3]));
   canonical ||= title || (head.match(/^#{1,6}[ \t]+(.+?)[ \t#]*$/m)?.[1] ?? "");
   const ok = (x: string) =>
     x.length > 1 && x.length <= 80 && x.split(/\s+/).length <= 6;
