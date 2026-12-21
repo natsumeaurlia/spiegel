@@ -39,9 +39,9 @@ curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/setup \
   --data '{"setup_token":"SETUP_TOKEN_VALUE"}'
 ```
 
-The response contains an owner token (`sp_owner_...`). A second call returns `410`. Open the Worker URL in a browser and sign in with the owner token; the dashboard keeps a `HttpOnly`, `Secure`, `SameSite=Strict` session cookie for 12 hours.
+The response contains an owner token (`sp_owner_...`). A second call returns `410`. The Worker refuses a `SETUP_TOKEN` shorter than 32 characters; `spiegel deploy` generates a 64-character one. Open the Worker URL in a browser and sign in with the owner token; the dashboard stores a separate session token in a `HttpOnly`, `Secure`, `SameSite=Strict` cookie for up to 12 hours and revokes it when you sign out.
 
-If the owner token is lost, `POST /api/recover` with the same setup token revokes every owner token and issues a new one. Rotate the secret with `wrangler secret put SETUP_TOKEN` when you no longer need recovery.
+If the owner token is lost, `POST /api/recover` with the same setup token revokes every token (owner, agent and dashboard sessions) and issues a new owner token. Issue new agent tokens afterwards. Rotate the secret with `wrangler secret put SETUP_TOKEN` when you no longer need recovery.
 
 ## Agent tokens
 
@@ -55,18 +55,24 @@ curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/tokens \
 
 - `grants` is a subset of `read`, `write` and `write:approved`. Memories written with an agent token are always proposals; they reach recall after the owner approves them on the Review page.
 - `scopeKeys` must be scopes the owner can see. Each token also gets a private `agent:` scope.
-- Add `expiresAt` (milliseconds since the epoch) to make the token expire.
+- Add `expiresAt` (a future time in milliseconds since the epoch, as an integer) to make the token expire. `label` is at most 128 characters.
 
 `GET /api/tokens` lists tokens and `DELETE /api/tokens/ID` revokes one. The token value is shown only in the creation response.
 
 ## Clients
 
-- MCP: `POST /mcp` with `Authorization: Bearer TOKEN`. Templates for common clients are in `AI_Instructions/`.
-- CLI: set `SPIEGEL_URL` and `SPIEGEL_TOKEN`, or write both to `~/.config/spiegel/config.json` with mode `0600`. The CLI refuses plain HTTP except for loopback hosts.
+- MCP: `POST /mcp` with `Authorization: Bearer TOKEN`. Templates for common clients are in `AI_Instructions/`. Writes through MCP are always proposals, even with the owner token.
+- CLI: set `SPIEGEL_URL` and `SPIEGEL_TOKEN`, or write both to `~/.config/spiegel/config.json` with mode `0600`. `--token` also works but stays in shell history and process lists. The CLI refuses plain HTTP except for loopback hosts, and checks retained text and recall and brief questions with the privacy redactor before sending them. `spiegel health` reads the health and settings endpoints, which need the owner token.
+
+## Export and import
+
+`GET /api/export` returns up to 100 approved memories per page as NDJSON, with the next cursor in `X-Next-Cursor`. Each line carries the scope, text, names, tags, times, lifecycle, the internal flag and the source with its sequence number and visibility key, so `POST /api/import` restores the same audience. A memory that one line cannot carry is left out and counted in `X-Skipped`: held memories, memories with more than one source (summaries and cards) and memories whose internal flag was set by a source change rather than by the scope name. Revisions, review state, usage, edges and external copies are not exported.
 
 ## Scheduled work
 
-`wrangler.jsonc` registers two cron triggers. The five-minute trigger drains the copy queue and retries pending work. The daily trigger runs nightly consolidation, which proposes links, summaries and cards for review.
+`wrangler.jsonc` registers two cron triggers. The five-minute trigger drains the copy queue, retries pending work and sweeps stale summaries and orphaned task proposals 200 at a time. The daily trigger runs nightly consolidation for `night.scopes` scopes (4 by default); `GET /api/health` reports `night_cycle_days`, the days one pass over all scopes takes.
+
+An external copy whose deletion failed ten times is marked exhausted and shown in health. Retry those with `POST /api/sync` and `{"retryExhausted": true}`.
 
 ## Optional bindings
 
@@ -76,7 +82,9 @@ curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/tokens \
 | `r2`           | R2 bucket                | Disposable copies of approved memories               |
 | `agent-memory` | Agent Memory namespace   | Additional retrieval leg backed by Cloudflare memory |
 
-Reranking is off by default. Set Rerank to `on` or `auto` on the Settings page to let the cross-encoder verify weak matches; the published benchmark numbers use `on`.
+Reranking is off by default. Set Rerank to `on` or `auto` on the Settings page to let the cross-encoder verify weak matches. The calibrated gates (reranker admission, the floor, the margin for weak matches and the near-tie band) need to know whether the reranker returns logits or probabilities: set `SPIEGEL_RERANK_SCALE` to `logit` or `probability`. Without it the reranker only reorders. The scale of the Workers AI reranker has not been measured, so check what it returns before you set it.
+
+The benchmark numbers in `docs/benchmarks.md` were measured with `on`, a local `bge-reranker-base` that returns logits and an unlimited search budget; production with Workers AI has not been measured. `auto` reranks whenever the best two scores are close or a dense, joint or graph admission needs confirmation, which on the development corpora is most questions, so it costs about as much as `on`. Each reranked recall reserves the tokens it actually sends against `search_daily_tokens`; when the daily budget runs out, recall falls back to D1 and reports it in `degraded`.
 
 External copies are written only after the owner enables external processing on the Settings page. Withdrawing consent queues deletion of existing copies.
 

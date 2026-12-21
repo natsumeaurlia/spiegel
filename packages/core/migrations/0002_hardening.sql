@@ -1,4 +1,5 @@
 -- Append-only changes to 0001. Wrangler and ensureSchema may both apply this file, so every statement is idempotent.
+-- sp_scope_members (0001) is reserved for host-managed membership. Nothing reads or writes it yet; scopes come from token keys and host policies.
 -- Old windows of the failure counter are removed every five minutes.
 CREATE INDEX IF NOT EXISTS idx_sp_auth_failures_window ON sp_auth_failures(window_start);
 

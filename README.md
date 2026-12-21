@@ -2,7 +2,7 @@
 
 Spiegel is a memory engine for AI agents and people that runs entirely on Cloudflare: D1 for storage and full-text search, Workers AI for embeddings and reranking, optional Vectorize, R2 and Agent Memory copies, and an MCP server for agent clients.
 
-It is built to return the memories that matter and nothing else. Recall combines identifier, body, tag, temporal, dense and graph evidence, verifies weak matches with a cross-encoder when reranking is enabled, and returns an empty result when nothing is supported.
+It aims to return the memories that matter and nothing else. Recall combines identifier, body, tag, temporal, dense and graph evidence, verifies weak matches with a cross-encoder when reranking is enabled, and returns an empty result when nothing is supported. It does not reach that yet at scale: on the development benchmarks, text-only questions with no answer still get results 80 to 88 percent of the time once a hundred or more unrelated documents are stored (`docs/benchmarks.md`).
 
 ## Features
 

@@ -4,10 +4,17 @@ This page describes what Spiegel protects, how, and where the limits are. Report
 
 ## Credentials
 
-- The `SETUP_TOKEN` secret creates the owner credential once (`POST /api/setup`) and can recover it (`POST /api/recover`). Failed attempts are rate limited per client address.
-- Owner and agent tokens are random values. D1 stores only their hashes. A token carries grants (`read`, `write`, `write:approved`, `admin` for the owner) and scope keys.
-- Agent tokens are limited to scopes the owner can see. Memories written by an agent are always proposals that need the owner's approval.
-- The dashboard exchanges the owner token for an `HttpOnly`, `Secure`, `SameSite=Strict` cookie that lasts 12 hours.
+- The `SETUP_TOKEN` secret creates the owner credential once (`POST /api/setup`) and can recover it (`POST /api/recover`). The Worker refuses a secret shorter than 32 characters. Recovery revokes every token, including agent tokens and dashboard sessions, and issues a new owner token.
+- Owner and agent tokens are random values. D1 stores only their hashes. A token carries grants (`read`, `write`, `write:approved`, `admin` for the owner) and scope keys. A token's expiry must be a future time in milliseconds and its label at most 128 characters.
+- Agent tokens are limited to scopes the owner can see. Memories written by an agent are always proposals that need the owner's approval. Writes through `/mcp` are proposals even with the owner token.
+- The dashboard exchanges the pasted token for a separate session token in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie. The session lasts 12 hours, never longer than the pasted token, and signing out revokes it.
+- Creating and revoking tokens, setup, recovery, settings, consent, decisions, forgetting, source and principal protection, export and import are written to `sp_audit_log` without memory text.
+
+## Rate limits
+
+- Failed setup or recovery attempts: six per minute per client address and sixty per minute across all addresses. Once a bucket is full, the next attempt is refused with 429 before the secret is compared, even if it is correct, until the minute passes. During a flood from many addresses this also blocks a legitimate recovery for that minute.
+- Failed token checks: ten per minute per client address, also checked before the comparison.
+- Authenticated requests: 120 per minute per token. Each Worker isolate counts in memory and adds to the shared D1 counter in steps of 30, so most requests write nothing and the shared limit is approximate across isolates.
 
 ## Requests
 
@@ -36,23 +43,27 @@ A memory is held for one of these reasons:
 - `unremoved_number`: a run of seven or more digits remains that is not clearly technical.
 - `check_failed`: the redactor could not run.
 
-Held memories stay in D1 but are excluded from full-text search, tags, entities and embeddings, even when the caller confirmed the privacy prompt, so recall never returns them.
+Held memories stay in D1 but are excluded from full-text search, tags, entities and embeddings, even when the caller confirmed the privacy prompt, so recall never returns them. The owner can still read them through `GET /api/memories` and `GET /api/memories/ID` (`privacy_state: held`), and edit or forget them; the dashboard marks such a memory as held and not searchable wherever it shows one, but has no memory list yet. `POST /api/retain` saves a held write as a proposal and answers 409 `PRIVACY_HOLD` with the saved candidate in the body. The CLI checks retained text and recall and brief questions with the same redactor before sending anything.
 
 ### Which long numbers are held
 
-A run of seven or more digits stays held when it stands alone (`12345678`), follows a short prefix of one to three letters with or without a separator (`C1234567`, `ID-1234567`), or sits next to a word for an account, customer, client, member, user, order, invoice, card, social security number or phone, in English or Japanese.
+The rules run on a folded copy of the text (Unicode NFKC, with zero-width and other invisible characters removed), so full-width digits and hidden characters cannot split a number. Clean text is stored as written.
 
-It is treated as technical, and does not hold the text, when it is:
+A run of seven or more digits holds the text unless it is clearly technical. It always holds when it stands alone (`12345678`), follows a short prefix of one to three letters (`C1234567`, `ID-1234567`), looks like a domestic phone number (`0` and nine or ten more digits), or has a label within 32 characters on either side: account, customer, client, member, user, order, invoice, card, SSN, tel, phone, id, no, number, ref, passport, policy, patient, employee, or 口座, 顧客, 会員, 社員, 番号, 電話, 携帯, 契約, 保険, 免許.
 
-- a valid calendar date `YYYYMMDD` between 1900 and 2099,
-- a Unix time of 10 digits (1000000000 to 2199999999) or 13 digits (1000000000000 to 2199999999999),
-- a hexadecimal hash or UUID (a `0x` prefix, or a token of seven or more hexadecimal characters with at least one letter from a to f),
-- a 32 or 64 bit integer limit such as 2147483647 or 4294967295,
-- embedded in a long code or log identifier such as `session-20250101-abc12345`.
+Otherwise it is technical, and does not hold the text, when it is:
+
+- a valid calendar date `YYYYMMDD` (1900 to 2099) or a Unix time of 10 or 13 digits, but only next to a time key (`ts`, `time`, `timestamp`, `exp`, `iat`, `nbf`, `created`, `updated`, `modified`, optionally with `_at`, `_on`, `_ms` or `_time`), at the start of a log line before a level such as `INFO` or `ERROR`, or within 32 characters of an ISO date,
+- a hexadecimal run of 16 or more characters with at least one letter from a to f, or `0x` followed by eight or more hexadecimal characters,
+- a UUID,
+- a signed or unsigned limit of a 24 to 64 bit integer, such as 2147483647,
+- part of an identifier that carries both a calendar date and a random part, such as `session-20250101-abc12345`.
+
+Digits split by single spaces or hyphens into groups of two to six also hold the text when there are ten or more in all, unless they are a list of years or dates. Twelve digits written as one run or as three groups of four are replaced with `[個人番号]`, which also holds the text as a sensitive category; 13 to 19 digits that pass the Luhn check are replaced with `[カード番号]`.
 
 A URL whose path contains seven or more digits keeps only its scheme and host.
 
-Measured effect on the development corpora (chunks held after the change, before in parentheses): LoCoMo 0 of 415 (11), LongMemEval 54 of 24558 (77), funes-memory 1907 of 26285 (2569), swe-chat-zh 1544 of 66937 (3056). The remaining swe-chat-zh holds are 1542 `unremoved_number` and 2 `sensitive_category`.
+Measured on the development corpora (chunks held now, before the round 3 rules in parentheses): PrecisionMemBench 0 of 35 (0), LoCoMo 0 of 415 (0), LongMemEval 92 of 24,558 (54), funes-memory 2,375 of 26,285 (1,907), swe-chat-zh 2,795 of 66,937 (1,544). The stricter rules hold more conversation chunks; held chunks are not searchable in the benchmark either.
 
 ## Memory poisoning
 
@@ -62,4 +73,5 @@ Text that tries to steer an assistant (override instructions, reveal prompts, im
 
 - The redactor is rule based. It will miss private data written in unexpected forms and will sometimes hold technical text.
 - The owner token and the setup secret are bearer credentials. Anyone who holds them has full access.
+- The member-name and private-term dictionary starts empty. The owner fills it from the dashboard or `PUT /api/settings/terms`; it applies to new writes, not to memories already stored.
 - Workers AI, Vectorize, R2 and Agent Memory are Cloudflare services. Enable external processing only if that fits your data policy.
