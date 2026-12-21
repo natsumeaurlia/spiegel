@@ -316,8 +316,22 @@ test("a search-only session stores no memory, a flush keeps tool calls but never
   expect(
     (await call("sessions/learn.1/flush", { token, json: {} }))[1],
   ).toEqual(expect.objectContaining({ retained: 0, flushedSeq: 3 }));
-  // Session IDs shaped like an address or phone number are rejected before storage.
-  for (const pii of ["taro@example.com", "chat-090-1234-5678"]) {
+  // Session IDs shaped like an address, phone number (including hyphen/underscore prefix) or private term are rejected before storage.
+  expect(
+    (
+      await call("settings/terms", {
+        token,
+        method: "PUT",
+        json: { names: [], private: ["safeword"] },
+      })
+    )[0],
+  ).toBe(200);
+  for (const pii of [
+    "taro@example.com",
+    "chat-090-1234-5678",
+    "chat_090-1234-5678",
+    "safeword",
+  ]) {
     const blocked = append(pii, {});
     expect(await call(blocked.path, { token, json: blocked.json })).toEqual([
       409,
@@ -338,6 +352,15 @@ test("a search-only session stores no memory, a flush keeps tool calls but never
         .get("session:" + pii)!.n,
     ).toBe(0);
   }
+  expect(
+    (
+      await call("settings/terms", {
+        token,
+        method: "PUT",
+        json: { names: [], private: [] },
+      })
+    )[0],
+  ).toBe(200);
   // Deleting removes the session, its turns and its index rows; learned memories stay.
   expect(await call("sessions/learn.1", { token, method: "DELETE" })).toEqual([
     200,
@@ -439,13 +462,25 @@ test("agents never reach internal sessions, a shared ID needs a scope and every 
     (await call("sessions/search", { token, json: { query: "orchard" } }))[1]
       .hits.length,
   ).toBe(2);
-  // The same ID in two scopes is a conflict until the request names one.
+  // The same ID in two scopes is a conflict for single-session routes until the request names one,
+  // while search with omitted scope searches across all readable scopes.
   for (const scope of ["space", "user:owner"]) {
     const same = append("same", { scope });
     await call(same.path, { token, json: same.json });
   }
   expect((await call("sessions/same", { token }))[0]).toBe(409);
   expect((await call("sessions/same/flush", { token, json: {} }))[0]).toBe(409);
+  expect((await call("sessions/same", { token, method: "DELETE" }))[0]).toBe(
+    409,
+  );
+  const [searchStatus, crossScope] = await call("sessions/search", {
+    token,
+    json: { query: "orchard", sessionId: "same" },
+  });
+  expect(searchStatus).toBe(200);
+  expect(crossScope.hits.map((h: { scope: string }) => h.scope).sort()).toEqual(
+    ["space", "user:owner"],
+  );
   expect(
     (await call("sessions/same?scope=user:owner", { token }))[1].session.scope,
   ).toBe("user:owner");
