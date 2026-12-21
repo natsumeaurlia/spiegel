@@ -742,7 +742,7 @@ function admin(d: SpiegelDeps): AdminApi {
         ),
         stmt(
           "principal.unconfirmed",
-          sql`SELECT proposed_by ref,count(*) n,max(created_at) last_at FROM sp_memories WHERE authority='observed' AND proposed_by>'' GROUP BY proposed_by LIMIT 400`,
+          sql`SELECT proposed_by ref,count(*) n,max(created_at) last_at FROM sp_memories WHERE authority='observed' AND status='approved' AND proposed_by>'' GROUP BY proposed_by LIMIT 400`,
         ),
         stmt(
           "principal.proposed",
@@ -842,7 +842,7 @@ function admin(d: SpiegelDeps): AdminApi {
           db,
           stmt(
             "principal.has_observed",
-            sql`SELECT 1 x FROM sp_memories WHERE authority='observed' AND proposed_by=${ref} LIMIT 1`,
+            sql`SELECT 1 x FROM sp_memories WHERE authority='observed' AND status='approved' AND proposed_by=${ref} LIMIT 1`,
           ),
         );
         check(hasObserved.length > 0, "NOT_FOUND");
@@ -869,6 +869,11 @@ function admin(d: SpiegelDeps): AdminApi {
       check(typeof by === "string" && by.length > 0 && by.length <= 128);
       const status = req.status ?? "approved";
       check(status === "approved" || status === "proposed");
+      const targetAuth = status === "proposed" ? "candidate" : "observed";
+      const keptCond =
+        status === "proposed"
+          ? raw("authority='stated'")
+          : raw("authority<>'observed'");
       const sinceMs = ms(req.since) ?? 0;
       const untilMs = ms(req.until) ?? 8_640_000_000_000_000;
       check(sinceMs <= untilMs);
@@ -876,11 +881,11 @@ function admin(d: SpiegelDeps): AdminApi {
       const [countRes, keptRes] = await db.batch([
         stmt(
           "writes.count",
-          sql`SELECT count(*) n FROM sp_memories WHERE authority='observed' AND proposed_by=${by} AND status=${status} AND created_at>=${sinceMs} AND created_at<${untilMs}`,
+          sql`SELECT count(*) n FROM sp_memories WHERE authority=${targetAuth} AND proposed_by=${by} AND status=${status} AND created_at>=${sinceMs} AND created_at<${untilMs}`,
         ),
         stmt(
           "writes.kept_confirmed",
-          sql`SELECT count(*) n FROM sp_memories WHERE status=${status} AND authority<>'observed' AND proposed_by=${by} AND created_at>=${sinceMs} AND created_at<${untilMs}`,
+          sql`SELECT count(*) n FROM sp_memories WHERE status=${status} AND ${keptCond} AND proposed_by=${by} AND created_at>=${sinceMs} AND created_at<${untilMs}`,
         ),
       ]);
       const matched = (countRes.rows[0] as { n: number }).n;
@@ -890,7 +895,7 @@ function admin(d: SpiegelDeps): AdminApi {
           db,
           stmt(
             "writes.closed_preview",
-            sql`SELECT count(*) n FROM sp_memories WHERE superseded_by IS NOT NULL AND lifecycle='superseded' AND superseded_by IN (SELECT x.id FROM sp_memories x WHERE x.authority='observed' AND x.proposed_by=${by} AND x.status=${status} AND x.created_at>=${sinceMs} AND x.created_at<${untilMs})`,
+            sql`SELECT count(*) n FROM sp_memories WHERE superseded_by IS NOT NULL AND lifecycle='superseded' AND superseded_by IN (SELECT x.id FROM sp_memories x WHERE x.authority=${targetAuth} AND x.proposed_by=${by} AND x.status=${status} AND x.created_at>=${sinceMs} AND x.created_at<${untilMs})`,
           ),
         );
         return {
@@ -923,7 +928,7 @@ function admin(d: SpiegelDeps): AdminApi {
       const [revokedRes] = await db.batch([
         stmt(
           "writes.revoke",
-          sql`UPDATE sp_memories AS m SET status='revoked',approved_by=NULL,approved_at=NULL,updated_at=${time},vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE m.id IN (SELECT x.id FROM sp_memories x WHERE x.authority='observed' AND x.proposed_by=${by} AND x.status=${status} AND x.created_at>=${sinceMs} AND x.created_at<${untilMs} ORDER BY x.id LIMIT 200) AND (SELECT count(*) FROM sp_memories c WHERE c.authority='observed' AND c.proposed_by=${by} AND c.status=${status} AND c.created_at>=${sinceMs} AND c.created_at<${untilMs})=${req.expected} RETURNING id`,
+          sql`UPDATE sp_memories AS m SET status='revoked',approved_by=NULL,approved_at=NULL,updated_at=${time},vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE m.id IN (SELECT x.id FROM sp_memories x WHERE x.authority=${targetAuth} AND x.proposed_by=${by} AND x.status=${status} AND x.created_at>=${sinceMs} AND x.created_at<${untilMs} ORDER BY x.id LIMIT 200) AND (SELECT count(*) FROM sp_memories c WHERE c.authority=${targetAuth} AND c.proposed_by=${by} AND c.status=${status} AND c.created_at>=${sinceMs} AND c.created_at<${untilMs})=${req.expected} RETURNING id`,
           "write",
         ),
       ]);
@@ -933,6 +938,16 @@ function admin(d: SpiegelDeps): AdminApi {
         stmt(
           "writes.closed_by_these",
           sql`SELECT count(*) n FROM sp_memories WHERE superseded_by IS NOT NULL AND lifecycle='superseded' AND superseded_by IN ${ids(revokedIds)}`,
+        ),
+        stmt(
+          "writes.fact_reset",
+          sql`UPDATE sp_memory_state SET extracted_version=0 WHERE memory_id IN ${ids(revokedIds)}`,
+          "write",
+        ),
+        stmt(
+          "writes.fact_prune",
+          sql`DELETE FROM sp_memories WHERE origin='ai' AND status='proposed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id IN ${ids(revokedIds)})`,
+          "write",
         ),
         audit(p.ref, "writes.revoke", by + ":" + revokedIds.length),
       ]);
@@ -951,10 +966,16 @@ function admin(d: SpiegelDeps): AdminApi {
       meta?: { authority?: Authority; proposedBy?: string | null },
     ): Promise<RetainResult> {
       requireOwnerAdmin(p);
+      if (meta?.proposedBy !== undefined && meta?.proposedBy !== null)
+        check(
+          typeof meta.proposedBy === "string" &&
+            meta.proposedBy.length <= 128 &&
+            [...meta.proposedBy].every((ch) => ch.charCodeAt(0) >= 0x20),
+        );
       if (meta?.authority === "observed")
         return store(d).retain(p, i, {
           forceAuthority: "observed",
-          author: meta.proposedBy ?? p.ref,
+          author: meta.proposedBy?.trim() || p.ref,
         });
       return store(d).retain(p, i);
     },

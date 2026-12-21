@@ -71,9 +71,13 @@ export function bodyTokens(text: string, lang = language(text)) {
   }
   return result;
 }
+const REDACTION_LABEL =
+  /\[(?:番号|秘密値|個人番号|人名|ユーザー|鍵|確認待ち|メール|電話番号|URL|顧客ID|非公開|住所|郵便番号|IP|カード番号|非公開語|メンバー)\]/;
+export const hasRedactionLabel = (s: string) => REDACTION_LABEL.test(s);
 export function identifiers(text: string) {
+  const src = text.replace(new RegExp(REDACTION_LABEL.source, "g"), " ");
   const names: string[] = [];
-  for (const m of text.matchAll(
+  for (const m of src.matchAll(
     /[`"「“『]([^`"」”』\n]{1,32})[`"」”』]|[\p{Script=Latin}\d]+(?:[-_./][\p{Script=Latin}\d]+)+|[A-Za-z\d]+|[ァ-ヶー]{3,}/gu,
   )) {
     const x = m[1] ?? m[0];
@@ -81,18 +85,21 @@ export function identifiers(text: string) {
       m[1] ||
       /[-_./ァ-ヶ]|[a-z][A-Z]|[a-zA-Z]\d|\d[a-zA-Z]|^[A-Z]{2,10}$/.test(x) ||
       (/[一-龥ぁ-ヿ]/.test(
-        text.slice(Math.max(0, m.index - 1), m.index + x.length + 1),
+        src.slice(Math.max(0, m.index - 1), m.index + x.length + 1),
       ) &&
         /[a-z]/i.test(x))
     )
       names.push(x);
   }
-  for (const m of text.matchAll(
+  for (const m of src.matchAll(
     /(?<=[\w,]\s)[A-Z][a-zA-Z]{2,}(?: [A-Z][a-zA-Z]{2,}){0,2}\b/g,
   ))
     names.push(m[0]);
   return unique(
-    names.filter((x) => x.length <= 112 && !en.has(x.toLowerCase())),
+    names.filter(
+      (x) =>
+        x.length <= 112 && !en.has(x.toLowerCase()) && !hasRedactionLabel(x),
+    ),
   ).slice(0, 40);
 }
 export function identTokens(values: string[]) {
@@ -249,7 +256,10 @@ export function namesOf(text: string) {
     aliases.push(...split(m[1] ?? m[2] ?? m[3]));
   canonical ||= title || (head.match(/^#{1,6}[ \t]+(.+?)[ \t#]*$/m)?.[1] ?? "");
   const ok = (x: string) =>
-    x.length > 1 && x.length <= 80 && x.split(/\s+/).length <= 6;
+    x.length > 1 &&
+    x.length <= 80 &&
+    x.split(/\s+/).length <= 6 &&
+    !hasRedactionLabel(x);
   return {
     canonical: ok(canonical) ? canonical : "",
     aliases: unique(aliases.filter(ok)).slice(0, 8),
@@ -318,6 +328,7 @@ export async function extractLabels(
       if (
         typeof v === "string" &&
         v.length <= 100 &&
+        !hasRedactionLabel(v) &&
         (l.values
           ? l.values.some((x) => x.value === v)
           : normTag(text).includes(normTag(v)))

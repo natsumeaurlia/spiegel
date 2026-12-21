@@ -33,7 +33,7 @@ The generated Wrangler configuration lives in a temporary directory and is remov
 
 ## Upgrading to v3
 
-v3 adds eight migrations and no required binding:
+v3 adds nine migrations and no required binding:
 
 - `0005_v3.sql`: `sp_memory_context` (context headers), an index on scope, source and sequence for drilldown, `sp_media_assets` for retained images, and triggers that queue deletion of an image's R2 copy when the asset is deleted or its memory is unapproved, held, moved or given a new scope generation.
 - `0006_sessions.sql`: `sp_sessions`, `sp_session_turns` and the `sp_session_turns_fts` index for agent sessions.
@@ -45,7 +45,7 @@ v3 adds eight migrations and no required binding:
 - `0012_session_review_boundaries.sql`: one-time backfill of legacy pre-0012 `sp_session_review` interval ends (`seq > 0`, `flushed_seq < seq <= last_seq`, no reviewed `seq + 1 <= last_seq`) into `sp_session_boundaries`, gated by `sp_migrations` so re-applying it never turns new per-turn `append({ status: "proposed" })` marks into boundaries.
 - `0013_containment.sql`: adds `sp_session_authors` (per-run turn writer tracking for session flushes), `idx_sp_memories_notes`, `idx_sp_memories_unconfirmed`, triggers `sp_writer_suspending`, `sp_writer_suspended` and `sp_writer_resumed` (hiding and clearing copies of `authority='observed'` rows when a writer is suspended and re-queuing sync on resume), and one-time `sp_migrations`-gated backfills marking prior self-approved agent rows, `system`-flushed session rows and their derived AI facts as `observed` (preserving rows whose current revision was edited by another principal).
 
-All eight are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker checks `sp_migrations` in a single query on cold start and applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
+All nine are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker checks `sp_migrations` in a single query on cold start and applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
 
 ## Free and paid plans
 
@@ -105,7 +105,7 @@ curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/tokens \
 - MCP: `POST /mcp` with `Authorization: Bearer TOKEN`. Templates for common clients are in `AI_Instructions/`. By default, writes through MCP (`spiegel_retain`, `spiegel_append_session` auto-flushes and `spiegel_distill`) wait for review (`status: "proposed"`) even with the owner token unless `auto_approve_agent_writes` is enabled on Settings (or `SPIEGEL_AUTO_APPROVE_AGENT_WRITES="true"` / `"1"`), which lets clean or redacted writes land approved immediately while keeping privacy holds, prompt-injection detections and explicit `status: "proposed"` writes in review. MCP write tools explicitly whitelist allowed fields and strip undocumented management arguments such as `supersedes` and `confirmPrivacy`.
 - CLI: set `SPIEGEL_URL` and `SPIEGEL_TOKEN`, or write both to `~/.config/spiegel/config.json` with mode `0600`. `--token` also works but stays in shell history and process lists. The CLI refuses plain HTTP except for loopback hosts, and checks retained text and recall, reflect and brief questions with the privacy redactor before sending them. `spiegel health` reads the health and settings endpoints, which need the owner token.
 
-The CLI commands are `retain`, `recall`, `reflect`, `brief`, `dream`, `health`, `sync`, `sessions` and `deploy`. Three came with v3:
+The CLI commands are `retain`, `recall`, `reflect`, `brief`, `dream`, `health`, `sync`, `principals`, `revoke`, `sessions` and `deploy`. Three came with v3:
 
 ```sh
 # Attach up to four PNG, JPEG, WebP or GIF images of at most 5 MB each.

@@ -49,6 +49,7 @@ import {
   language,
   lifecycleOf,
   extractRules,
+  hasRedactionLabel,
   namesOf,
   subjectNames,
   unique,
@@ -251,7 +252,10 @@ export function indexStatements(
 ) {
   const text = m.title + "\n" + m.body,
     given = namesOf(text),
-    safe = (n: string) => !!n && scrub(d.privacy, terms, n).state === "clean";
+    safe = (n: string) =>
+      !!n &&
+      !hasRedactionLabel(n) &&
+      scrub(d.privacy, terms, n).state === "clean";
   // Only header parts the memory's own text lacks; dates are indexed as times, not words.
   const extra = (headerOf(d, terms, m.context_header) ?? "")
     .split(" | ")

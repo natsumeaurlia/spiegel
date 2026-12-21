@@ -10,6 +10,7 @@ import { nightly } from "../src/dreaming";
 import { extractAtomicFacts } from "../src/extract";
 import { settings } from "../src/settings";
 import { store } from "../src/store";
+import { identifiers, namesOf, extractLabels } from "../src/text";
 import { registry } from "../src/driver";
 import type { Generator, Principal } from "../src/types";
 
@@ -1162,4 +1163,192 @@ test("held queries never appear in logs, usage, budget or audit tables", async (
   ]);
   expect(tables).not.toContain(sentinel);
   expect(tables).not.toContain("給与明細");
+});
+
+test("principals count only approved observed rows and revokeWrites handles proposed and fact cleanup", async () => {
+  const f = await boot(true);
+  const obs = await save(f, bot, "Harbor berth 2 opens at dawn", "observation");
+  const prop = await save(f, bot, "Never bypass staging checks", "rule");
+  expect(f.get(prop.id).status).toBe("proposed");
+  // Simulate an extracted proposed AI fact pinned to obs and a stored extracted_version.
+  f.raw.run(
+    "INSERT INTO sp_memory_state(memory_id,extracted_version) VALUES(?,1)",
+    [obs.id],
+  );
+  f.raw.run(
+    "INSERT INTO sp_memories(scope_key,kind,authority,origin,status,proposed_by,content_hash,privacy_state,body) VALUES('space','rule','candidate','ai','proposed','agent:bot','fp_ai_prop','clean','Proposed AI rule')",
+  );
+  const aiFactId = (
+    f.raw
+      .query("SELECT id FROM sp_memories WHERE content_hash='fp_ai_prop'")
+      .get() as { id: number }
+  ).id;
+  f.raw.run(
+    "INSERT INTO sp_digest_members(digest_id,memory_id,memory_version) VALUES(?,?,1)",
+    [aiFactId, obs.id],
+  );
+  // Import an observed row for an unlisted writer.
+  await f.api.admin.importMemory(
+    owner,
+    { scope: "space", kind: "observation", body: "Imported berth status" },
+    { authority: "observed", proposedBy: "agent:imported" },
+  );
+  // Empty/whitespace proposedBy falls back to p.ref; control chars are rejected.
+  const blankImp = await f.api.admin.importMemory(
+    owner,
+    { scope: "space", kind: "observation", body: "Imported blank writer" },
+    { authority: "observed", proposedBy: "   " },
+  );
+  expect(f.get(blankImp.memories[0].id).proposed_by).toBe(owner.ref);
+  await expect(
+    f.api.admin.importMemory(
+      owner,
+      { scope: "space", kind: "observation", body: "Bad control writer" },
+      { authority: "observed", proposedBy: "agent:\nbad" },
+    ),
+  ).rejects.toThrow("INVALID_INPUT");
+
+  // Revoke approved observed row for bot -> resets extracted_version, prunes proposed AI fact, drops unconfirmed_count to 0.
+  const dryApp = await f.api.admin.revokeWrites(owner, {
+    proposed_by: bot.ref,
+  });
+  expect(dryApp.matched).toBe(1);
+  const execApp = await f.api.admin.revokeWrites(owner, {
+    proposed_by: bot.ref,
+    dry_run: false,
+    expected: 1,
+  });
+  expect(execApp.revoked).toBe(1);
+  expect(
+    f.raw
+      .query(
+        "SELECT extracted_version v FROM sp_memory_state WHERE memory_id=?",
+      )
+      .get(obs.id),
+  ).toEqual({ v: 0 });
+  expect(
+    f.raw.query("SELECT id FROM sp_memories WHERE id=?").get(aiFactId),
+  ).toBeNull();
+  const afterBot = (await f.api.admin.principals(owner)).find(
+    (x) => x.ref === bot.ref,
+  );
+  expect(afterBot?.unconfirmed_count ?? 0).toBe(0);
+
+  // Revoke proposed (candidate) rule for bot -> matches 1, kept_confirmed 0, revokes cleanly.
+  const dryProp = await f.api.admin.revokeWrites(owner, {
+    proposed_by: bot.ref,
+    status: "proposed",
+  });
+  expect(dryProp).toMatchObject({
+    dry_run: true,
+    matched: 1,
+    kept_confirmed: 0,
+  });
+  const execProp = await f.api.admin.revokeWrites(owner, {
+    proposed_by: bot.ref,
+    status: "proposed",
+    dry_run: false,
+    expected: 1,
+  });
+  expect(execProp.revoked).toBe(1);
+  expect(f.get(prop.id).status).toBe("revoked");
+
+  // Revoking imported writer's only observed row makes principalState return NOT_FOUND.
+  await f.api.admin.revokeWrites(owner, {
+    proposed_by: "agent:imported",
+    dry_run: false,
+    expected: 1,
+  });
+  await expect(
+    f.api.admin.principalState(owner, "agent:imported", "suspend"),
+  ).rejects.toThrow("NOT_FOUND");
+});
+
+test("redaction labels are excluded from identifiers, namesOf, extractLabels and name tags", async () => {
+  const labels = [
+    "[秘密値]",
+    "[人名]",
+    "[ユーザー]",
+    "[顧客ID]",
+    "[メール]",
+    "[番号]",
+    "[確認待ち]",
+    "[鍵]",
+    "[個人番号]",
+  ];
+  const sample = [
+    `Canonical: ${labels[0]}`,
+    `Aliases: ${labels[1]}, ${labels[2]}, SafeAlias`,
+    `Contact ${labels[3]} ${labels[4]} ${labels[5]} ${labels[6]} ${labels[7]} ${labels[8]}`,
+  ].join("\n");
+  const idents = identifiers(sample);
+  for (const lbl of labels) expect(idents).not.toContain(lbl);
+  const parsed = namesOf(sample);
+  expect(parsed.canonical).toBe("");
+  expect(parsed.aliases).toEqual(["SafeAlias"]);
+  const mockModel: Generator = {
+    model: "m",
+    json: async () =>
+      ({
+        topic: [...labels, "ReleaseGuide"],
+      }) as never,
+  };
+  const extracted = await extractLabels(
+    mockModel,
+    `${labels.join(" ")} ReleaseGuide`,
+    [{ key: "topic", type: "multi-values", description: "topic", tag: true }],
+  );
+  expect(extracted).toEqual(["topic:ReleaseGuide"]);
+
+  const f = await boot(false);
+  const r = await save(
+    f,
+    owner,
+    "Order [顧客ID] handled by [人名] with token [秘密値]",
+    "observation",
+    { canonicalName: "[人名]", aliases: ["[秘密値]", "CleanName"] },
+  );
+  const nameTags = (
+    f.raw
+      .query(
+        "SELECT v.norm FROM sp_memory_tags t JOIN sp_tag_vocab v ON v.id=t.vocab_id WHERE t.memory_id=? AND v.key='name'",
+      )
+      .all(r.id) as { norm: string }[]
+  ).map((x) => x.norm);
+  expect(nameTags).toContain("cleanname");
+  for (const lbl of labels)
+    expect(nameTags.some((t) => t.includes(lbl.slice(1, -1)))).toBe(false);
+});
+
+test("decideEdge refuses accepting a supersedes edge when caller cannot manage destination scope", async () => {
+  const f = await boot(false);
+  const src = await save(f, owner, "New policy in shared space", "decision");
+  const dst = await save(f, owner, "Protected target in shared space", "rule");
+  f.raw.run(
+    "INSERT INTO sp_edges(src_id,dst_id,relation,origin,state,src_version,dst_version) VALUES(?,?,'supersedes','agent','proposed',1,1)",
+    [src.id, dst.id],
+  );
+  const edgeId = (
+    f.raw
+      .query("SELECT id FROM sp_edges WHERE src_id=? AND dst_id=?")
+      .get(src.id, dst.id) as { id: number }
+  ).id;
+  const reviewer: Principal = {
+    kind: "member",
+    ref: "member:reader",
+    scopeKeys: ["space"],
+    grants: ["read", "write:approved"],
+  };
+  const baseScope = keysetPolicy();
+  f.deps.scope = {
+    ...baseScope,
+    manageable: (p, alias) =>
+      p.ref === reviewer.ref
+        ? { sql: "0", binds: [] }
+        : baseScope.manageable(p, alias),
+  };
+  await expect(f.api.decideEdge(reviewer, edgeId, "accept")).rejects.toThrow(
+    "CONFLICT",
+  );
+  expect(f.get(dst.id).lifecycle).toBe("current");
 });

@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 653 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 659 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,7 +41,7 @@ vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 653
+checked_shapes 659
 A15 sweep_boundaries rows_read bounded passed
 optimize available
 ```
@@ -52,7 +52,7 @@ optimize available
 | ----------------------------- | -----: | ----: | ----: | ------- |
 | admin.backfill                |      1 |    36 |     9 | visible |
 | admin.overview                |      1 |    34 |     7 | review  |
-| admin.settings                |     17 |     5 |    14 | system  |
+| admin.settings                |     19 |     5 |    14 | system  |
 | admin.settings.clear_rev      |      1 |     4 |     1 | write   |
 | admin.state                   |      1 |     2 |     0 | system  |
 | agent.create                  |      1 |     1 |     1 | system  |
@@ -177,13 +177,13 @@ optimize available
 | principal.create              |      1 |     1 |     1 | write   |
 | principal.create_agent        |      1 |     1 |     1 | write   |
 | principal.find                |      1 |     2 |     1 | system  |
-| principal.has_observed        |      1 |     3 |     1 | system  |
+| principal.has_observed        |      1 |     4 |     1 | system  |
 | principal.list                |      1 |     2 |     0 | system  |
 | principal.proposed            |      1 |     3 |     0 | system  |
 | principal.resume              |      1 |     7 |     1 | write   |
 | principal.state               |      1 |    21 |     2 | write   |
 | principal.tokens              |      1 |     2 |     0 | system  |
-| principal.unconfirmed         |      1 |     3 |     0 | system  |
+| principal.unconfirmed         |      1 |     4 |     0 | system  |
 | privacy.terms                 |      1 |     2 |     0 | system  |
 | profile.seen                  |      1 |     8 |     1 | system  |
 | proposal.claim                |      1 |    63 |    16 | review  |
@@ -211,7 +211,7 @@ optimize available
 | reflect.consent               |      1 |    11 |     2 | system  |
 | reflect.verify                |      3 |    37 |     9 | visible |
 | rerank.breaker                |      2 |     3 |     1 | system  |
-| review.edge                   |      1 |    57 |    18 | review  |
+| review.edge                   |      2 |    58 |    19 | review  |
 | review.edges                  |      1 |    39 |    15 | review  |
 | review.ends                   |      1 |    35 |     8 | visible |
 | review.proposals              |      2 |    63 |    11 | review  |
@@ -480,7 +480,9 @@ optimize available
 | vector.skip                   |      1 |    21 |     2 | system  |
 | vocab.store                   |      5 |    37 |    10 | write   |
 | writes.closed_by_these        |      1 |     5 |     1 | system  |
-| writes.closed_preview         |      1 |    16 |     4 | system  |
-| writes.count                  |      1 |     6 |     4 | system  |
-| writes.kept_confirmed         |      1 |     6 |     4 | system  |
-| writes.revoke                 |      1 |    21 |    10 | write   |
+| writes.closed_preview         |      1 |    16 |     5 | system  |
+| writes.count                  |      1 |     6 |     5 | system  |
+| writes.fact_prune             |      1 |    21 |     1 | write   |
+| writes.fact_reset             |      1 |     3 |     1 | write   |
+| writes.kept_confirmed         |      2 |     6 |     4 | system  |
+| writes.revoke                 |      1 |    21 |    12 | write   |

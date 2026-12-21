@@ -245,6 +245,48 @@ test("HTTP principals, revoke, authority filter, and export/import preserve obse
       .query("SELECT action FROM sp_audit_log WHERE action='writes.revoke'")
       .all().length,
   ).toBe(1);
+  const plistAfter = (await (
+    await a.req("/api/principals", ownerA)
+  ).json()) as any[];
+  const botAfter = plistAfter.find((x) => x.ref === botEntry.ref);
+  expect(botAfter?.unconfirmed_count).toBe(0);
+
+  // Agent creates a proposed rule; POST /api/revoke with status="proposed" matches and revokes it.
+  const propRule = (await (
+    await a.req("/api/retain", agentA, "POST", {
+      scope: "space",
+      kind: "rule",
+      body: "Always rotate staging credentials monthly",
+    })
+  ).json()) as any;
+  expect(propRule.memories[0].status).toBe("proposed");
+  const dryProp = (await (
+    await a.req("/api/revoke", ownerA, "POST", {
+      proposed_by: botEntry.ref,
+      status: "proposed",
+    })
+  ).json()) as any;
+  expect(dryProp).toMatchObject({
+    dry_run: true,
+    matched: 1,
+    revoked: 0,
+    kept_confirmed: 0,
+  });
+  const execProp = (await (
+    await a.req("/api/revoke", ownerA, "POST", {
+      proposed_by: botEntry.ref,
+      status: "proposed",
+      dry_run: false,
+      expected: 1,
+    })
+  ).json()) as any;
+  expect(execProp).toMatchObject({
+    dry_run: false,
+    matched: 1,
+    revoked: 1,
+    remaining: 0,
+    kept_confirmed: 0,
+  });
 });
 
 test("HTTP POST /api/import validates every row mentionedAt before saving row zero", async () => {

@@ -314,7 +314,7 @@ export async function recall(
     // A scope without a vector cannot answer the dense leg, so it neither costs an embedding nor a partition.
     stmt(
       "recall.vector_scopes",
-      sql`SELECT k.value k FROM json_each(${JSON.stringify(d.embedder && d.vectors ? order : [])}) k WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE m.scope_key=k.value AND m.vector_id IS NOT NULL AND m.status='approved') LIMIT 100`,
+      sql`SELECT k.value k FROM json_each(${JSON.stringify(d.embedder && d.vectors && outside ? order : [])}) k WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE m.scope_key=k.value AND m.vector_id IS NOT NULL AND m.status='approved') LIMIT 100`,
     ),
     ...plan.statements,
   ];

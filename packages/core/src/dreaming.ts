@@ -250,7 +250,7 @@ export async function decideEdge(
   const [result] = await d.db.batch([
     stmt(
       "review.edge",
-      sql`UPDATE sp_edges AS e SET state=${action === "accept" ? "accepted" : "rejected"},decided_by=${p.ref},decided_at=${time} WHERE id=${id} AND state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.src_id AND m.version=e.src_version AND ${visible(d, p)}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.dst_id AND m.version=e.dst_version AND ${visible(d, p)})`,
+      sql`UPDATE sp_edges AS e SET state=${action === "accept" ? "accepted" : "rejected"},decided_by=${p.ref},decided_at=${time} WHERE id=${id} AND state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.src_id AND m.version=e.src_version AND ${visible(d, p)}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.dst_id AND m.version=e.dst_version AND ${visible(d, p)} AND (e.relation<>'supersedes' OR (${d.scope.manageable(p, "m")})))`,
       "review",
     ),
     ...(action === "accept"

@@ -1690,6 +1690,12 @@ export function sessions(d: SpiegelDeps): SessionsApi {
           headBudget = Math.floor(headBudget * 0.7);
           tailBudget = Math.floor(tailBudget * 0.7);
         }
+        if (serialized.length > SESSION_MAX_STORED) {
+          for (const c of calls)
+            if (c.arguments !== undefined)
+              c.arguments = { truncated: true, text: "" };
+          serialized = JSON.stringify(calls);
+        }
       }
       return { text: serialized, state, truncated };
     };
