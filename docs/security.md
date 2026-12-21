@@ -47,23 +47,25 @@ Held memories stay in D1 but are excluded from full-text search, tags, entities 
 
 ### Which long numbers are held
 
-The rules run on a folded copy of the text (Unicode NFKC, with zero-width and other invisible characters removed), so full-width digits and hidden characters cannot split a number. Clean text is stored as written.
+The rules run on a folded copy of the text (Unicode NFKC, with zero-width and other invisible characters removed, and dashes, minus signs and the long vowel mark between digits read as hyphens), so full-width digits, hidden characters and look-alike dashes cannot split a number. Clean text is stored as written.
 
 A run of seven or more digits holds the text unless it is clearly technical. It always holds when it stands alone (`12345678`), follows a short prefix of one to three letters (`C1234567`, `ID-1234567`), looks like a domestic phone number (`0` and nine or ten more digits), or has a label within 32 characters on either side: account, customer, client, member, user, order, invoice, card, SSN, tel, phone, id, no, number, ref, passport, policy, patient, employee, or 口座, 顧客, 会員, 社員, 番号, 電話, 携帯, 契約, 保険, 免許.
 
 Otherwise it is technical, and does not hold the text, when it is:
 
-- a valid calendar date `YYYYMMDD` (1900 to 2099) or a Unix time of 10 or 13 digits, but only next to a time key (`ts`, `time`, `timestamp`, `exp`, `iat`, `nbf`, `created`, `updated`, `modified`, optionally with `_at`, `_on`, `_ms` or `_time`), at the start of a log line before a level such as `INFO` or `ERROR`, or within 32 characters of an ISO date,
+- a valid calendar date `YYYYMMDD` (1900 to 2099) or a Unix time of 10 or 13 digits, but only after a time key, at the start of a log line before a level such as `INFO` or `ERROR`, or directly beside a date with a time of day on the same line (`2025-01-01T10:00:00Z 1712345678`). The keys `ts`, `exp`, `iat`, `nbf`, `timestamp` and keys ending in `_at`, `_on`, `_ms` or `_time` (or `At`, `On`, `Ms`, `Time` in camel case) may be followed by a space, `:` or `=`; the ordinary words `time`, `created`, `updated` and `modified` count only with `:` or `=`. A date without a time of day nearby does not make a number technical,
 - a hexadecimal run of 16 or more characters with at least one letter from a to f, or `0x` followed by eight or more hexadecimal characters,
 - a UUID,
 - a signed or unsigned limit of a 24 to 64 bit integer, such as 2147483647,
 - part of an identifier that carries both a calendar date and a random part, such as `session-20250101-abc12345`.
 
-Digits split by single spaces or hyphens into groups of two to six also hold the text when there are ten or more in all, unless they are a list of years or dates. Twelve digits written as one run or as three groups of four are replaced with `[個人番号]`, which also holds the text as a sensitive category; 13 to 19 digits that pass the Luhn check are replaced with `[カード番号]`.
+Digits split into groups of two to six by spaces (up to three), hyphens, dots, slashes, middle dots or parentheses (with up to three spaces around them) also hold the text when there are ten or more in all, not counting a date at the start (the build stamp `2026.12.01.1234` stays clean), unless they are a list of years or dates. Phone numbers starting with `0` or `+` are replaced with `[電話番号]` with the same separators (`03(1234)5678`, `090.1234.5678`). Twelve digits written as one run or as three groups of four with the same separator are replaced with `[個人番号]`, which also holds the text as a sensitive category; 13 to 19 digits that pass the Luhn check are replaced with `[カード番号]`. Addresses (`192.168.10.200`) are replaced with `[IP]`; times (`12:34:56.789`) and numbers with thousands separators (`1,234,567,890`) are not counted.
 
-A URL whose path contains seven or more digits keeps only its scheme and host.
+A URL whose path contains seven or more digits, or ten or more in separated groups, keeps only its scheme and host.
 
-Measured on the development corpora (chunks held now, before the round 3 rules in parentheses): PrecisionMemBench 0 of 35 (0), LoCoMo 0 of 415 (0), LongMemEval 92 of 24,558 (54), funes-memory 2,375 of 26,285 (1,907), swe-chat-zh 2,795 of 66,937 (1,544). The stricter rules hold more conversation chunks; held chunks are not searchable in the benchmark either.
+A source reference is an identifier, so it is checked with a narrower rule: an e-mail address, a phone number (starting with `0` or `+`, or three delimited groups of ten or eleven digits such as `212.555.1234`) or a dictionary word holds the memory, and an edit keeps the hold because stored references are checked again. Record numbers, UUIDs, hashes and URL paths in a reference do not. The CLI replaces such parts of a reference before sending it and leaves other references as written.
+
+Measured on the development corpora (chunks held now, before the round 3 rules in parentheses): PrecisionMemBench 0 of 35 (0), LoCoMo 0 of 415 (0), LongMemEval 96 of 24,558 (54), funes-memory 2,449 of 26,285 (1,907), swe-chat-zh 3,173 of 66,937 (1,544). The stricter rules hold more conversation chunks; held chunks are not searchable in the benchmark either.
 
 ## Memory poisoning
 

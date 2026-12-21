@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   defaultPrivacy,
+  redactSourceRef,
   type RetainInput,
   type Health,
 } from "@natsumeaurlia/spiegel-core";
@@ -117,9 +118,10 @@ export async function main(args: string[]) {
   };
   async function retain(i: RetainInput) {
     if (!i.scope || !i.body) throw Error("Body and --scope are required");
-    const source = i.source
-      ? { ...i.source, ref: scrub(i.source.ref) }
-      : undefined;
+    // A source reference is an identifier, so only addresses, phone numbers and dictionary words are replaced.
+    const ref = i.source && redactSourceRef(i.source.ref, terms);
+    if (ref?.state === "held") throw Error("Local privacy hold");
+    const source = i.source && { ...i.source, ref: ref!.text };
     return call("retain", {
       ...i,
       body: scrub(i.body),

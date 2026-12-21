@@ -55,6 +55,7 @@ import {
 import { detectInstructionInjection } from "./poisoning";
 import { splitSession } from "./sessions";
 import { parseTimeIntent } from "./time";
+import { redactSourceRef } from "./redact";
 export const now = (d: SpiegelDeps) => (d.clock ?? Date.now)();
 export const scopeClause = (scope?: string[]) =>
   scope ? sql`m.scope_key IN ${ids(scope)}` : raw("1");
@@ -84,7 +85,7 @@ export const audit = (actor: string, action: string, target: unknown = "") =>
 function prepare(
   d: SpiegelDeps,
   t: PrivacyTerms | null,
-  i: RetainInput | RevisePatch,
+  i: (RetainInput | RevisePatch) & { stored?: string[] },
   generated = false,
 ) {
   const parts = [
@@ -110,11 +111,14 @@ function prepare(
       ? { ...bare, text: s }
       : { ...r, state: bare.state };
   });
-  // A source reference is shown with every recalled memory, so one that needs redaction holds the memory.
-  const ref =
-    "source" in i && i.source ? scrub(d.privacy, t, i.source.ref) : null;
+  // A source reference is shown with every recalled memory, so one that reaches a person holds the memory.
+  const refs = [...(i.stored ?? [])];
+  if ("source" in i && i.source) refs.push(i.source.ref);
+  const exposed = refs.some(
+    (r) => !t || redactSourceRef(r, t).state !== "clean",
+  );
   const state =
-    values.some((x) => x.state === "held") || (ref && ref.state !== "clean")
+    values.some((x) => x.state === "held") || exposed
       ? "held"
       : values.some((x) => x.state === "redacted")
         ? "redacted"
@@ -494,12 +498,21 @@ export function store(d: SpiegelDeps) {
     check(old.version === (patch.expectedVersion ?? old.version), "CONFLICT");
     const t = await safeTerms(d.privacy),
       o = view(old);
+    // An edit keeps the hold of a stored source reference.
+    const refs = await read<{ source_ref: string }>(
+      db,
+      stmt(
+        "memory.refs",
+        sql`SELECT source_ref FROM sp_memory_sources WHERE memory_id=${id} LIMIT 200`,
+      ),
+    );
     const {
       fields: f,
       tags,
       injection,
       state,
     } = prepare(d, t, {
+      stored: refs.map((r) => r.source_ref),
       ...patch,
       title: patch.title ?? o.title,
       body: patch.body ?? o.body,

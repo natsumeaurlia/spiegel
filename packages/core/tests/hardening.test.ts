@@ -299,3 +299,57 @@ test("an audience narrows the keys a recall uses and never adds to them", async 
     ).memories,
   ).toHaveLength(0);
 });
+
+test("identifier source references keep a memory searchable, an address holds it through edits", async () => {
+  for (const ref of [
+    "doc:7",
+    "PROJ-123",
+    "issue:1234567",
+    "comment:1712345678",
+    "repo/name#1234567",
+    "tasklog:issue:PROJ-1234567",
+    "550e8400-e29b-41d4-a716-446655440000",
+    "doc:550e8400-e29b-41d4-a716-446655440000",
+    "note:9f86d081884c7d659a2feaa0c55ad015",
+    "https://example.com/issues/12345678",
+    "chat:C0123456789:1712345678.000100",
+  ]) {
+    // One memory per database, so the recall gate has a single candidate to admit.
+    const { api } = await base();
+    const r = await api.retain(owner, {
+      scope: "space",
+      body: "Crane checklist for the north yard",
+      source: { ref },
+    });
+    expect([ref, r.privacy_state, r.memories[0].status]).toEqual([
+      ref,
+      "clean",
+      "approved",
+    ]);
+    const found = await api.recall(owner, { query: "crane checklist" });
+    expect([ref, found.memories[0]?.source_ref]).toEqual([ref, ref]);
+  }
+  const { api } = await base();
+  const held = [];
+  for (const [i, ref] of [
+    "mail:taro@example.com",
+    "tel:03(1234)5678",
+    "phone:090.1234.5678",
+  ].entries()) {
+    const r = await api.retain(owner, {
+      scope: "space",
+      body: `Pier inspection rota ${"xyz"[i]}`,
+      source: { ref },
+      confirmPrivacy: true,
+    });
+    expect([ref, r.privacy_state]).toEqual([ref, "held"]);
+    held.push(r.memories[0].id);
+  }
+  const edited = await api.revise(owner, held[0], {
+    body: "Pier inspection rota x.",
+  });
+  expect(edited.privacy_state).toBe("held");
+  const pier = await api.recall(owner, { query: "pier inspection rota" });
+  expect(pier.memories).toHaveLength(0);
+  expect(JSON.stringify(pier)).not.toContain("taro@example.com");
+});

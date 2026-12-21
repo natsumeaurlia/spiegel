@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { redactText } from "../src/redact";
+import { redactText, redactSourceRef } from "../src/redact";
 
 const state = (text: string) => redactText(text).state;
 
@@ -115,4 +115,118 @@ test("dictionaries catch names without an honorific", () => {
   expect(redactText("ＡＣＭＥ社の件", { private: ["ACME"] }).text).toBe(
     "[非公開語]社の件",
   );
+});
+
+test("digit groups split by dots, slashes, brackets, dashes or several spaces are caught", () => {
+  for (const [text, out] of [
+    ["03(1234)5678", "[電話番号]"],
+    ["TEL 03(1234)5678", "TEL [電話番号]"],
+    ["携帯 090.1234.5678", "携帯 [電話番号]"],
+    ["tel 03.1234.5678", "tel [電話番号]"],
+    ["+81.90.1234.5678", "[電話番号]"],
+    ["TEL:090/1234/5678", "TEL:[電話番号]"],
+    ["090\u30fc1234\u30fc5678", "[電話番号]"],
+    [
+      "\uff10\uff19\uff10\u30fc\uff11\uff12\uff13\uff14\u30fc\uff15\uff16\uff17\uff18",
+      "[電話番号]",
+    ],
+    ["090\u22121234\u22125678", "[電話番号]"],
+    ["090\u20101234\u20105678", "[電話番号]"],
+    ["090\u20131234\u20135678", "[電話番号]"],
+    ["090\u30fb1234\u30fb5678", "[電話番号]"],
+    ["090\u00b71234\u00b75678", "[電話番号]"],
+    ["090  1234  5678", "[電話番号]"],
+    ["090 - 1234 - 5678", "[電話番号]"],
+    ["1234.5678.9012", "[個人番号]"],
+    ["1234/5678/9012", "[個人番号]"],
+    ["4111.1111.1111.1111", "[カード番号]"],
+    ["4111/1111/1111/1111", "[カード番号]"],
+  ])
+    expect([text, redactText(text).text]).toEqual([text, out]);
+  for (const text of [
+    "Phone: 212.555.1234",
+    "01.23.45.67.89",
+    "212/555/1234",
+    "account 1234.5678.90",
+    "build 2026.12.01.1234567890",
+  ])
+    expect([text, state(text)]).toEqual([text, "held"]);
+});
+
+test("versions, addresses, dates, times, build stamps and spaced phone numbers stay as before", () => {
+  for (const [text, out, s] of [
+    ["version 1.2.3.4", "version [IP]", "redacted"],
+    ["192.168.10.200", "[IP]", "redacted"],
+    ["2026.12.01", "2026.12.01", "clean"],
+    ["12:34:56.789", "12:34:56.789", "clean"],
+    ["build 2026.12.01.1234", "build 2026.12.01.1234", "clean"],
+    ["1,234,567,890 yen", "1,234,567,890 yen", "clean"],
+    ["090-1234-5678", "[電話番号]", "redacted"],
+    ["090 1234 5678", "[電話番号]", "redacted"],
+    ["(03)1234-5678", "[電話番号]", "redacted"],
+  ])
+    expect(redactText(text)).toMatchObject({ text: out, state: s });
+});
+
+test("a time word or a date nearby does not make a number a time stamp", () => {
+  for (const text of [
+    "Call me any time 2125551234",
+    "Line created 1712345678 for the new tenant",
+    "her record was updated 1012345678 by the clerk",
+    "last modified 2025550123",
+    "next time 19850412",
+    "last time 1234567890123",
+    "2026-12-01 Reach Kim at 2125551234",
+    "Reach Kim at 2125551234 before 2026-12-01",
+    "Meeting 2026-12-01. Kim's cell 2125551234",
+    "2026-12-01 お客様の管理コードは 1000012345 でした",
+    "2026-12-01 彼は 19850412 生まれ",
+    "2026-12-01 corporate 1234567890123",
+    "2026-12-01T10:00:00Z started job 1712345678",
+    "call me at 2125551234 tomorrow",
+  ])
+    expect([text, state(text)]).toEqual([text, "held"]);
+  for (const text of [
+    "ts=1700000000 level=info",
+    "created_at=1712345678",
+    '{"exp": 1712345678}',
+    "createdAt 1712345678",
+    "1712345678 INFO started",
+    "time: 1712345678",
+    "ts 1734567890123",
+    "2025-01-01T10:00:00Z 1712345678",
+    "1712345678 [2025-01-01 10:00:00]",
+  ])
+    expect([text, state(text)]).not.toEqual([text, "held"]);
+  expect(redactText("2025-01-01T10:00:00Z 1712345678").text).toBe(
+    "2025-01-01 1712345678",
+  );
+});
+
+test("a source reference is checked as an identifier", () => {
+  for (const ref of [
+    "doc:7",
+    "PROJ-123",
+    "issue:1234567",
+    "comment:1712345678",
+    "repo/name#1234567",
+    "tasklog:issue:PROJ-1234567",
+    "550e8400-e29b-41d4-a716-446655440000",
+    "doc:550e8400-e29b-41d4-a716-446655440000",
+    "note:9f86d081884c7d659a2feaa0c55ad015",
+    "https://example.com/issues/12345678",
+    "chat:C0123456789:1712345678.000100",
+  ])
+    expect(redactSourceRef(ref)).toMatchObject({ text: ref, state: "clean" });
+  for (const [ref, out] of [
+    ["mail:taro@example.com", "mail:[メール]"],
+    ["tel:03(1234)5678", "tel:[電話番号]"],
+    ["phone:090.1234.5678", "phone:[電話番号]"],
+    ["call:212.555.1234", "call:[電話番号]"],
+    ["crm:\uff21\uff23\uff2d\uff25-7", "crm:[非公開語]-7"],
+  ])
+    expect(redactSourceRef(ref, { privateTerms: ["ACME"] })).toMatchObject({
+      text: out,
+      state: "redacted",
+    });
 });

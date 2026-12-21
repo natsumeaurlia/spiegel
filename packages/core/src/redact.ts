@@ -33,6 +33,10 @@ type Rule = [
 ];
 
 const SECRET = "[秘密値]";
+// Between digit groups: a hyphen, dot, slash, middle dot or parenthesis with up to three spaces around it, or up to three spaces.
+const GAP = String.raw`(?:[ \t]{0,3}[-./\u30fb\u00b7()][ \t]{0,3}|\s{1,3})`;
+// Left after a date whose time of day was removed, so a number next to it can count as a time stamp. Removed before the text is returned.
+const TIMED = "\ue000";
 
 function luhn(digits: string): boolean {
   let sum = 0;
@@ -57,9 +61,11 @@ function url(match: string): string {
     const parsed = new URL(match);
     if (/^[\d.]+$/.test(parsed.hostname) || parsed.hostname.includes(":"))
       return "[URL]";
-    // A long number in the path (an upload or record ID) drops the path and keeps scheme and host.
+    // A long number in the path (an upload or record ID), also split by slashes, drops the path and keeps scheme and host.
     const path =
-      parsed.pathname === "/" || /\d{7,}/.test(parsed.pathname)
+      parsed.pathname === "/" ||
+      /\d{7,}/.test(parsed.pathname) ||
+      separatedNumber(parsed.pathname)
         ? ""
         : parsed.pathname;
     return `${parsed.protocol}//${parsed.host}${path}`;
@@ -70,6 +76,20 @@ function url(match: string): string {
 
 const HONORIFIC_STOP =
   /(?:客|皆|各位|担当者?|先方|利用者|ユーザー|会員|顧客|取引先|関係者|家族|子|神|奥)$/;
+
+const EMAIL: Rule = [
+  "email",
+  /[\w.%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+  () => "[メール]",
+];
+const PHONE: Rule = [
+  "phone",
+  new RegExp(
+    String.raw`(?<![\w-])(?:\+\d{1,3}${GAP}?\d{1,4}|\(?0\d{1,4}\)?)${GAP}?\d{1,4}${GAP}?\d{3,4}(?![\w-])`,
+    "g",
+  ),
+  phone,
+];
 
 const RULES: readonly Rule[] = [
   [
@@ -89,7 +109,7 @@ const RULES: readonly Rule[] = [
     (_m, label: string) => `${label}${SECRET}`,
   ],
   ["url", /\bhttps?:\/\/[^\s<>()"'「」、。]+/g, url],
-  ["email", /[\w.%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, () => "[メール]"],
+  EMAIL,
   [
     "customer_id",
     /((?:顧客|会員|契約|請求|注文|受注|発注|取引先|お客様|患者|社員|従業員|伝票|案件)(?:番号|ID|Id|id|コード|No\.?|NO\.?|#)\s*[:：=]?\s*)([A-Za-z0-9][\w-]{2,})/g,
@@ -113,25 +133,28 @@ const RULES: readonly Rule[] = [
   ["ip", /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g, () => "[IP]"],
   [
     "card",
-    /(?<!\d|\+|[0-9a-f]{4}-)(?:\d[ -]?){11,18}\d(?!\d)/gi,
+    new RegExp(
+      String.raw`(?<!\d|\+|[0-9a-f]{4}-)(?:\d${GAP}?){11,18}\d(?!\d)`,
+      "gi",
+    ),
     (m) => {
       const digits = m.replace(/\D/g, "");
-      if (calendarRun(m)) return m;
-      // A twelve digit individual number is written as one run or as three groups of four.
+      if (calendarRun(m) || DATED.test(m)) return m;
+      // A twelve digit individual number is written as one run or as three groups of four with the same separator.
+      const gaps = m.match(/\D+/g) ?? [];
       if (digits.length === 12)
-        return /^\d{4}([ -]?)\d{4}\1\d{4}$/.test(m) ? "[個人番号]" : m;
+        return !gaps.length ||
+          (gaps[0] === gaps[1] && /^\d{4}\D+\d{4}\D+\d{4}$/.test(m))
+          ? "[個人番号]"
+          : m;
       return digits.length >= 13 && luhn(digits) ? "[カード番号]" : m;
     },
   ],
-  [
-    "phone",
-    /(?<![\w-])(?:\+\d{1,3}[-\s]?\d{1,4}|\(?0\d{1,4}\)?)[-\s]?\d{1,4}[-\s]?\d{3,4}(?![\w-])/g,
-    phone,
-  ],
+  PHONE,
   [
     "datetime",
     /(\d{4}[-/]\d{1,2}[-/]\d{1,2})[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g,
-    (_m, day: string) => day,
+    (_m, day: string) => day + TIMED,
   ],
   [
     "person",
@@ -221,17 +244,35 @@ function calendarDay(d: string) {
   const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
   return y >= 1900 && y <= 2099 && m >= 1 && m <= 12 && day >= 1 && day <= last;
 }
+const DAY = String.raw`(?:\d{4}(?:-\d{1,2}-\d{1,2}|\.\d{1,2}\.\d{1,2}|/\d{1,2}/\d{1,2})|(?:19|20)\d\d)`;
+const CALENDAR = new RegExp(String.raw`^${DAY}(?:${GAP}${DAY})*$`);
 /** Dates and years written one after another, such as `2019 2020 2021` or `2024-01-31 2024-02-28`. */
-function calendarRun(m: string) {
-  return /^(?:\d{4}-\d{1,2}-\d{1,2}|(?:19|20)\d\d)(?:[ -](?:\d{4}-\d{1,2}-\d{1,2}|(?:19|20)\d\d))*$/.test(
-    m,
+const calendarRun = (m: string) => CALENDAR.test(m);
+/** A date at the start of a dotted, slashed or hyphenated run, such as the build stamp `2026.12.01.1234`. */
+const DATED =
+  /^(?:19|20)\d\d([-./])(?:0?[1-9]|1[0-2])\1(?:0?[1-9]|[12]\d|3[01])(?!\d)/;
+// Keys that name a time on their own take a value after a space too (`ts 1734567890123`, `created_at 1712345678`).
+const STAMP_NAME = /^(?:ts|exp|iat|nbf|timestamp)$|_(?:at|on|ms|time)$/i;
+// Ordinary words take one only after `:` or `=` (`time: 1712345678`), so `any time 2125551234` is not a time stamp.
+const STAMP_WORD = /^(?:time|created|updated|modified)$/i;
+function stampKey(before: string) {
+  const m = /([A-Za-z_]+)["']?(\s*[:=]\s*["']?|\s+)$/.exec(before);
+  if (!m) return false;
+  return (
+    STAMP_NAME.test(m[1]) ||
+    /[a-z](?:At|On|Ms|Time)$/.test(m[1]) ||
+    (STAMP_WORD.test(m[1]) && /[:=]/.test(m[2]))
   );
 }
-const STAMP_KEY =
-  /(?:^|[^a-z])(?:ts|time|timestamp|exp|iat|nbf|created|updated|modified)(?:_?(?:at|on|ms|time))?["']?(?:\s*[:=]\s*["']?|\s+)$/i;
-/** A date or Unix time counts as technical only beside a time key, an ISO date or the level of a log line. */
+const TIMED_BEFORE = new RegExp(
+  String.raw`\d{4}[-/]\d{1,2}[-/]\d{1,2}${TIMED}[ \t\[\]()|,;]{0,3}$`,
+);
+const TIMED_AFTER = new RegExp(
+  String.raw`^[ \t\[\]()|,;]{0,3}\d{4}[-/]\d{1,2}[-/]\d{1,2}${TIMED}`,
+);
+/** A date or Unix time counts as technical only beside a time key, a date with a time of day or the level of a log line. */
 function stamped(text: string, a: number, b: number) {
-  if (STAMP_KEY.test(text.slice(Math.max(0, a - 24), a))) return true;
+  if (stampKey(text.slice(Math.max(0, a - 24), a))) return true;
   const line = text.lastIndexOf("\n", a - 1) + 1;
   if (
     /^\s*\[?$/.test(text.slice(line, a)) &&
@@ -240,8 +281,9 @@ function stamped(text: string, a: number, b: number) {
     )
   )
     return true;
-  return /\d{4}-\d\d-\d\d/.test(
-    text.slice(Math.max(0, a - 32), a) + " " + text.slice(b, b + 32),
+  return (
+    TIMED_BEFORE.test(text.slice(Math.max(0, a - 20), a)) ||
+    TIMED_AFTER.test(text.slice(b, b + 20))
   );
 }
 /**
@@ -289,38 +331,62 @@ function technical(text: string, at: number, digits: string) {
     parts.some((x) => /^(?=[a-z]*\d)(?=\d*[a-z])[a-z\d]{6,}$/i.test(x))
   );
 }
-/** Digits split by single spaces or hyphens into groups of two to six, ten or more in all. */
+const SEPARATED = new RegExp(
+  String.raw`(?<![\d-])\d{2,6}(?:${GAP}\d{2,6})+(?![\d-])`,
+  "g",
+);
+/** Digit groups of two to six with ten or more digits in all, not counting a leading date. */
 function separatedNumber(text: string) {
-  for (const m of text.matchAll(/(?<![\d-])\d{2,6}(?:[ -]\d{2,6})+(?![\d-])/g))
-    if (m[0].replace(/\D/g, "").length >= 10 && !calendarRun(m[0])) return true;
+  for (const m of text.matchAll(SEPARATED))
+    if (
+      !calendarRun(m[0]) &&
+      m[0].replace(DATED, "").replace(/\D/g, "").length >= 10
+    )
+      return true;
   return false;
 }
 // Zero-width characters, soft hyphens, the byte order mark and variation selectors.
 const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu;
+// Dashes, minus signs and the long vowel mark between digits, as typed for a hyphen in a phone number.
+const DASH =
+  /(?<=\d[ \t]{0,3})[\u2010-\u2015\u2212\u30fc\uff70](?=[ \t]{0,3}\d)/g;
+/** The copy the rules run on: full-width forms and hidden characters cannot split a number or an address. */
+const fold = (text: string) =>
+  text
+    .normalize("NFKC")
+    .replace(INVISIBLE, "")
+    .replaceAll(TIMED, "")
+    .replace(DASH, "-");
+
+/** Runs the rules in order on `text` and counts each replacement by kind in `found`. */
+function run(
+  text: string,
+  rules: readonly Rule[],
+  found: Record<string, number>,
+) {
+  for (const [kind, pattern, replace] of rules)
+    text = text.replace(pattern, (match: string, ...groups: unknown[]) => {
+      const strings = groups.filter((g): g is string => typeof g === "string");
+      const next = replace(match, ...strings);
+      if (next !== match) found[kind] = (found[kind] ?? 0) + 1;
+      return next;
+    });
+  return text;
+}
+const termRules = (terms: PrivacyTerms): Rule[] =>
+  dictionaries(terms).flatMap(([kind, pattern, label]): Rule[] =>
+    pattern ? [[kind, pattern, () => label]] : [],
+  );
 
 function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
   const found: Record<string, number> = {};
-  const count = (kind: string) => (found[kind] = (found[kind] ?? 0) + 1);
   const input =
     text.length > PRIVACY_MAX_INPUT ? text.slice(0, PRIVACY_MAX_INPUT) : text;
-  // Rules run on a folded copy, so full-width digits and hidden code points cannot split a number or an address.
-  let out = input.normalize("NFKC").replace(INVISIBLE, "");
-  for (const [kind, pattern, replace] of RULES) {
-    out = out.replace(pattern, (match: string, ...groups: unknown[]) => {
-      const strings = groups.filter((g): g is string => typeof g === "string");
-      const next = replace(match, ...strings);
-      if (next !== match) count(kind);
-      return next;
-    });
-  }
-  const lists = terms ? dictionaries(terms) : [];
-  for (const [kind, pattern, label] of lists) {
-    if (!pattern) continue;
-    out = out.replace(pattern, () => {
-      count(kind);
-      return label;
-    });
-  }
+  let out = run(
+    fold(input),
+    [...RULES, ...(terms ? termRules(terms) : [])],
+    found,
+  );
   const reasons: string[] = [];
   if (SENSITIVE.test(out)) reasons.push("sensitive_category");
   // None of the redaction labels contain digits, so scanning `out` directly catches `[12345678]` in linear time.
@@ -331,6 +397,7 @@ function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
     }
   if (!reasons.includes("unremoved_number") && separatedNumber(out))
     reasons.push("unremoved_number");
+  out = out.replaceAll(TIMED, "");
   const state: PrivacyState = reasons.length
     ? "held"
     : Object.keys(found).length
@@ -340,16 +407,58 @@ function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
   return { text: state === "clean" ? input : out, state, found, reasons };
 }
 
+const failed = (err: unknown): PrivacyResult => ({
+  text: "",
+  state: "held",
+  found: {},
+  reasons: ["check_failed", err instanceof Error ? err.name : "error"],
+});
+
 /** Text safe to share and send, or `held` for ambiguous matches and rule errors. */
 export function redactText(text: string, terms?: PrivacyTerms): PrivacyResult {
   try {
     return apply(text, terms);
   } catch (err) {
-    return {
-      text: "",
-      state: "held",
-      found: {},
-      reasons: ["check_failed", err instanceof Error ? err.name : "error"],
-    };
+    return failed(err);
+  }
+}
+
+// Digits in three delimited groups ending in four, ten or eleven in all, such as `212.555.1234`.
+const PHONE_GROUPS: Rule = [
+  "phone",
+  new RegExp(
+    String.raw`(?<![\w-])\(?\d{2,4}\)?${GAP}\d{2,4}${GAP}\d{4}(?![\w-])`,
+    "g",
+  ),
+  (m) => {
+    const n = m.replace(/\D/g, "").length;
+    return n >= 10 && n <= 11 ? "[電話番号]" : m;
+  },
+];
+
+/**
+ * Checks a source reference. It is an identifier, so only what reaches a person counts: e-mail addresses, phone
+ * numbers and dictionary words. Record numbers, UUIDs, hashes and URL paths pass as written.
+ */
+export function redactSourceRef(
+  ref: string,
+  terms?: { names?: readonly string[]; privateTerms?: readonly string[] },
+): PrivacyResult {
+  try {
+    const found: Record<string, number> = {};
+    const out = run(
+      fold(ref),
+      [
+        EMAIL,
+        PHONE,
+        PHONE_GROUPS,
+        ...termRules({ members: terms?.names, private: terms?.privateTerms }),
+      ],
+      found,
+    );
+    const state = Object.keys(found).length ? "redacted" : "clean";
+    return { text: state === "clean" ? ref : out, state, found, reasons: [] };
+  } catch (err) {
+    return failed(err);
   }
 }
