@@ -1,5 +1,5 @@
 -- Append-only changes to 0002. Wrangler and ensureSchema may both apply this file, so every statement is idempotent.
--- Deleting a memory looks up the pair reads that point at it, so the target column needs its own index.
+-- A memory delete cascades to pair reads by target_id, which needs its own index to avoid a full scan.
 CREATE INDEX IF NOT EXISTS idx_sp_pair_reads_target ON sp_pair_reads(target_id);
 
 -- A token stored before 0002 may carry a text expiry, which compares above every number, so it is revoked once.

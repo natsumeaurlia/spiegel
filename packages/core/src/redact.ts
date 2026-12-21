@@ -350,7 +350,7 @@ const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu;
 // Dashes, minus signs and the long vowel mark between digits, as typed for a hyphen in a phone number.
 const DASH =
   /(?<=\d[ \t]{0,3})[\u2010-\u2015\u2212\u30fc\uff70](?=[ \t]{0,3}\d)/g;
-/** The copy the rules run on: full-width forms and hidden characters cannot split a number or an address. */
+/** The copy the rules run on, so full-width forms, dashes and invisible marks do not break up digits or addresses. */
 const fold = (text: string) =>
   text
     .normalize("NFKC")

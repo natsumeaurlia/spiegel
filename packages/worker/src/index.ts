@@ -455,7 +455,7 @@ async function route(r: Request, e: Env) {
     case "POST /api/import": {
       admin();
       check(Array.isArray(b) && b.length <= 100);
-      // Every row is checked before the first is stored, and the audit counts the rows stored even when one fails.
+      // All rows are validated before any is saved. A failure part way still writes the saved count to the audit log.
       const rows = (b as unknown[]).map((x) => {
         check(!!x && typeof x === "object" && !Array.isArray(x));
         const { internal: flag, ...i } = x as RetainInput & {
