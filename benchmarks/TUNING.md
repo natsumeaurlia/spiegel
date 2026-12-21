@@ -227,15 +227,15 @@ Decision: 10. `zModerate` 1.28 and 1.0 on top of it were rejected: PMB text 51 a
 
 The round 1 funes loss (0.528 to 0.458) was traced by putting pre-round-1 source files back one group at a time (found@8; swe-zh in brackets):
 
-| Core source                                                  | funes | swe-zh |
-| ------------------------------------------------------------ | ----- | ------ |
-| everything pre-round-1                                       | 0.528 | 0.567  |
-| pre-round-1 query side, current ingestion                    | 0.458 | 0.700  |
-| current, pre-round-1 redaction                               | 0.500 | 0.600  |
-| current, pre-round-1 names and lifecycle (did not typecheck) | 0.486 | 0.567  |
-| current, pre-round-1 fuzzy tags                              | 0.472 | 0.600  |
-| current, pre-round-1 redaction, names and lifecycle          | 0.500 | 0.567  |
-| current (iteration 6)                                        | 0.472 | 0.600  |
+| Core source                                                        | funes | swe-zh |
+| ------------------------------------------------------------------ | ----- | ------ |
+| everything pre-round-1                                             | 0.528 | 0.567  |
+| pre-round-1 query side, current ingestion                          | 0.458 | 0.700  |
+| current, pre-round-1 redaction                                     | 0.500 | 0.600  |
+| current, pre-round-1 names and lifecycle (did not typecheck)       | 0.486 | 0.567  |
+| current, pre-round-1 fuzzy tags                                    | 0.472 | 0.600  |
+| current, pre-round-1 redaction, names and lifecycle (no typecheck) | 0.500 | 0.567  |
+| current (iteration 6)                                              | 0.472 | 0.600  |
 
 The loss sits on the ingestion side (the old query code with the new ingestion reproduces 0.458), but no single change explains it: 11 of 72 questions flip between these variants in both directions, each change moves one to three questions either way, and the lifecycle labels differ by two memories. The cause was not fixed at the source.
 
@@ -263,7 +263,7 @@ With 12 or no cap the development benchmarks are identical: PMB 53 (0.44), struc
 
 ### Iteration 8: automatic reranking on weak admissions
 
-With `--rerank auto` the reranker ran only when the two best fused scores were within 15 percent: 16 of 77 PMB questions, 298 of 739 LoCoMo questions and 67 of 100 LME questions, and PMB text fell to 34. Since the dense, joint and graph rules are only trusted once the reranker agrees, auto mode now also reranks when any candidate holds one of them. It then runs for 58 of 77 PMB, 712 of 739 LoCoMo and all LME questions. The `on` path is unchanged.
+With `--rerank auto` the reranker ran only when the two best fused scores were within 15 percent: 16 of 77 PMB questions, 298 of 739 LoCoMo questions and 67 of 100 LME questions, and PMB text fell to 34. Since the dense, joint and graph rules are only trusted once the reranker agrees, auto mode now also reranks when any candidate holds one of them. It then runs for 58 of 77 PMB, 712 of 739 LoCoMo and all LME questions, so on conversation corpora auto mode now costs about as many reranker calls as `on`. The `on` path is unchanged.
 
 | Mode                  | PMB text (empty) | PMB struct | LoCoMo R5 / R10 / MRR | LME R5 / R10 / MRR    |
 | --------------------- | ---------------- | ---------- | --------------------- | --------------------- |
@@ -272,7 +272,7 @@ With `--rerank auto` the reranker ran only when the two best fused scores were w
 | auto, also weak rules | 53 (0.44)        | 53         | 0.847 / 0.893 / 0.812 | 0.963 / 0.973 / 0.965 |
 | off                   | 31 (0.52)        | 53         | 0.821 / 0.861 / 0.766 | 0.956 / 0.981 / 0.920 |
 
-A new deployment still stores `rerank_mode` off. Without a reranker the gate keeps the lexical and joint rules; PMB text is 31 and LoCoMo and LME stay near the verified numbers.
+A new deployment still stores `rerank_mode` off. Without a reranker the gate keeps the lexical and joint rules and PMB text is 31; the verified and round 1 numbers were measured with reranking on, so there is no reranking-off baseline to tell whether this mode regressed.
 
 ### Round 2 final development run
 
@@ -312,7 +312,7 @@ PMB with development noise (correct, empty error). Structured requests carry sco
 | 3,500     | 0.104, 0.80   | 0.091, 0.88  | 0.091, 0.88  | 0.688, 0.04        |
 | 25,008    | 0.104, 0.80   | 0.104, 0.88  | 0.104, 0.88  | 0.688, 0.04        |
 
-Text-only lost ground at 50 to 200 documents. Attribution at 100 documents (correct of 77): round 2 10, without dense seeds 15, without dense seeds and near-top admission 17, round 1 18; the per-source cap makes no difference here (3 and no cap both give 10). Three dense seeds give 14 at 100 documents but PMB text 50 on the development run, so 10 seeds were kept; the noise documents that dense seeds pull into the graph walk are the cost.
+Text-only lost ground at 50 to 200 documents. Attribution at 100 documents (correct of 77): round 2 10, without dense seeds 15, without dense seeds and near-top admission 17, round 1 18; the per-source cap makes no difference here (3 and no cap both give 10). At 100 and 200 documents round 2 text-only is also below verified (10 against 15, 8 against 10 questions); tuning.py does not look at the ladder. Three dense seeds give 14 at 100 documents and are also accepted by tuning.py (multi-hop +0.0208, mean +0.038), but PMB text is 50 on the development run, so 10 seeds were kept; the noise documents that dense seeds pull into the graph walk are the cost.
 
 ### Round 2 recall-eval
 
