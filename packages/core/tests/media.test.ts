@@ -393,14 +393,20 @@ test("a held caption or OCR keeps the bytes out of R2 and Vectorize, even when t
   env.hooks.see = async () =>
     seeing({ ocr_text: "Account 12345678901 balance", caption: "A bank card" });
   for (const confirmPrivacy of [false, true]) {
-    const r = await env.api.media.retainWithMedia(owner, {
+    const input = {
       scope: "space",
       body: "Photo from the desk",
+      idempotencyKey: `desk-${confirmPrivacy}`,
       media: [image()],
       confirmPrivacy,
-    });
+    };
+    const r = await env.api.media.retainWithMedia(owner, input);
     const id = r.memories[0].id;
     expect(r.privacy_state).toBe("held");
+    // The held OCR never reaches the body, so only the stored row knows the hold on a replay.
+    const again = await env.api.media.retainWithMedia(owner, input);
+    expect([again.created, again.privacy_state]).toEqual([0, "held"]);
+    expect(again.memories[0].status).toBe(r.memories[0].status);
     expect(r.memories[0].status).toBe(confirmPrivacy ? "approved" : "proposed");
     const m = await env.memory(id);
     expect(m.privacy_state).toBe("held");

@@ -6,6 +6,7 @@ import type {
   MediaMimeType,
   MediaAssetView,
   MediaAttachmentInput,
+  RetainResult,
   VisionAnalysisResult,
 } from "./types";
 import { sql, stmt, read, write, check } from "./driver";
@@ -315,21 +316,15 @@ export function media(d: SpiegelDeps): MediaApi {
           ? { status: "proposed" as const }
           : {}),
       });
-      const first = r.memories[0],
-        degraded = {
-          degraded_vision: seen.some((a) => !a),
-          degraded_embed: false,
-        };
-      // A replayed write returns the memory it made before with the images it kept.
-      if (!r.created)
-        return { ...r, ...degraded, media: await list(p, first.id) };
+      const first = r.memories[0];
       const result = {
         ...r,
-        ...degraded,
+        degraded_vision: seen.some((a) => !a),
+        degraded_embed: false,
         privacy_state: held ? ("held" as const) : r.privacy_state,
         injection_review: r.injection_review || injected,
       };
-      if (held && r.privacy_state !== "held")
+      if (r.created && held && r.privacy_state !== "held")
         await write(
           d.db,
           stmt(
@@ -347,6 +342,13 @@ export function media(d: SpiegelDeps): MediaApi {
         ),
       );
       check(m, "CONFLICT");
+      // A replayed write reports the stored memory with the images it kept.
+      if (!r.created)
+        return {
+          ...result,
+          privacy_state: m.privacy_state as RetainResult["privacy_state"],
+          media: await list(p, m.id),
+        };
       result.memories = [{ ...first, status: m.status }];
       const part = encodeURIComponent(d.scope.partitionOf(m.scope_key));
       const rows = images.map((x, i) => [
