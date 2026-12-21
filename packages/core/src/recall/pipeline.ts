@@ -748,6 +748,7 @@ export async function recall(
         n,
         c.graph,
         explain.graph,
+        c.knn?.enabled !== false,
       );
       legs.graph = graph.hits;
       graph.rescue.forEach((v, k) => rescue.set(k, v));
@@ -782,7 +783,7 @@ export async function recall(
     ),
     stmt(
       "recall.companions",
-      sql`SELECT e.src_id a,e.dst_id b,e.relation FROM sp_edges e CROSS JOIN sp_memories ma ON ma.id=e.src_id CROSS JOIN sp_memories mb ON mb.id=e.dst_id WHERE (e.src_id IN ${pool} OR e.dst_id IN ${pool}) AND e.state='accepted' AND (e.src_version IS NULL OR e.src_version=ma.version) AND (e.dst_version IS NULL OR e.dst_version=mb.version) AND ${visible(d, p, "ma")} AND ${visible(d, p, "mb")} LIMIT 300`,
+      sql`SELECT e.src_id a,e.dst_id b,e.relation FROM sp_edges e CROSS JOIN sp_memories ma ON ma.id=e.src_id CROSS JOIN sp_memories mb ON mb.id=e.dst_id WHERE (e.src_id IN ${pool} OR e.dst_id IN ${pool}) AND e.state='accepted' AND ${c.knn?.enabled === false ? raw("e.origin<>'semantic_knn'") : raw("1")} AND (e.src_version IS NULL OR e.src_version=ma.version) AND (e.dst_version IS NULL OR e.dst_version=mb.version) AND ${visible(d, p, "ma")} AND ${visible(d, p, "mb")} LIMIT 300`,
       "visible",
     ),
     // The other chunks of the best sources, so a passage the legs missed can still reach the reranker.
@@ -790,7 +791,7 @@ export async function recall(
       ? [
           stmt(
             "recall.drilldown",
-            sql`SELECT ${columns},f.ident_tokens,f.body_tokens,j.aid FROM (SELECT a.value aid,s.scope_key k,s.source_ref r,s.source_seq q,min(a.key) o FROM json_each(${rankedIds}) a CROSS JOIN sp_memories s ON s.id=a.value WHERE s.source_ref IS NOT NULL AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=s.id AND ${where}) GROUP BY s.scope_key,s.source_ref ORDER BY o LIMIT ${dd.topSources}) j CROSS JOIN sp_memories m ON m.scope_key=j.k AND m.source_ref=j.r LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.source_ref IS NOT NULL AND (j.q IS NULL OR m.source_seq BETWEEN j.q-32 AND j.q+32) AND m.id NOT IN ${pool} AND ${where} ORDER BY (SELECT count(*) FROM json_each(${JSON.stringify(scored)}) u WHERE instr(' '||f.ident_tokens||' '||f.body_tokens||' ',' '||u.value||' ')>0) DESC,abs(coalesce(m.source_seq,0)-coalesce(j.q,0)),m.id LIMIT ${dd.maxExtra}`,
+            sql`SELECT ${columns},f.ident_tokens,f.body_tokens,j.aid FROM (SELECT a.value aid,s.scope_key k,s.source_ref r,s.source_seq q,min(a.key) o FROM json_each(${rankedIds}) a CROSS JOIN sp_memories s ON s.id=a.value WHERE s.source_ref IS NOT NULL AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=s.id AND ${where}) GROUP BY s.scope_key,s.source_ref ORDER BY o LIMIT ${dd.topSources}) j CROSS JOIN sp_memories m ON m.scope_key=j.k AND m.source_ref=j.r LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.source_ref IS NOT NULL AND m.origin<>'ai' AND (j.q IS NULL OR m.source_seq BETWEEN j.q-32 AND j.q+32) AND m.id NOT IN ${pool} AND ${where} ORDER BY (SELECT count(*) FROM json_each(${JSON.stringify(scored)}) u WHERE instr(' '||f.ident_tokens||' '||f.body_tokens||' ',' '||u.value||' ')>0) DESC,abs(coalesce(m.source_seq,0)-coalesce(j.q,0)),m.id LIMIT ${dd.maxExtra}`,
             "visible",
           ),
         ]
@@ -1334,7 +1335,7 @@ export async function recall(
         visible(d, p, "m"),
         scopeClause(req.scope),
         clean,
-        raw("m.origin NOT IN ('dream','digest')"),
+        raw("m.origin NOT IN ('dream','digest','ai')"),
         tags.filterPredicate,
         ...lifecycleAllowed,
       );

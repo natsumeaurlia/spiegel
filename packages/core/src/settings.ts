@@ -84,7 +84,7 @@ export const defaults: SpiegelConfig = {
     },
   },
   interleave: { enabled: true, perLeg: 2 },
-  knn: { enabled: true, topK: 6, minScore: 0.78 },
+  knn: { enabled: false, topK: 6, minScore: 0.78 },
   extract: { enabled: false, maxFacts: 12 },
   profiles: { enabled: true, maxMembers: 20 },
   decay: { rule: 1, denial: 1, observation: 0.8, handoff: 0.7 },

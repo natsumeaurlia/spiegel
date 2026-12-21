@@ -372,7 +372,13 @@ export const nightly = (async (
             : a.body === b.body
               ? "duplicates"
               : "extends";
-        let outcome = "ok";
+        // Shared words alone are no link. A pair the model has not read yet waits for a later night;
+        // where there is no model, equal texts and opposite wording are still worth a look.
+        let outcome =
+          relation === "duplicates" ||
+          (relation === "contradicts" && !(judge && s.ai_enabled))
+            ? "ok"
+            : "unavailable";
         let confidence: number | null = null;
         let note: string | null = null;
         if (judge && s.ai_enabled && calls < 4 && !outOfTime()) {
@@ -427,6 +433,7 @@ export const nightly = (async (
                 ].includes(answer?.relation)
               ) {
                 relation = answer.relation;
+                outcome = "ok";
                 if (
                   typeof answer.confidence === "number" &&
                   Number.isFinite(answer.confidence)
@@ -457,7 +464,7 @@ export const nightly = (async (
       const [made] = await db.batch([
         stmt(
           "night.edges",
-          sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state,confidence,note) SELECT value->>0,value->>1,value->>2,value->>3,value->>4,'consolidation','proposed',CASE WHEN value->>6 IS NULL THEN NULL ELSE CAST(value->>6 AS REAL) END,value->>7 FROM json_each(${rows}) WHERE value->>4<>'none'`,
+          sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state,confidence,note) SELECT value->>0,value->>1,value->>2,value->>3,value->>4,'consolidation','proposed',CASE WHEN value->>6 IS NULL THEN NULL ELSE CAST(value->>6 AS REAL) END,value->>7 FROM json_each(${rows}) WHERE value->>4<>'none' AND value->>5='ok'`,
         ),
         stmt(
           "night.pairs",

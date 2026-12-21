@@ -879,3 +879,57 @@ test("an instruction split between a header and the text waits for a person", as
       f.get((await save(f, bot, x.body, "observation", x)).id).status,
     ).toBe("proposed");
 });
+
+const NONE = { relation: "none", confidence: 1, evidence: "" };
+test("facts read out of a chunk are never its neighbours", async () => {
+  const f = await boot();
+  const text = (i: number) =>
+    (i === 35
+      ? "Quokka calibration happened here and nowhere else."
+      : `Part ${i} of the report.`) + " context".repeat(30);
+  for (let i = 0; i < 70; i++)
+    await save(f, owner, text(i), "observation", {
+      chunk: "none",
+      source: { ref: "doc", seq: i },
+    });
+  // A fact keeps the source and the sequence number of the chunk it was read from.
+  f.raw
+    .exec(`INSERT INTO sp_memories(scope_key,kind,authority,origin,status,proposed_by,approved_by,source_ref,source_seq,content_hash,privacy_state,body)
+ SELECT m.scope_key,'fact','stated','ai','approved','system','owner',m.source_ref,m.source_seq,'f'||m.id||x.value,'clean','Fact '||x.value||' of part '||m.source_seq FROM sp_memories m CROSS JOIN json_each('[1,2,3]') x;
+INSERT INTO sp_digest_members(digest_id,memory_id,memory_version) SELECT a.id,m.id,m.version FROM sp_memories a JOIN sp_memories m ON m.source_seq=a.source_seq AND m.origin<>'ai' WHERE a.origin='ai';
+INSERT INTO sp_memory_sources(memory_id,source_type,source_ref,visibility_key) SELECT g.digest_id,s.source_type,s.source_ref,s.visibility_key FROM sp_digest_members g JOIN sp_memory_sources s ON s.memory_id=g.memory_id;`);
+  let drilled: string[] = [];
+  const batch = f.db.batch.bind(f.db);
+  f.db.batch = async (list) => {
+    const out = await batch(list);
+    out.forEach((r, i) => {
+      if (list[i].name === "recall.drilldown")
+        drilled = (r.rows as { origin: string }[]).map((x) => x.origin);
+    });
+    return out;
+  };
+  const r = await f.api.recall(owner, {
+    query: "quokka calibration",
+    limit: 1,
+    frame: true,
+  });
+  expect(r.memories[0].frame).toEqual({ before: text(34), after: text(36) });
+  expect(drilled.length).toBeGreaterThan(0);
+  expect(drilled).not.toContain("ai");
+});
+
+test("a night records only the pairs the model read, and continues remaining pairs next night", async () => {
+  const f = await boot();
+  for (let i = 0; i < 6; i++)
+    await save(f, owner, `The relay ${i} serves zone ${i}`, "fact");
+  Object.assign(f.deps, {
+    generator: { model: "m", json: async () => NONE },
+  });
+  const count = (table: string) =>
+    (f.raw.query(`SELECT count(*) n FROM ${table}`).get() as { n: number }).n;
+  await nightly(f.deps as any);
+  expect([count("sp_pair_reads"), count("sp_edges")]).toEqual([4, 0]);
+  f.tick(86400_000);
+  await nightly(f.deps as any);
+  expect([count("sp_pair_reads"), count("sp_edges")]).toEqual([8, 0]);
+});

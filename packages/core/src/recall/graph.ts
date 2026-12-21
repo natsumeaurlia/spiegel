@@ -36,6 +36,7 @@ export function graphStatements(
   query: string[],
   scope: string[],
   dfMax: number,
+  neighbours = true,
 ) {
   const seed = ids(seeds),
     terms = ids(query.slice(0, 16)),
@@ -52,9 +53,9 @@ export function graphStatements(
   const branch = (
     col: string,
   ) => sql`SELECT x.src_id a,x.dst_id b,x.relation FROM sp_edges x CROSS JOIN sp_memories ma ON ma.id=x.src_id CROSS JOIN sp_memories mb ON mb.id=x.dst_id
- WHERE x.${raw(col)} IN ${seed} AND x.state='accepted' AND (x.src_version IS NULL OR x.src_version=ma.version) AND (x.dst_version IS NULL OR x.dst_version=mb.version) AND ${visible(d, p, "ma")} AND ${visible(d, p, "mb")} AND ma.scope_key IN ${keys} AND mb.scope_key IN ${keys}`;
+ WHERE x.${raw(col)} IN ${seed} AND ${neighbours ? raw("1") : raw("x.origin<>'semantic_knn'")} AND x.state='accepted' AND (x.src_version IS NULL OR x.src_version=ma.version) AND (x.dst_version IS NULL OR x.dst_version=mb.version) AND ${visible(d, p, "ma")} AND ${visible(d, p, "mb")} AND ma.scope_key IN ${keys} AND mb.scope_key IN ${keys}`;
   const g2 = sql`${branch("src_id")} UNION ALL ${branch("dst_id")} UNION ALL
- SELECT s.id,n.id,'temporal_next' FROM sp_memories s CROSS JOIN sp_memories n ON n.source_ref=s.source_ref AND n.scope_key=s.scope_key AND n.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND n.id<>s.id
+ SELECT s.id,n.id,'temporal_next' FROM sp_memories s CROSS JOIN sp_memories n ON n.source_ref=s.source_ref AND n.scope_key=s.scope_key AND n.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND n.id<>s.id AND n.origin<>'ai'
  WHERE s.id IN ${seed} AND s.source_ref IS NOT NULL AND ${visible(d, p, "n")} LIMIT 1000`;
   return [stmt("graph.G1", g1, "visible"), stmt("graph.G2", g2, "visible")];
 }
@@ -163,10 +164,11 @@ export async function expand(
   n: number,
   c: SpiegelConfig["graph"],
   explain: RecallExplain["graph"],
+  neighbours = true,
 ) {
   const start = seeds.map((x) => x.id);
   const [one, two] = await d.db.batch(
-    graphStatements(d, p, start, terms, scope, c.dfExpandMax),
+    graphStatements(d, p, start, terms, scope, c.dfExpandMax, neighbours),
   );
   const rows = one.rows as MentionRow[],
     edges = [

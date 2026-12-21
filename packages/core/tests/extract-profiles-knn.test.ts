@@ -353,6 +353,10 @@ test("extraction is idempotent and parent edits or deletions withdraw and sweep 
 
 test("vector sync links close neighbours in the same scope and pins both versions", async () => {
   const { db, deps, api } = await base();
+  deps.config = {
+    ...deps.config,
+    knn: { enabled: true, topK: 6, minScore: 0.78 },
+  };
   let answer: () => { id: string; score: number }[] = () => [];
   const asked: number[] = [],
     embedded: string[] = [],
