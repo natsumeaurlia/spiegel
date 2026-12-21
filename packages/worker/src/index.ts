@@ -499,8 +499,19 @@ export default {
         api.jobs.queue(),
         write(db, pruneSessions()),
       ]);
-      const failed = results.find((r) => r.status === "rejected");
-      if (failed && failed.status === "rejected") throw failed.reason;
+      const errors = results.flatMap((r, i) =>
+        r.status === "rejected"
+          ? [
+              {
+                task: i === 0 ? "queue" : "pruneSessions",
+                reason: r.reason,
+              },
+            ]
+          : [],
+      );
+      for (const err of errors)
+        console.error("scheduled task failed:", err.task, err.reason);
+      if (errors.length) throw errors[0].reason;
     }
   },
 };

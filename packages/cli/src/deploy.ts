@@ -3,6 +3,17 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { createInterface } from "node:readline/promises";
+function parseJsonc(raw: string) {
+  const stripped = raw.replace(
+    /"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
+    (m) => (m[0] === '"' ? m : ""),
+  );
+  return JSON.parse(
+    stripped.replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, (m) =>
+      m[0] === '"' ? m : "",
+    ),
+  );
+}
 export async function deploy(
   name: string,
   options: string[],
@@ -24,6 +35,13 @@ export async function deploy(
     "deploy",
     "check /api/status",
   ];
+  const root = resolve(import.meta.dir, "../../..");
+  const read = (file: string) =>
+    parseJsonc(readFileSync(join(root, file), "utf8"));
+  const config = read("wrangler.jsonc");
+  const optionals = new Map(
+    features.map((f) => [f, read("deploy/cloudflare/optional/" + f + ".json")]),
+  );
   if (dryRun) return show({ name, features, plan });
   function wrangler(args: string[], input?: string) {
     return execFileSync("wrangler", args, {
@@ -46,10 +64,6 @@ export async function deploy(
     )
     .finally(() => rl.close());
   if (answer !== name) throw Error("Cancelled");
-  const root = resolve(import.meta.dir, "../../..");
-  const read = (name: string) =>
-    JSON.parse(readFileSync(join(root, name), "utf8"));
-  const config = read("wrangler.jsonc");
   delete config.$schema;
   config.name = name;
   config.main = join(root, config.main);
@@ -68,7 +82,7 @@ export async function deploy(
     )?.[0];
   if (!db.database_id) throw Error("No database identifier returned");
   for (const f of features) {
-    const binding = read("deploy/cloudflare/optional/" + f + ".json");
+    const binding = optionals.get(f)!;
     if (f === "vectorize") {
       const index = name + "-memories";
       binding.vectorize[0].index_name = index;

@@ -685,7 +685,9 @@ export async function recall(
             // Dense, joint and graph admissions lack lexical support, so the reranker must agree with them.
             const weak = ["R3", "R4", "R5"].includes(x.rule ?? "");
             if (
-              (x.rule !== "R1" && logitFloor !== null && l < logitFloor) ||
+              (x.rule !== "R1" &&
+                logitFloor !== null &&
+                l < logitFloor - 1e-6) ||
               (weak &&
                 ((logitMargin !== null && l < top - logitMargin) ||
                   (logitWeak !== null && l < logitWeak)))

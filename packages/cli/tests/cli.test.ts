@@ -3,6 +3,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../src";
+import { deploy } from "../src/deploy";
 
 test("retain sends identifier source references as written and replaces an address", async () => {
   const sent: { source?: { ref: string } }[] = [];
@@ -36,4 +37,15 @@ test("retain sends identifier source references as written and replaces an addre
     "issue:1234567",
     "mail:[メール]",
   ]);
+});
+
+test("deploy dry-run parses wrangler.jsonc and optional binding configs", async () => {
+  let shown: unknown;
+  await deploy("my-spiegel", ["vectorize"], true, (v) => {
+    shown = v;
+  });
+  expect(shown).toMatchObject({
+    name: "my-spiegel",
+    features: ["vectorize"],
+  });
 });

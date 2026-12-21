@@ -214,10 +214,10 @@ export async function extractLabels(
       l.key,
       {
         type: "array",
-        maxItems: 8,
+        maxItems: l.type === "value" || l.type === "text" ? 1 : 8,
         items: {
           type: "string",
-          ...(l.values ? { enum: l.values.map((x) => x.value) } : {}),
+          ...(l.values?.length ? { enum: l.values.map((x) => x.value) } : {}),
         },
         description: l.description,
       },

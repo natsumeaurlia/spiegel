@@ -230,3 +230,23 @@ test("a source reference is checked as an identifier", () => {
       state: "redacted",
     });
 });
+
+test("delimited numbers with a single leading digit are held", () => {
+  for (const text of [
+    "1-212-555-1234",
+    "Phone: 1-212-555-1234",
+    "tel 1-212-555-1234",
+    "fax 1-212-555-1234",
+    "Call 1-800-555-0199 now",
+    "1 212 555 1234",
+    "1.212.555.1234",
+  ])
+    expect([text, state(text)]).toEqual([text, "held"]);
+  for (const text of [
+    "page 12-14, 20-22",
+    "2024-01-31 2024-02-28",
+    "build 2026.12.01.1234",
+    "scores: 85 90 78 92",
+  ])
+    expect([text, state(text)]).toEqual([text, "clean"]);
+});

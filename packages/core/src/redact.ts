@@ -332,10 +332,10 @@ function technical(text: string, at: number, digits: string) {
   );
 }
 const SEPARATED = new RegExp(
-  String.raw`(?<![\d-])\d{2,6}(?:${GAP}\d{2,6})+(?![\d-])`,
+  String.raw`(?<![\d-])\d{1,6}(?:${GAP}\d{2,6})+(?![\d-])`,
   "g",
 );
-/** Digit groups of two to six with ten or more digits in all, not counting a leading date. */
+/** Delimited digit runs (1..6 then 2..6) totaling >=10 digits, ignoring a leading DATED prefix. */
 function separatedNumber(text: string) {
   for (const m of text.matchAll(SEPARATED))
     if (

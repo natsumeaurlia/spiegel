@@ -353,3 +353,50 @@ test("identifier source references keep a memory searchable, an address holds it
   expect(pier.memories).toHaveLength(0);
   expect(JSON.stringify(pier)).not.toContain("taro@example.com");
 });
+
+test("live probability floor retains R2 lexical hits", async () => {
+  const { api, deps } = await base();
+  await api.admin.updateSettings(owner, { ...budget, rerank_mode: "on" });
+  for (const body of [
+    "Harbor beacon inspection checklist lives in the dock wiki.",
+    "The beacon calendar is pinned in the harbor channel.",
+    "A travel checklist is in the handbook.",
+    "Beacon freeze dates are in the dock appendix.",
+    "Filler alpha.",
+    "Filler bravo.",
+    "Filler charlie.",
+    "Filler delta.",
+    "Filler echo.",
+    "Filler foxtrot.",
+    "Filler golf.",
+    "Filler hotel.",
+  ])
+    await api.retain(owner, { scope: "space", body });
+  const run = async (score: number) => {
+    let calls = 0;
+    deps.reranker = {
+      model: "@cf/baai/bge-reranker-base",
+      scale: "probability",
+      rank: async (_, texts) => {
+        calls++;
+        return texts.map(() => score);
+      },
+    };
+    const out = await api.recall(owner, {
+      query: "harbor beacon checklist",
+      explain: true,
+    });
+    expect(calls).toBe(1);
+    return out;
+  };
+  const atFloor = await run(0.00003734356869244948);
+  const hit = atFloor.memories.find((m) =>
+    m.body.startsWith("Harbor beacon inspection"),
+  );
+  expect(hit?.evidence).toBe("lexical");
+  expect(atFloor.explain?.results.find((x) => x.id === hit!.id)?.rule).toBe(
+    "R2",
+  );
+  const below = await run(1e-6);
+  expect(below.memories).toHaveLength(0);
+});
