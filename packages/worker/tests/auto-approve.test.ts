@@ -525,3 +525,56 @@ test("F1: Free cold-start scheduled() stays <= 50 D1 calls on every tick with an
     expect(raw.query("SELECT * FROM sp_queue_locks").all()).toEqual([]);
   }
 });
+
+test("HTTP PATCH /api/settings accepts dirty-only updates and rejects stale expected_auto_approve_agent_writes with 409", async () => {
+  const { req } = setup();
+  const { token: ownerTok } = (await (
+    await req("/api/setup", undefined, "POST", { setup_token: "s".repeat(32) })
+  ).json()) as { token: string };
+
+  const enable = await req("/api/settings", ownerTok, "PATCH", {
+    auto_approve_agent_writes: true,
+    expected_auto_approve_agent_writes: false,
+  });
+  expect(enable.status).toBe(200);
+  expect(
+    ((await enable.json()) as { auto_approve_agent_writes: boolean })
+      .auto_approve_agent_writes,
+  ).toBe(true);
+
+  const flipOff = await req("/api/settings", ownerTok, "PATCH", {
+    auto_approve_agent_writes: false,
+    expected_auto_approve_agent_writes: true,
+  });
+  expect(flipOff.status).toBe(200);
+  expect(
+    ((await flipOff.json()) as { auto_approve_agent_writes: boolean })
+      .auto_approve_agent_writes,
+  ).toBe(false);
+
+  // Dirty-only budget update does not touch or revert auto_approve_agent_writes.
+  const dirtyOnly = await req("/api/settings", ownerTok, "PATCH", {
+    daily_calls: 177,
+  });
+  expect(dirtyOnly.status).toBe(200);
+  const afterDirty = (await dirtyOnly.json()) as {
+    daily_calls: number;
+    auto_approve_agent_writes: boolean;
+  };
+  expect(afterDirty.daily_calls).toBe(177);
+  expect(afterDirty.auto_approve_agent_writes).toBe(false);
+
+  // Stale expected_auto_approve_agent_writes returns 409 CONFLICT without altering DB.
+  const stale = await req("/api/settings", ownerTok, "PATCH", {
+    auto_approve_agent_writes: true,
+    expected_auto_approve_agent_writes: true,
+  });
+  expect(stale.status).toBe(409);
+  const finalSettings = (await (
+    await req("/api/settings", ownerTok)
+  ).json()) as {
+    settings: { daily_calls: number; auto_approve_agent_writes: boolean };
+  };
+  expect(finalSettings.settings.daily_calls).toBe(177);
+  expect(finalSettings.settings.auto_approve_agent_writes).toBe(false);
+});
