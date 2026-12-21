@@ -384,9 +384,20 @@ function successor(
     ),
     put(
       "supersedes.close",
-      sql`UPDATE sp_memories AS b SET lifecycle='superseded',valid_until=coalesce(m.valid_from,${time}),superseded_by=m.id FROM sp_memories m JOIN sp_edges e ON e.src_id=m.id WHERE ${where} AND e.relation='supersedes' AND b.id=e.dst_id AND m.scope_key=b.scope_key`,
+      sql`UPDATE sp_memories AS b SET lifecycle='superseded',valid_until=coalesce(m.valid_from,${time}),superseded_by=m.id,scope_generation=b.scope_generation+1 FROM sp_memories m JOIN sp_edges e ON e.src_id=m.id WHERE ${where} AND e.relation='supersedes' AND b.id=e.dst_id AND m.scope_key=b.scope_key`,
     ),
   ];
+}
+export interface RetainInternal {
+  origin?: MemoryOrigin;
+  fingerprint?: string;
+  members?: Row[];
+  forceHeld?: boolean;
+  forceInternal?: boolean;
+  forceOwnerRef?: string | null;
+  requireScopeMatch?: boolean;
+  actorIndependentKey?: boolean;
+  extraStatements?: (fresh: SqlFragment) => Statement[];
 }
 export function store(d: SpiegelDeps) {
   const db = d.db;
@@ -409,7 +420,7 @@ export function store(d: SpiegelDeps) {
   async function retain(
     p: Principal,
     i: RetainInput,
-    derived?: { origin: MemoryOrigin; fingerprint: string; members: Row[] },
+    derived?: RetainInternal,
   ): Promise<RetainResult> {
     check(
       typeof i.scope === "string" &&
@@ -463,36 +474,53 @@ export function store(d: SpiegelDeps) {
     const key = decision.forceScope ?? i.scope,
       time = now(d),
       terms = await safeTerms(d.privacy);
-    const {
-      fields: f,
-      tags,
-      injection,
-      state,
-    } = prepare(
+    const isDerived = !!(derived?.origin && derived?.members);
+    const prepared = prepare(
       d,
       terms,
       i,
       derived?.origin === "digest" || derived?.origin === "dream",
     );
+    const { fields: f, tags, injection } = prepared;
+    let state = prepared.state;
+    if (derived?.forceHeld) {
+      state = "held";
+      f.privacy_state = "held";
+    }
     const status: MemoryStatus =
       injection ||
       (state === "held" && (!i.confirmPrivacy || !terms)) ||
-      derived
+      isDerived
         ? "proposed"
         : decision.status;
     const content = await hash(JSON.stringify([f, tags]));
     const fp =
       derived?.fingerprint ??
       (await hash(
-        JSON.stringify([
-          key,
-          p.ref,
-          i.idempotencyKey ??
-            (i.source ? [i.source, content] : crypto.randomUUID()),
-        ]),
+        JSON.stringify(
+          derived?.actorIndependentKey
+            ? [
+                key,
+                i.idempotencyKey ??
+                  (i.source ? [i.source, content] : crypto.randomUUID()),
+              ]
+            : [
+                key,
+                p.ref,
+                i.idempotencyKey ??
+                  (i.source ? [i.source, content] : crypto.randomUUID()),
+              ],
+        ),
       ));
     const source = i.source,
-      owner = decision.ownerRef ?? null,
+      isInternal =
+        derived?.forceInternal !== undefined
+          ? derived.forceInternal
+          : internal(key),
+      owner =
+        derived?.forceOwnerRef !== undefined
+          ? derived.forceOwnerRef
+          : (decision.ownerRef ?? null),
       header =
         state === "held"
           ? null
@@ -514,17 +542,20 @@ export function store(d: SpiegelDeps) {
     const fields = Object.keys(f),
       values = Object.values(f);
     const marker = crypto.randomUUID();
-    const pinned = derived
-      ? sql`(SELECT count(*) FROM json_each(${JSON.stringify(derived.members.map((x) => [x.id, x.version]))}) j CROSS JOIN sp_memories b ON b.id=j.value->>0 AND b.version=j.value->>1 WHERE b.status='approved' AND b.scope_key=${key} AND (b.valid_until IS NULL OR b.valid_until>${time}) AND (b.valid_from IS NULL OR b.valid_from<=${time}))=${derived.members.length}`
+    const pinned = isDerived
+      ? sql`(SELECT count(*) FROM json_each(${JSON.stringify(derived!.members!.map((x) => [x.id, x.version]))}) j CROSS JOIN sp_memories b ON b.id=j.value->>0 AND b.version=j.value->>1 WHERE b.status='approved' AND b.scope_key=${key} AND (b.valid_until IS NULL OR b.valid_until>${time}) AND (b.valid_from IS NULL OR b.valid_from<=${time}))=${derived!.members!.length}`
       : raw("1");
+    const scopeGuard = derived?.requireScopeMatch
+      ? sql` AND NOT EXISTS(SELECT 1 FROM sp_scopes sc WHERE sc.scope_key=${key} AND (sc.is_internal<>${+isInternal} OR (${owner !== null ? sql`sc.owner_ref IS NOT ${owner}` : raw("0")})))`
+      : raw("");
     const insert = sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(fields.join(","))})
- SELECT ${marker},${key},${+internal(key)},coalesce((SELECT owner_ref FROM sp_scopes WHERE scope_key=${key}),${owner}),${origin},${status === "proposed" ? "candidate" : "stated"},${status},${content},${fp},${source?.ref ?? null},${source?.seq ?? null},${p.ref},${status === "approved" ? p.ref : null},${status === "approved" ? time : null},${time},${time},${raw(fields.map(() => "?").join(","), ...values)}
- WHERE ${pinned} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
+ SELECT ${marker},${key},${+isInternal},coalesce((SELECT owner_ref FROM sp_scopes WHERE scope_key=${key}),${owner}),${origin},${status === "proposed" ? "candidate" : "stated"},${status},${content},${fp},${source?.ref ?? null},${source?.seq ?? null},${p.ref},${status === "approved" ? p.ref : null},${status === "approved" ? time : null},${time},${time},${raw(fields.map(() => "?").join(","), ...values)}
+ WHERE ${pinned}${scopeGuard} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
     const fresh = and(where, sql`m.sync_error=${marker}`);
     const ss = [
       put(
         "scope.create",
-        sql`INSERT OR IGNORE INTO sp_scopes(scope_key,kind,is_internal,owner_ref) VALUES(${key},${key === "space" ? "space" : key.startsWith("user:") ? "personal" : key.startsWith("agent:") ? "agent" : internal(key) ? "project_internal" : "project"},${+internal(key)},${owner})`,
+        sql`INSERT OR IGNORE INTO sp_scopes(scope_key,kind,is_internal,owner_ref) VALUES(${key},${key === "space" ? "space" : key.startsWith("user:") ? "personal" : key.startsWith("agent:") ? "agent" : isInternal ? "project_internal" : "project"},${+isInternal},${owner})`,
       ),
       put("memory.insert", insert),
       revision(fresh, tags, p.ref),
@@ -537,7 +568,7 @@ export function store(d: SpiegelDeps) {
           sql`INSERT INTO sp_memory_sources(memory_id,source_type,source_ref,source_version,visibility_key,cited) SELECT m.id,${source.type ?? "document"},${source.ref},${source.version ?? null},${source.visibilityKey ?? null},1 FROM sp_memories m WHERE ${fresh}`,
         ),
       );
-    if (derived) {
+    if (derived?.members) {
       const members = derived.members.map((x) => [x.id, x.version]);
       ss.push(
         put(
@@ -550,6 +581,7 @@ export function store(d: SpiegelDeps) {
         ),
       );
     }
+    if (derived?.extraStatements) ss.push(...derived.extraStatements(fresh));
     const closing = ss.length;
     if (status === "approved" && state !== "held") {
       ss.push(
@@ -564,7 +596,7 @@ export function store(d: SpiegelDeps) {
         ),
         enqueue(fresh),
       );
-      if (!derived && origin !== "ai" && i.extractFacts !== false) {
+      if (!isDerived && origin !== "ai" && i.extractFacts !== false) {
         if (i.extractFacts === true || d.config?.extract?.enabled)
           ss.push(enqueue(fresh, "extract_facts"));
         else

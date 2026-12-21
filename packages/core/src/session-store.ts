@@ -570,7 +570,12 @@ async function flushSession(
 /** Learns from sessions that went quiet. Who appended is not recorded, so the result is only ever proposed. */
 export async function flushDueSessions(
   d: SpiegelDeps,
-  opts: { limit?: number; idleMs?: number } = {},
+  opts: {
+    limit?: number;
+    idleMs?: number;
+    maxChunks?: number;
+    d1Budget?: number;
+  } = {},
 ) {
   const idle = opts.idleMs ?? 600000;
   check(Number.isSafeInteger(idle) && idle >= 0);
