@@ -51,13 +51,58 @@ function rerankUrl(raw: string) {
   );
   return url.toString();
 }
+const MAX_RERANK_BYTES = 262144;
+async function readBoundedJson(res: Response): Promise<unknown> {
+  const len = Number(res.headers.get("content-length"));
+  check(!Number.isFinite(len) || len <= MAX_RERANK_BYTES, "INVALID_INPUT");
+  let bytes: Uint8Array;
+  if (res.body) {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_RERANK_BYTES) {
+        await reader.cancel();
+        throw Error("INVALID_INPUT");
+      }
+      chunks.push(value);
+    }
+    bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    bytes = new Uint8Array(await res.arrayBuffer());
+    check(bytes.byteLength <= MAX_RERANK_BYTES, "INVALID_INPUT");
+  }
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
 function parseRerankScores(body: unknown, count: number): number[] {
   const obj = body as {
     results?: { index: number; relevance_score: number }[];
     scores?: number[];
   };
   let scores: number[];
-  if (Array.isArray(obj?.results)) {
+  if (Array.isArray(body)) {
+    check(body.length === count);
+    const out = Array.from<number | undefined>({ length: count });
+    for (const item of body as { index: number; score: number }[]) {
+      check(
+        Number.isInteger(item?.index) &&
+          item.index >= 0 &&
+          item.index < count &&
+          Number.isFinite(item.score) &&
+          out[item.index] === undefined,
+      );
+      out[item.index] = item.score;
+    }
+    scores = out as number[];
+  } else if (Array.isArray(obj?.results)) {
     check(obj.results.length === count);
     const out = Array.from<number | undefined>({ length: count });
     for (const item of obj.results) {
@@ -181,12 +226,13 @@ export function service(e: Env) {
               query,
               documents: texts,
               top_n: texts.length,
+              return_documents: false,
             }),
           }),
           800,
         );
         check(res.ok);
-        return parseRerankScores(await res.json(), texts.length);
+        return parseRerankScores(await readBoundedJson(res), texts.length);
       },
     };
   } else if (ai) {

@@ -102,6 +102,7 @@ try {
       "stats.clear": "SEARCH sp_memory_stats USING INTEGER PRIMARY KEY",
       "stats.store": "SEARCH m USING",
       "stats.backfill": "SEARCH m USING INTEGER PRIMARY KEY",
+      "recall.frame": "SEARCH s USING INTEGER PRIMARY KEY",
     };
     const checked = new Set();
     for (const [sql, { name }] of JSON.parse(

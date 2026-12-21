@@ -74,6 +74,8 @@ const tools = {
       filter: filter.optional(),
       limit: z.int().optional(),
       fill: z.union([z.boolean(), z.int().min(1).max(20)]).optional(),
+      frame: z.boolean().optional(),
+      frameTokens: z.int().min(1).max(4000).optional(),
       explain: z.boolean().optional(),
       focus: z.enum(["open", "named"]).optional(),
       audience: strs.optional(),

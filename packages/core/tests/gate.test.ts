@@ -271,3 +271,130 @@ test("R1 tie-break preserves exact canonical and alias hits while dropping fuzzy
   expect(widened.memories.map((m) => m.id)).toContain(prodId);
   expect(widened.grounded).toBe(true);
 });
+
+test("frame attaches adjacent visible chunks within token budget and excludes restricted or duplicate rows", async () => {
+  const db = sqlite(new Database(":memory:"));
+  await ensureSchema(db);
+  const api = createSpiegel({
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+  });
+  const add = async (
+    body: string,
+    seq: number,
+    ref = "log-a",
+    extra: Record<string, unknown> = {},
+  ) =>
+    (
+      await api.retain(owner, {
+        scope: "space",
+        status: "approved",
+        body,
+        source: { ref, seq, type: "doc", visibilityKey: null },
+        ...extra,
+      })
+    ).memories[0].id;
+  const beforeId = await add("Opening context before anchor.", 0);
+  await add("Anchor lantern turbine check.", 1);
+  const afterId = await add("Closing note after anchor.", 2);
+  await add("Meadow timber drying rack.", 0, "filler-1");
+  await add("Copper kettle polish note.", 0, "filler-2");
+  await add("Granite dock bollard log.", 0, "filler-3");
+  await add("Linen canvas spool index.", 0, "filler-4");
+  await add("Orchard gravel path plan.", 0, "filler-5");
+  await add("Cedar shingle storage map.", 0, "filler-6");
+  // Dream/digest, proposed, held and other-scope neighbors must never appear.
+  const dreamId = await add("Dream summary neighbor.", 3);
+  await db.run("UPDATE sp_memories SET origin='dream' WHERE id=?", [dreamId]);
+  await add("Proposed neighbor draft.", 0, "log-b", { status: "proposed" });
+  const anchorB = await add("Second lantern turbine entry.", 1, "log-b");
+  const heldB = await add("Held neighbor entry.", 2, "log-b");
+  await db.run("UPDATE sp_memories SET privacy_state='held' WHERE id=?", [
+    heldB,
+  ]);
+  await api.retain(owner, {
+    scope: "other",
+    status: "approved",
+    body: "Other scope neighbor.",
+    source: { ref: "log-c", seq: 0, type: "doc", visibilityKey: null },
+  });
+  await add("Third lantern turbine entry.", 1, "log-c");
+  // Restricted neighbor source is excluded by protectSource.
+  const restrictedBefore = await add("Restricted opening line.", 0, "log-d");
+  const anchorD = await add("Fourth lantern turbine entry.", 1, "log-d");
+  await db.batch(
+    api.protect.source({
+      kind: "restricted",
+      sourceType: "doc",
+      sourceRef: "log-d",
+      visibilityKey: "internal",
+      internalScope: "other",
+    }),
+  );
+
+  const reader: Principal = {
+    kind: "member",
+    ref: "m1",
+    grants: ["read"],
+    scopeKeys: ["space"],
+  };
+  const framed = await api.recall(reader, {
+    query: "lantern turbine",
+    dedupe: "none",
+    frame: true,
+    frameTokens: 1200,
+  });
+  const hitA = framed.memories.find(
+    (m) => m.source_ref === "log-a" && m.source_seq === 1,
+  );
+  expect(hitA?.frame?.before).toBe("Opening context before anchor.");
+  expect(hitA?.frame?.after).toBe("Closing note after anchor.");
+  const hitB = framed.memories.find((m) => m.id === anchorB);
+  expect(hitB?.frame).toBeUndefined();
+  const hitC = framed.memories.find(
+    (m) => m.source_ref === "log-c" && m.source_seq === 1,
+  );
+  expect(hitC?.frame).toBeUndefined();
+  expect(framed.memories.find((m) => m.id === anchorD)).toBeUndefined();
+  const serial = JSON.stringify(framed);
+  expect(serial).not.toContain("Dream summary neighbor");
+  expect(serial).not.toContain("Proposed neighbor draft");
+  expect(serial).not.toContain("Held neighbor entry");
+  expect(serial).not.toContain("Other scope neighbor");
+  expect(serial).not.toContain("Restricted opening line");
+  expect(framed.memories.some((m) => m.id === beforeId)).toBe(false);
+  expect(framed.memories.some((m) => m.id === afterId)).toBe(false);
+  expect(restrictedBefore).toBeGreaterThan(0);
+
+  // Tight token budget limits attached frames cleanly.
+  const tight = await api.recall(reader, {
+    query: "lantern turbine",
+    dedupe: "none",
+    frame: true,
+    frameTokens: 8,
+  });
+  const hitATight = tight.memories.find(
+    (m) => m.source_ref === "log-a" && m.source_seq === 1,
+  );
+  expect(hitATight?.frame?.before).toBe("Opening context before anchor.");
+  expect(hitATight?.frame?.after).toBeUndefined();
+
+  // Already-emitted neighbors are never re-attached as frames.
+  const dup = await api.recall(reader, {
+    query: "Opening context lantern turbine",
+    dedupe: "none",
+    frame: true,
+  });
+  const dupHitA = dup.memories.find(
+    (m) => m.source_ref === "log-a" && m.source_seq === 1,
+  );
+  expect(dupHitA?.frame?.before).toBeUndefined();
+
+  // Default (frame omitted) leaves frame undefined.
+  const plain = await api.recall(reader, {
+    query: "lantern turbine",
+    dedupe: "none",
+  });
+  expect(plain.memories.every((m) => m.frame === undefined)).toBe(true);
+});

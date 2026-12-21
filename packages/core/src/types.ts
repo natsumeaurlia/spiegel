@@ -192,6 +192,10 @@ export interface RecallRequest {
   dedupe?: "source" | "none";
   /** Include non-admitted candidates in a separate `context` tier (up to `limit` or this count). */
   fill?: boolean | number;
+  /** Attach adjacent chunks from the same source as `frame: { before, after }` on top hits. */
+  frame?: boolean;
+  /** Approximate token budget for attached frames (default 1200, max 4000). */
+  frameTokens?: number;
   explain?: boolean;
   /** Keys of the user a shared token acts for. They narrow the token's keys and never add to them. */
   audience?: string[];
@@ -324,6 +328,7 @@ export interface RecalledMemory extends MemoryView {
   denied_by: number[];
   conflicts: number[];
   supporting: { id: number; excerpt: string }[];
+  frame?: { before?: string; after?: string };
   injection_warning: boolean;
 }
 

@@ -104,6 +104,7 @@ try {
           "stats.clear",
           "stats.store",
           "stats.backfill",
+          "recall.frame",
         ].includes(x.name),
       ),
     ),

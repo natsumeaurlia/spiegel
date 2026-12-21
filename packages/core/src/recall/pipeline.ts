@@ -95,8 +95,10 @@ export async function recall(
       new TextEncoder().encode(req.query).length <= 1024 &&
       (req.fill === undefined ||
         typeof req.fill === "boolean" ||
-        (Number.isInteger(req.fill) && req.fill >= 1 && req.fill <= 20)),
+        (Number.isInteger(req.fill) && req.fill >= 1 && req.fill <= 20)) &&
+      (req.frame === undefined || typeof req.frame === "boolean"),
   );
+  const frameTokens = bounded(req.frameTokens, 1200, 4000);
   const t = await safeTerms(d.privacy),
     question = scrub(d.privacy, t, req.query);
   const ref = ms(req.referenceTime) ?? time,
@@ -973,6 +975,59 @@ export async function recall(
       });
     }
     out.context = ctxOut;
+  }
+  if (req.frame) {
+    const targets = [...out.memories, ...(out.context ?? [])]
+      .slice(0, 8)
+      .filter((m) => m.source_ref != null && m.source_seq != null);
+    if (targets.length) {
+      const [framed] = await db.batch([
+        stmt(
+          "recall.frame",
+          sql`SELECT m.id,m.scope_key,m.source_ref,m.source_seq,m.title,m.body FROM sp_memories s CROSS JOIN sp_memories m ON m.source_ref=s.source_ref AND m.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND m.scope_key=s.scope_key AND m.id<>s.id WHERE s.id IN ${ids(targets.map((x) => x.id))} AND s.source_ref IS NOT NULL AND s.source_seq IS NOT NULL AND ${visible(d, p, "m")} AND m.privacy_state IN ('clean','redacted') AND m.origin NOT IN ('dream','digest') LIMIT 16`,
+          "visible",
+        ),
+      ]);
+      explain.d1_round_trips++;
+      const neighbors = new Map(
+        (
+          framed.rows as {
+            id: number;
+            scope_key: string;
+            source_ref: string;
+            source_seq: number;
+            title: string;
+            body: string;
+          }[]
+        ).map((row) => [
+          JSON.stringify([row.scope_key, row.source_ref, row.source_seq]),
+          row,
+        ]),
+      );
+      let budgetTokens = frameTokens;
+      for (const target of targets) {
+        const fr: { before?: string; after?: string } = {};
+        for (const [side, offset] of [
+          ["before", -1],
+          ["after", 1],
+        ] as const) {
+          const nb = neighbors.get(
+            JSON.stringify([
+              target.scope,
+              target.source_ref,
+              target.source_seq! + offset,
+            ]),
+          );
+          if (!nb || emitted.has(nb.id)) continue;
+          const cost = Math.ceil(nb.body.length / 4);
+          if (cost > budgetTokens) continue;
+          fr[side] = nb.body;
+          budgetTokens -= cost;
+          emitted.add(nb.id);
+        }
+        if (fr.before || fr.after) target.frame = fr;
+      }
+    }
   }
   out.grounded = !!out.memories.length;
   out.independent_evidence_count = sources.size;

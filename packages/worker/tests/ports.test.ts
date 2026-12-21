@@ -131,7 +131,40 @@ test("external HTTP reranker enforces scheme, disables redirects, parses both fo
       query: "query",
       documents: ["first", "second"],
       top_n: 2,
+      return_documents: false,
     });
+
+    respond([
+      { index: 1, score: 0.8 },
+      { index: 0, score: 0.1 },
+    ]);
+    expect(await ext.rank("query", ["first", "second"])).toEqual([0.1, 0.8]);
+
+    // Rejects responses over 256 KB before JSON parsing (both header and streamed).
+    globalThis.fetch = (async () =>
+      new Response("x".repeat(262145), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": "262145",
+        },
+      })) as unknown as typeof fetch;
+    await expect(ext.rank("query", ["first", "second"])).rejects.toThrow(
+      "INVALID_INPUT",
+    );
+    globalThis.fetch = (async () =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(new Uint8Array(262145));
+            c.close();
+          },
+        }),
+        { status: 200 },
+      )) as unknown as typeof fetch;
+    await expect(ext.rank("query", ["first", "second"])).rejects.toThrow(
+      "INVALID_INPUT",
+    );
 
     respond({ scores: [1.5, -2.5] });
     const local = service(
@@ -143,7 +176,7 @@ test("external HTTP reranker enforces scheme, disables redirects, parses both fo
     expect(local.scale).toBe("logit");
     expect(await local.rank("q", ["a", "b"])).toEqual([1.5, -2.5]);
     expect(
-      (seen[1]!.init.headers as Record<string, string>).Authorization,
+      (seen.at(-1)!.init.headers as Record<string, string>).Authorization,
     ).toBeUndefined();
 
     // Rejects short or malformed responses and non-200 status.

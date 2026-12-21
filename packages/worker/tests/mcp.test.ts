@@ -71,3 +71,27 @@ test("MCP accepts boolean or integer fill and omits null fill", async () => {
     "INVALID_INPUT",
   );
 });
+test("MCP accepts frame and frameTokens and omits null options", async () => {
+  const res = await call("recall", {
+    query: "q",
+    frame: true,
+    frameTokens: 600,
+  });
+  const text = (await res.json()).result.content[0].text;
+  expect(text).toContain('"frame":true');
+  expect(text).toContain('"frameTokens":600');
+  const omitted = await call("recall", {
+    query: "q",
+    frame: null,
+    frameTokens: null,
+  });
+  const omittedText = (await omitted.json()).result.content[0].text;
+  expect(omittedText).not.toContain('"frame"');
+  expect(omittedText).not.toContain('"frameTokens"');
+  await expect(
+    call("recall", { query: "q", frameTokens: 4001 }),
+  ).rejects.toThrow("INVALID_INPUT");
+  await expect(call("recall", { query: "q", frameTokens: 0 })).rejects.toThrow(
+    "INVALID_INPUT",
+  );
+});
