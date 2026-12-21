@@ -57,6 +57,7 @@ try {
     "0004_profile.sql",
     "0005_v3.sql",
     "0006_sessions.sql",
+    "0007_efficiency.sql",
   ]
     .map((f) => readFileSync("packages/core/migrations/" + f, "utf8"))
     .join("\n");
@@ -112,6 +113,12 @@ try {
           "session.search",
           "session.flush_due",
           "session.sweep",
+          "recall.profile_df",
+          "recall.imprint",
+          "recall.vector_scopes",
+          "vector.purge",
+          "media.thumb",
+          "queue.target",
         ].includes(x.name),
       ),
     ),

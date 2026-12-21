@@ -47,7 +47,7 @@ import {
   type Hit,
   type Detail,
 } from "./ranking";
-import { imprintLeg, type ProfileRow } from "./imprint";
+import { profileDf, imprintQuery, type UnitDf } from "./imprint";
 import { lnChance, admit, byMargin, confirm } from "./gate";
 const PROFILE_DF_CAP = 2000;
 const PROFILE_ROW_LIMIT = 60000;
@@ -266,6 +266,11 @@ export async function recall(
   );
   const units = unique([...terms.ident, ...terms.body]);
   const scopeKeys = keys(p).filter((x) => !req.scope || req.scope.includes(x));
+  const order = req.scope
+    ? [...scopeKeys].sort(
+        (a, b) => req.scope!.indexOf(a) - req.scope!.indexOf(b),
+      )
+    : scopeKeys;
   const base = [
     settingsStatement(),
     stmt(
@@ -275,6 +280,11 @@ export async function recall(
     stmt(
       "scope.stats",
       sql`SELECT coalesce(sum(docs),0) docs,coalesce(sum(tokens),0) tokens,coalesce(sum(sources),0) sources FROM sp_scope_stats WHERE scope_key IN ${ids(scopeKeys)}`,
+    ),
+    // A scope without a vector cannot answer the dense leg, so it neither costs an embedding nor a partition.
+    stmt(
+      "recall.vector_scopes",
+      sql`SELECT k.value k FROM json_each(${JSON.stringify(d.embedder && d.vectors ? order : [])}) k WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE m.scope_key=k.value AND m.vector_id IS NOT NULL AND m.status='approved') LIMIT 100`,
     ),
     ...plan.statements,
   ];
@@ -315,7 +325,8 @@ export async function recall(
       logitBand: cal.band ?? c.gate.logitBand,
       logitNear: cal.near ?? c.gate.logitNear,
     };
-  const tags = plan.resolve(batch.slice(3, base.length).map((x) => x.rows));
+  const vectored = new Set((batch[3].rows as { k: string }[]).map((x) => x.k));
+  const tags = plan.resolve(batch.slice(4, base.length).map((x) => x.rows));
   explain.tags = tags.info;
   const fallback = async () => {
     if (
@@ -399,6 +410,16 @@ export async function recall(
   function add(leg: string, st: SqlFragment) {
     queries.push(stmt("leg." + leg, st, "visible"));
   }
+  const dense = !!(
+      s.vector_enabled &&
+      d.embedder &&
+      d.vectors &&
+      vectored.size
+    ),
+    agent = !!(s.agent_memory_enabled && d.agentMemory);
+  // The dense leg waits for the lexical legs, which may already hold an unambiguous answer.
+  const lazy =
+    dense && !!c.vector?.lazyDense && !window && req.focus !== "open";
   for (const [leg, ft] of [
     ["ident", match("ident_tokens", ident)],
     ["body_strict", match("body_tokens", body, true)],
@@ -411,7 +432,7 @@ export async function recall(
         : raw("1");
     add(
       leg,
-      sql`SELECT m.id,-bm25(sp_memory_fts) score FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${ft} AND ${share} AND ${where} ORDER BY score DESC LIMIT ${c.gate.listK}`,
+      sql`SELECT m.id,-bm25(sp_memory_fts) score${raw(lazy ? ",f.ident_tokens,f.body_tokens" : "")} FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${ft} AND ${share} AND ${where} ORDER BY score DESC LIMIT ${c.gate.listK}`,
     );
   }
   if (Object.keys(tags.weights).length)
@@ -429,8 +450,6 @@ export async function recall(
       );
     }
   }
-  const dense = !!(s.vector_enabled && d.embedder && d.vectors),
-    agent = !!(s.agent_memory_enabled && d.agentMemory);
   const mode = req.rerank ?? s.rerank_mode,
     rerank = !!(
       d.reranker &&
@@ -449,71 +468,98 @@ export async function recall(
       Number(dense) + Number(rerank) + Number(agent),
     ));
   if (dense || agent || rerank) explain.d1_round_trips++;
-  const order = req.scope
-    ? [...scopeKeys].sort(
-        (a, b) => req.scope!.indexOf(a) - req.scope!.indexOf(b),
-      )
-    : scopeKeys;
-  const partitions = order
-    .slice(0, c.select.partitions)
-    .map((x) => d.scope.partitionOf(x));
-  if ((dense || agent) && order.length > partitions.length) {
-    out.degraded.dense_partitions = true;
-    out.skipped_partitions = order.length - partitions.length;
+  if (!budget) {
+    out.degraded.dense = dense;
+    out.degraded.rerank = rerank;
+    out.degraded.agent_memory = agent;
   }
-  const external = async () => {
-    const maps: Record<string, { id: string; score: number }[]> = {};
-    if (dense && budget)
-      try {
-        const [v] = await d.embedder!.embed([q], "query");
-        maps.dense = (
-          await Promise.all(
-            partitions.map((partition) =>
-              d.vectors!.query(v, { partition, topK: c.gate.listK }),
-            ),
-          )
-        )
-          .flat()
-          .sort((a, b) => b.score - a.score)
-          .slice(0, c.gate.listK);
-      } catch {
-        out.degraded.dense = true;
-      }
-    if (agent && budget)
-      try {
-        maps.agent_memory = (
-          await Promise.all(
-            partitions.map((partition) =>
-              d.agentMemory!.search(q, { partition, topK: 30 }),
-            ),
-          )
-        )
-          .flat()
-          .map((x, i) => ({ ...x, score: 1 / (i + 1) }));
-      } catch {
-        out.degraded.agent_memory = true;
-      }
-    if (!budget) {
-      out.degraded.dense = dense;
-      out.degraded.rerank = rerank;
-      out.degraded.agent_memory = agent;
-    }
-    return maps;
-  };
-  mark("resolve");
-  const remote = await external();
-  for (const [name, records] of Object.entries(remote))
-    add(
-      name,
-      sql`SELECT m.id,j.value->>'score' score FROM json_each(${JSON.stringify(records)}) j CROSS JOIN sp_memories m ON m.${raw(name === "dense" ? "vector_id" : "external_memory_id")}=j.value->>'id' WHERE ${where} ORDER BY score DESC LIMIT ${c.gate.listK}`,
+  // Agent Memory reads every scope; the dense leg only scopes that hold a vector. Coarse partitions are shared.
+  const spread = (all: boolean) =>
+    unique(
+      order
+        .filter((x) => all || vectored.has(x))
+        .map((x) => d.scope.partitionOf(x)),
     );
-  if (profiled.length)
+  const reach = spread(agent).length;
+  if ((dense || agent) && reach > c.select.partitions) {
+    out.degraded.dense_partitions = true;
+    out.skipped_partitions = reach - c.select.partitions;
+  }
+  type Found = { id: string; score: number }[];
+  const legOf = (name: string, records: Found) =>
+    stmt(
+      "leg." + name,
+      sql`SELECT m.id,j.value->>'score' score FROM json_each(${JSON.stringify(records)}) j CROSS JOIN sp_memories m ON m.${raw(name === "dense" ? "vector_id" : "external_memory_id")}=j.value->>'id' WHERE ${where} ORDER BY score DESC LIMIT ${c.gate.listK}`,
+      "visible",
+    );
+  const remote = async (
+    name: "dense" | "agent_memory",
+    run: (partitions: string[]) => Promise<Found>,
+  ) => {
+    try {
+      return legOf(
+        name,
+        await run(
+          spread(name === "agent_memory").slice(0, c.select.partitions),
+        ),
+      );
+    } catch {
+      out.degraded[name] = true;
+      return null;
+    }
+  };
+  const vectorLeg = async (partitions: string[]) => {
+    const [v] = await d.embedder!.embed([q], "query");
+    return (
+      await Promise.all(
+        partitions.map((partition) =>
+          d.vectors!.query(v, { partition, topK: c.gate.listK }),
+        ),
+      )
+    )
+      .flat()
+      .sort((a, b) => b.score - a.score)
+      .slice(0, c.gate.listK);
+  };
+  const agentLeg = async (partitions: string[]) =>
+    (
+      await Promise.all(
+        partitions.map((partition) =>
+          d.agentMemory!.search(q, { partition, topK: 30 }),
+        ),
+      )
+    )
+      .flat()
+      .map((x, i) => ({ ...x, score: 1 / (i + 1) }));
+  mark("resolve");
+  const readable = and(visible(d, p), scopeClause(req.scope), clean);
+  // The unit counts come back while the query is embedded; IMPRINT then ranks inside D1.
+  const [found, unitRows] = await Promise.all([
+    Promise.all([
+      dense && budget && !lazy ? remote("dense", vectorLeg) : null,
+      agent && budget ? remote("agent_memory", agentLeg) : null,
+    ]),
+    profiled.length
+      ? db
+          .batch([profileDf(profiled, readable, PROFILE_ROW_LIMIT)])
+          .then(([r]) => r.rows as UnitDf[])
+      : [],
+  ]);
+  if (profiled.length) explain.d1_round_trips++;
+  for (const x of found) if (x) queries.push(x);
+  // Counts cut at the row limit are short, so IMPRINT and the unit counts sit this query out.
+  const truncated =
+    unitRows.reduce((a, x) => a + x.docs, 0) >= PROFILE_ROW_LIMIT;
+  // IMPRINT ignores tag, lifecycle-as-of and hard time filters, so it only ranks when none applies.
+  if (
+    unitRows.length &&
+    !truncated &&
+    tags.predicate.sql === "1" &&
+    asOf === null &&
+    !(intent.hard && window && !options.soft)
+  )
     queries.push(
-      stmt(
-        "recall.profile",
-        sql`SELECT j.key k,m.id id,coalesce(m.source_ref,'#'||m.id) s FROM json_each(${JSON.stringify(profiled.map((u) => '"' + u.replaceAll('"', '""') + '"'))}) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value AND ${and(visible(d, p), scopeClause(req.scope), clean)} LIMIT ${PROFILE_ROW_LIMIT}`,
-        "visible",
-      ),
+      imprintQuery(profiled, unitRows, scopeStats, readable, c.gate.listK),
     );
   if (req.includeProfile === true)
     queries.push(
@@ -523,59 +569,85 @@ export async function recall(
         "visible",
       ),
     );
-  const lex = await db.batch(queries);
-  mark("retrieve");
-  explain.d1_round_trips++;
-  const profDocs = new Map<string, Set<number>>(),
-    profRows: ProfileRow[] = [];
-  let profileTruncated = false;
-  for (const [i, r] of lex.entries()) {
-    if (queries[i].name === "recall.profile_cards") {
-      cards = r.rows as Row[];
-      continue;
-    }
-    if (queries[i].name === "recall.profile") {
-      if (r.rows.length >= PROFILE_ROW_LIMIT) {
-        profileTruncated = true;
-        continue;
-      }
-      for (const x of r.rows as ProfileRow[]) {
-        const u = profiled[Number(x.k)];
-        let set = profDocs.get(u);
-        if (!set) profDocs.set(u, (set = new Set()));
-        set.add(x.id);
-        profRows.push(x);
-      }
-      continue;
-    }
-    const name = queries[i].name.slice(4);
-    const hits = [...(legs[name] ?? []), ...(r.rows as Hit[])].sort(
-      (a, b) => b.score - a.score,
-    );
+  type Tokens = { ident_tokens?: string; body_tokens?: string };
+  const lexical = new Map<number, Tokens>();
+  const collect = (name: string, rows: (Hit & Tokens)[]) => {
+    const hits = [
+      ...(legs[name] ?? []),
+      ...rows.map(({ id, score, ...words }) => {
+        if (words.body_tokens !== undefined) lexical.set(id, words);
+        return { id, score };
+      }),
+    ].sort((a, b) => b.score - a.score);
     legs[name] = hits.filter(
       (x, i) => hits.findIndex((y) => y.id === x.id) === i,
     );
+  };
+  const lex = await db.batch(queries);
+  mark("retrieve");
+  explain.d1_round_trips++;
+  for (const [i, r] of lex.entries()) {
+    if (queries[i].name === "recall.profile_cards") cards = r.rows as Row[];
+    else if (queries[i].name === "recall.imprint")
+      legs.imprint = r.rows as Hit[];
+    else collect(queries[i].name.slice(4), r.rows as Hit[]);
   }
-  // The profile rows ignore tag, lifecycle-as-of and hard time filters, so they only rank when none applies.
-  if (
-    profRows.length &&
-    !profileTruncated &&
-    tags.predicate.sql === "1" &&
-    asOf === null &&
-    !(intent.hard && window && !options.soft)
-  )
-    legs.imprint = imprintLeg(profRows, scopeStats, c.gate.listK);
-  const profiledSet = new Set(profiled);
+  const unitDocs = new Map(
+      truncated ? [] : unitRows.map((x) => [profiled[x.k], x.docs]),
+    ),
+    profiledSet = new Set(profiled);
   const avgTokens = Math.max(
     1,
     scopeStats.tokens / Math.max(1, scopeStats.docs),
   );
   const unitDf = (u: string) =>
-    !profileTruncated && profDocs.has(u)
-      ? profDocs.get(u)!.size
-      : !profileTruncated && profiledSet.has(u)
-        ? 0
-        : Math.min(scopeStats.docs, df.get(u) ?? scopeStats.docs);
+    unitDocs.get(u) ??
+    (!truncated && profiledSet.has(u)
+      ? 0
+      : Math.min(scopeStats.docs, df.get(u) ?? scopeStats.docs));
+  const scored = unique([...body, ...terms.ident]);
+  const weights = new Map(
+    scored.map((u) => [u, weight(u) * (terms.ident.includes(u) ? 2 : 1)]),
+  );
+  const sum = [...weights.values()].reduce((a, b) => a + b, 0) || 1;
+  /** How much of the query a memory holds and how likely that is by chance. */
+  const measure = (m: Tokens) => {
+    const words = new Set((m.ident_tokens + " " + m.body_tokens).split(" "));
+    const shared = [...weights.keys()].filter((u) => words.has(u));
+    return {
+      words,
+      shared,
+      cov: shared.reduce((a, u) => a + weights.get(u)!, 0) / sum,
+      lnE: lnChance(
+        shared,
+        unitDf,
+        scopeStats.docs,
+        Math.max(1, countTokens(m.ident_tokens) + countTokens(m.body_tokens)) /
+          avgTokens,
+      ),
+    };
+  };
+  // An exact tag, or a match far rarer than chance with a clear lead over the next one, leaves dense nothing to add.
+  const settled = () => {
+    if (legs.tag?.some((x) => x.score >= 0.85)) return true;
+    const [a, b] = [...lexical.values()]
+      .map(measure)
+      .sort((x, y) => x.lnE - y.lnE);
+    return (
+      gateV2 &&
+      !!a &&
+      a.lnE <= -8 &&
+      a.cov >= 0.9 &&
+      (b?.lnE ?? Infinity) - a.lnE >= 3
+    );
+  };
+  if (lazy && budget && !settled()) {
+    const leg = await remote("dense", vectorLeg);
+    if (leg) {
+      collect("dense", (await db.batch([leg]))[0].rows as Hit[]);
+      explain.d1_round_trips++;
+    }
+  }
   const gap = classifyDense(
     (legs.dense ?? []).map((x) => x.score),
     n,
@@ -641,8 +713,7 @@ export async function recall(
       ? fallback()
       : finish("no_candidates");
   const rankedIds = JSON.stringify(ranked.map((x) => x.id)),
-    pool = ids(ranked.map((x) => x.id)),
-    scored = unique([...body, ...terms.ident]);
+    pool = ids(ranked.map((x) => x.id));
   const dd = { ...defaults.rerank.drilldown!, ...c.rerank.drilldown },
     drill = req.drilldown !== false && dd.enabled !== false;
   const [detail, relations, deep] = await db.batch([
@@ -669,18 +740,12 @@ export async function recall(
   ]);
   explain.d1_round_trips++;
   const rows = new Map((detail.rows as Row[]).map((x) => [x.id, x]));
-  const weights = new Map(
-    scored.map((u) => [u, weight(u) * (terms.ident.includes(u) ? 2 : 1)]),
-  );
-  const sum = [...weights.values()].reduce((a, b) => a + b, 0) || 1;
   let rescued = 0;
   const fallbackRule = new Map<number, (typeof ranked)[number]["rule"]>();
   const build = (x: Detail) => {
     const m = rows.get(x.id);
     if (!m) return [];
-    const words = new Set((m.ident_tokens + " " + m.body_tokens).split(" "));
-    const shared = [...weights.keys()].filter((u) => words.has(u)),
-      cov = shared.reduce((a, u) => a + weights.get(u)!, 0) / sum;
+    const { words, shared, cov, lnE: chance } = measure(m);
     const rare = shared.filter(
       (u) =>
         (!c.gate.rareDfMax || (df.get(u) ?? 0) <= c.gate.rareDfMax) &&
@@ -728,18 +793,10 @@ export async function recall(
       return null;
     };
     if (gateV2) {
-      const docTokens =
-        countTokens(m.ident_tokens) + countTokens(m.body_tokens);
-      const lnE = lnChance(
-        shared,
-        unitDf,
-        scopeStats.docs,
-        Math.max(1, docTokens) / avgTokens,
-      );
-      x.ln_e = Number.isFinite(lnE) ? lnE : null;
+      x.ln_e = Number.isFinite(chance) ? chance : null;
       x.rule = admit({
         tag: leg("tag")?.raw ?? 0,
-        lnE,
+        lnE: chance,
         coverage: cov,
         denseRank: rank,
         regime: gap.regime,
@@ -747,7 +804,7 @@ export async function recall(
         loneIdent: weights.size === 1 && !!leg("ident") && cov === 1,
         temporalOnly: !weights.size && !!leg("temporal"),
       });
-      if (x.rule === "R1") fallbackRule.set(x.id, nonTag(lnE));
+      if (x.rule === "R1") fallbackRule.set(x.id, nonTag(chance));
     } else if (options.baseline)
       x.rule = options.baseline(
         n,
@@ -885,7 +942,7 @@ export async function recall(
             c.rerank.max,
           )
         : balanced;
-    for (const x of sent) {
+    for (const [place, x] of sent.entries()) {
       const adjacent = (offset: number) => {
         const m = siblings.get(
           JSON.stringify([
@@ -909,8 +966,12 @@ export async function recall(
         x.m.origin === "dream"
       )
         continue;
+      // The ten best candidates show the reranker a full excerpt; the rest their best-matching passages.
       x.excerpt_windows = excerptWindows(text.text, [...weights.keys()], {
-        chars: c.rerank.excerptChars,
+        chars:
+          place < 10
+            ? c.rerank.excerptChars
+            : Math.min(600, c.rerank.excerptChars),
         windows: options.windows,
         weights,
       });

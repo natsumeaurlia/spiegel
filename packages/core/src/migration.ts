@@ -139,3 +139,11 @@ export const sessionsSchema = [
   "CREATE VIRTUAL TABLE IF NOT EXISTS sp_session_turns_fts USING fts5(\n  content_tokens,\n  tool_tokens,\n  tokenize = 'unicode61 remove_diacritics 0'\n);",
   "CREATE TRIGGER IF NOT EXISTS sp_session_turns_cleanup AFTER DELETE ON sp_session_turns\nBEGIN\n  DELETE FROM sp_session_turns_fts WHERE rowid = OLD.id;\nEND;",
 ];
+// Generated from migrations/0007_efficiency.sql.
+export const efficiencySchema = [
+  "CREATE TABLE IF NOT EXISTS sp_media_thumbs (\n  asset_id INTEGER PRIMARY KEY REFERENCES sp_media_assets(id) ON DELETE CASCADE,\n  mime_type TEXT NOT NULL CHECK (mime_type IN ('image/png','image/jpeg','image/webp','image/gif')),\n  data BLOB NOT NULL CHECK (length(data) <= 32768)\n);",
+  "CREATE TRIGGER IF NOT EXISTS sp_media_thumbs_stale\nAFTER UPDATE OF status, privacy_state, scope_key, scope_generation ON sp_memories\nWHEN (OLD.status = 'approved' AND NEW.status <> 'approved')\n  OR NEW.privacy_state NOT IN ('clean','redacted')\n  OR NEW.scope_key <> OLD.scope_key\n  OR NEW.scope_generation <> OLD.scope_generation\nBEGIN\n  DELETE FROM sp_media_thumbs WHERE asset_id IN (SELECT id FROM sp_media_assets WHERE memory_id = NEW.id);\nEND;",
+  "CREATE TRIGGER IF NOT EXISTS sp_fact_vector_dropped\nAFTER UPDATE OF vector_id ON sp_memories\nWHEN NEW.origin = 'ai' AND OLD.vector_id IS NOT NULL AND NEW.vector_id IS NULL\nBEGIN\n  INSERT INTO sp_queue (task, target_type, target_id, generation)\n    SELECT 'sync', 'memory', p.id, p.scope_generation\n    FROM sp_edges g CROSS JOIN sp_memories p ON p.id = g.dst_id\n    WHERE g.src_id = NEW.id AND g.relation = 'derived_from' AND p.vector_id IS NULL\n      AND p.status = 'approved' AND p.privacy_state IN ('clean','redacted')\n  ON CONFLICT (task, target_type, target_id) DO UPDATE\n    SET state = 'pending', generation = excluded.generation, attempts = 0, run_after = 0;\nEND;",
+  "CREATE INDEX IF NOT EXISTS idx_sp_memories_vector_scope ON sp_memories(scope_key, status) WHERE vector_id IS NOT NULL;",
+  "CREATE INDEX IF NOT EXISTS idx_sp_memories_vector_inactive\n  ON sp_memories(lifecycle) WHERE vector_id IS NOT NULL AND lifecycle IN ('superseded','historical');",
+];

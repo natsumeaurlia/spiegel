@@ -1,6 +1,10 @@
+import type { SqlFragment } from "../types";
+import { sql, stmt } from "../driver";
 import type { Hit } from "./ranking";
-/** One `recall.profile` row: query unit index `k`, memory `id` and its source `s`. */
+/** One match of query unit `k` in memory `id` of source `s`. */
 export type ProfileRow = { k: number; id: number; s: string };
+/** Memories and sources that hold query unit `k`. */
+export type UnitDf = { k: number; docs: number; sources: number };
 export interface ImprintStats {
   docs: number;
   sources: number;
@@ -19,35 +23,40 @@ function group<K, V>(
   return map;
 }
 /** IDF times session specificity: a unit confined to few sources outweighs one spread over many. */
+export function unitWeights(units: UnitDf[], stats: ImprintStats) {
+  return new Map(
+    units.map((u) => {
+      const idf = Math.max(0, Math.log((stats.docs + 1) / (u.docs + 0.5)));
+      const spec =
+        stats.sources <= 1
+          ? 1
+          : Math.min(
+              1,
+              Math.max(
+                0,
+                1 - Math.log(1 + u.sources) / Math.log(1 + stats.sources),
+              ),
+            );
+      return [u.k, (idf * (1 + spec)) / 2];
+    }),
+  );
+}
 export function imprintWeights(rows: ProfileRow[], stats: ImprintStats) {
-  const docs = group(
-      rows,
-      (r) => r.k,
-      (r) => r.id,
-    ),
-    sources = group(
-      rows,
-      (r) => r.k,
-      (r) => r.s,
-    );
-  const weights = new Map<number, number>();
-  for (const [k, set] of docs) {
-    const idf = Math.max(0, Math.log((stats.docs + 1) / (set.size + 0.5)));
-    const spec =
-      stats.sources <= 1
-        ? 1
-        : Math.min(
-            1,
-            Math.max(
-              0,
-              1 -
-                Math.log(1 + sources.get(k)!.size) /
-                  Math.log(1 + stats.sources),
-            ),
-          );
-    weights.set(k, (idf * (1 + spec)) / 2);
-  }
-  return weights;
+  const sources = group(
+    rows,
+    (r) => r.k,
+    (r) => r.s,
+  );
+  return unitWeights(
+    [
+      ...group(
+        rows,
+        (r) => r.k,
+        (r) => r.id,
+      ),
+    ].map(([k, set]) => ({ k, docs: set.size, sources: sources.get(k)!.size })),
+    stats,
+  );
 }
 /** Sum of matched unit weights, plus a bounded bonus for units the rest of the memory's source holds. */
 export function imprintScores(rows: ProfileRow[], stats: ImprintStats) {
@@ -84,4 +93,31 @@ export function imprintLeg(
     .map(([id, score]) => ({ id, score }))
     .sort((a, b) => b.score - a.score || a.id - b.id)
     .slice(0, limit);
+}
+const phrases = (units: string[]) =>
+  units.map((u) => ['"' + u.replaceAll('"', '""') + '"']);
+/** One row per query unit: how many readable memories and sources hold it. */
+/** Counts read at most `cap` matches; counts that add up to `cap` may be short. */
+export const profileDf = (units: string[], where: SqlFragment, cap: number) =>
+  stmt(
+    "recall.profile_df",
+    sql`SELECT k,count(*) docs,count(DISTINCT s) sources FROM (SELECT j.key k,coalesce(m.source_ref,'#'||m.id) s FROM json_each(${JSON.stringify(phrases(units))}) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value->>0 AND ${where} LIMIT ${cap}) r GROUP BY k`,
+    "visible",
+  );
+/** `imprintLeg` scored in D1: only the best `limit` memories leave the database. */
+export function imprintQuery(
+  units: string[],
+  df: UnitDf[],
+  stats: ImprintStats,
+  where: SqlFragment,
+  limit: number,
+) {
+  const weights = unitWeights(df, stats),
+    avg =
+      [...weights.values()].reduce((a, b) => a + b, 0) / (weights.size || 1);
+  return stmt(
+    "recall.imprint",
+    sql`WITH r AS (SELECT CAST(j.value->>1 AS REAL) w,j.key k,m.id id,coalesce(m.source_ref,'#'||m.id) src FROM json_each(${JSON.stringify(phrases(units).map((x, k) => [...x, weights.get(k) ?? 0]))}) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value->>0 AND ${where}),u AS (SELECT src,count(DISTINCT k) n FROM r GROUP BY src) SELECT r.id,sum(r.w)+0.15*max(0,u.n-count(*))*${avg} score FROM r CROSS JOIN u ON u.src=r.src GROUP BY r.id HAVING score>0 ORDER BY score DESC,r.id LIMIT ${limit}`,
+    "visible",
+  );
 }

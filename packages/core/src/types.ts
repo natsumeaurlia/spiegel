@@ -193,7 +193,12 @@ export interface ProposalSink {
 export type MediaMimeType =
   "image/png" | "image/jpeg" | "image/webp" | "image/gif";
 export interface MediaAttachmentInput {
-  dataBase64: string;
+  /** Inline base64 or a data URI. Hosts that already hold the raw bytes pass `bytes` instead. */
+  dataBase64?: string;
+  bytes?: Uint8Array;
+  /** A small preview of at most 32 KB, served when no R2 copy exists. */
+  thumbnailBase64?: string;
+  thumbnailBytes?: Uint8Array;
   mimeType: MediaMimeType;
   filename?: string;
   pageNumber?: number;
@@ -891,6 +896,32 @@ export interface SpiegelConfig {
   brief: { tokens: number; shares: Record<string, number> };
   calibration: Record<string, object>;
   fts5vocab: boolean;
+  /** Work one cron run may do. The `free` preset fits the Workers Free plan. */
+  runtime?: RuntimeConfig;
+  vector?: VectorConfig;
+}
+export interface RuntimeConfig {
+  preset: "paid" | "free";
+  /** Queue rows per run. */
+  queueLimit: number;
+  /** Fact extraction calls per run. */
+  extractLimit: number;
+  /** Digests and proposals the sweep reads per run. */
+  sweepLimit: number;
+  /** Scopes one nightly run consolidates under the `free` preset. */
+  nightlyScopes: number;
+  /** Run the daily consolidation from the queue cron once its work is done. */
+  nightlyInCron: boolean;
+}
+export interface VectorConfig {
+  /** Drop the vector of a memory whose extracted facts carry its content. */
+  skipExtractedParent: boolean;
+  /** Drop the vectors of superseded and historical memories; full-text search still finds them. */
+  purgeInactive: boolean;
+  /** Skip the dense leg when the lexical legs already found an unambiguous answer. */
+  lazyDense: boolean;
+  /** `coarse` keeps one public and one internal Vectorize namespace; D1 still applies every visibility rule. */
+  partitionMode: "scope" | "coarse";
 }
 
 export interface RecallExplain {

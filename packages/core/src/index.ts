@@ -24,7 +24,14 @@ export {
   check,
   ids,
 } from "./driver";
-export { defaults, timed, calibrationKey, logit } from "./settings";
+export {
+  defaults,
+  freePreset,
+  withPreset,
+  timed,
+  calibrationKey,
+  logit,
+} from "./settings";
 export { parseTimeIntent } from "./time";
 export { redactSourceRef } from "./redact";
 export { fuzzyMatch, fuzzyExplain } from "./tags";

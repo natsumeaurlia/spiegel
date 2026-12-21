@@ -112,7 +112,43 @@ export const defaults: SpiegelConfig = {
     },
   },
   fts5vocab: true,
+  runtime: {
+    preset: "paid",
+    queueLimit: 15,
+    extractLimit: 5,
+    sweepLimit: 200,
+    nightlyScopes: 4,
+    nightlyInCron: false,
+  },
+  vector: {
+    skipExtractedParent: false,
+    purgeInactive: false,
+    lazyDense: false,
+    partitionMode: "scope",
+  },
 };
+/** Fits the Workers Free plan: small cron batches, one Vectorize namespace per visibility and fewer vectors. */
+export const freePreset = (): Partial<SpiegelConfig> => ({
+  runtime: {
+    preset: "free",
+    queueLimit: 4,
+    extractLimit: 2,
+    sweepLimit: 100,
+    nightlyScopes: 1,
+    nightlyInCron: true,
+  },
+  vector: {
+    skipExtractedParent: true,
+    purgeInactive: true,
+    lazyDense: true,
+    partitionMode: "coarse",
+  },
+});
+/** The host config over the preset of the tier. */
+export const withPreset = (
+  tier: string | undefined,
+  config?: Partial<SpiegelConfig>,
+) => (tier === "free" ? { ...freePreset(), ...config } : config);
 /** One reranker goes by `@cf/baai/bge-reranker-base`, `BAAI/bge-reranker-base` or its bare name; calibrations use the last part. */
 export const calibrationKey = (model: string) => model.split("/").at(-1)!;
 /** Logit of a probability, clamped so 0 and 1 stay finite. */

@@ -333,8 +333,9 @@ test("extraction is idempotent and parent edits or deletions withdraw and sweep 
   expect(calls).toHaveLength(3);
   expect(await count()).toBe(4);
   const [old] = await facts(db, id);
+  // Two sentences: a single short one passes the information gate without a model call.
   await api.revise(owner, id, {
-    body: "Alice is settling into the Berlin office.",
+    body: "Alice is settling into the Berlin office. She joined last week.",
   });
   expect(await api.get(reader, old.id)).toBeNull();
   expect((await row(db, old.id)).status).toBe("proposed");

@@ -1,0 +1,651 @@
+import { Database } from "bun:sqlite";
+import { test, expect, afterAll } from "bun:test";
+import { appendFileSync } from "node:fs";
+import {
+  createSpiegel,
+  defaultPrivacy,
+  keysetPolicy,
+  ensureSchema,
+  imprintLeg,
+  freePreset,
+  defaults,
+  type Principal,
+  type SpiegelDeps,
+  type VectorIndex,
+  type Embedder,
+  type Generator,
+  type VisionAnalysisResult,
+} from "../src";
+import { sqlite } from "../src/drivers/sqlite";
+import { registry, and, day } from "../src/driver";
+import { visible } from "../src/policy";
+import { clean } from "../src/store";
+import { profileDf, imprintQuery, type UnitDf } from "../src/recall/imprint";
+import { shouldExtractFacts } from "../src/extract";
+import { mrlSlice } from "../../worker/src/ports";
+afterAll(() => {
+  if (process.env.SQL_CAPTURE)
+    appendFileSync(
+      process.env.SQL_CAPTURE,
+      JSON.stringify([...registry]) + "\n",
+    );
+});
+const owner: Principal = {
+  kind: "owner",
+  ref: "owner",
+  scopeKeys: ["team", "space", "org-internal"],
+};
+const reader: Principal = {
+  kind: "member",
+  ref: "user:2",
+  grants: ["read"],
+  scopeKeys: ["team"],
+};
+const consent = {
+  enabled: true,
+  ai_enabled: true,
+  vector_enabled: true,
+  consent_at: 1,
+  daily_calls: 1000,
+  daily_tokens: 1000000,
+  search_daily_calls: 1000,
+  search_daily_tokens: 1000000,
+} as const;
+const png = Uint8Array.from([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44,
+  0x52,
+]);
+const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
+function vectorStore() {
+  const items = new Map<string, string>(),
+    asked: string[] = [];
+  const port: VectorIndex = {
+    async upsert(xs) {
+      for (const x of xs) items.set(x.id, x.partition);
+    },
+    async delete(ids) {
+      for (const id of ids) items.delete(id);
+    },
+    async query(_, { partition, topK }) {
+      asked.push(partition);
+      return [...items]
+        .filter(([, p]) => p === partition)
+        .map(([id], i) => ({ id, score: 0.9 - i * 0.01 }))
+        .slice(0, topK);
+    },
+  };
+  return { items, asked, port };
+}
+function embedder() {
+  const calls: string[][] = [];
+  const port: Embedder = {
+    model: "local",
+    dims: 2,
+    async embed(texts) {
+      calls.push(texts);
+      return texts.map(() => new Float32Array([1, 0]));
+    },
+    async embedMultimodal(items) {
+      calls.push(items.map((x) => x.text ?? ""));
+      return items.map(() => new Float32Array([0, 1]));
+    },
+  };
+  return { calls, port };
+}
+async function base(extra: Partial<SpiegelDeps> = {}, settle = true) {
+  const h = new Database(":memory:"),
+    db = sqlite(h);
+  await ensureSchema(db);
+  // Queue rows default to the wall clock, so the test clock runs ahead of it.
+  let clock = Date.now() + 60000;
+  const deps: SpiegelDeps = {
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+    clock: () => clock,
+    ...extra,
+  };
+  const api = createSpiegel(deps);
+  if (settle) await api.admin.updateSettings(owner, consent);
+  return { h, db, deps, api, tick: (n: number) => (clock += n) };
+}
+const plan = (h: Database, name: string) => {
+  const sql = [...registry].find(([, x]) => x.name === name)?.[0];
+  expect(sql).toBeDefined();
+  return h
+    .query<{ detail: string }, null[]>("EXPLAIN QUERY PLAN " + sql)
+    .all(...Array(sql!.split("?").length - 1).fill(null))
+    .map((x) => x.detail);
+};
+/** Tables are reached by key or index; the scans left are json_each, FTS, the IMPRINT CTE and the one settings row. */
+const indexed = (h: Database, name: string) =>
+  expect(
+    plan(h, name).filter(
+      (x) =>
+        x.startsWith("SCAN ") &&
+        !/^SCAN (?:j|k|r|sp_settings)\b|VIRTUAL TABLE/.test(x),
+    ),
+  ).toEqual([]);
+const memory = (db: SqlLike, id: number) =>
+  db
+    .all<{
+      vector_id: string | null;
+      lifecycle: string;
+      status: string;
+    }>("SELECT vector_id,lifecycle,status FROM sp_memories WHERE id=?", [id])
+    .then((x) => x[0]);
+type SqlLike = SpiegelDeps["db"];
+
+test("IMPRINT ranked in D1 equals the JS ranking and moves only unit counts and the top hits", async () => {
+  const { h, db, deps, api } = await base({}, false);
+  const words = ["alpha", "beta", "gamma", "delta", "omega"];
+  for (let i = 0; i < 70; i++)
+    await api.retain(owner, {
+      scope: i % 7 ? "team" : "space",
+      body:
+        words.filter((_, w) => (i * (w + 3)) % (w + 2) === 0).join(" ") +
+        " filler" +
+        i,
+      source: { ref: "doc-" + (i % 9) },
+      chunk: "none",
+    });
+  const units = ["alpha", "beta", "gamma", "delta", "omega", "absent"];
+  const where = and(visible(deps, owner), clean);
+  const rows = await db.all<{ k: number; id: number; s: string }>(
+    `SELECT j.key k,m.id id,coalesce(m.source_ref,'#'||m.id) s FROM json_each(?) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value AND ${where.sql}`,
+    [JSON.stringify(units.map((u) => `"${u}"`)), ...where.binds],
+  );
+  expect(rows.length).toBeGreaterThan(100);
+  const stats = { docs: 70, sources: 9 };
+  const df = profileDf(units, where, 60000),
+    counted = await db.all<UnitDf>(df.sql, df.binds);
+  expect(counted.length).toBe(5);
+  // A capped read adds up to the cap, which the pipeline treats as truncated.
+  const capped = profileDf(units, where, 40);
+  expect(
+    (await db.all<UnitDf>(capped.sql, capped.binds)).reduce(
+      (a, x) => a + x.docs,
+      0,
+    ),
+  ).toBe(40);
+  const q = imprintQuery(units, counted, stats, where, 50),
+    hits = await db.all<{ id: number; score: number }>(q.sql, q.binds);
+  const expected = imprintLeg(rows, stats, 50);
+  expect(hits).toHaveLength(50);
+  expect(hits.map((x) => x.id)).toEqual(expected.map((x) => x.id));
+  for (const [i, x] of hits.entries())
+    expect(x.score).toBeCloseTo(expected[i].score, 12);
+  // A unit in no readable memory has no row, so no weight and no score.
+  expect(counted.some((x) => x.k === 5)).toBe(false);
+  // The recall pipeline uses the same statements.
+  const r = await api.recall(owner, {
+    query: "alpha gamma omega",
+    explain: true,
+  });
+  expect(r.explain!.d1_round_trips).toBeGreaterThan(0);
+  indexed(h, "recall.profile_df");
+  indexed(h, "recall.imprint");
+});
+
+test("raw bytes skip base64, Vision and the multimodal vector run without R2, and thumbnails follow visibility", async () => {
+  const vectors = vectorStore(),
+    emb = embedder();
+  const seen: { dataUri: string }[] = [];
+  const vision = {
+    model: "v",
+    async analyzeImage(i: { dataUri: string }): Promise<VisionAnalysisResult> {
+      seen.push(i);
+      return {
+        caption: "A whiteboard with the deploy plan",
+        ocr_text: "Ship on Friday",
+        entities: [],
+        dates: [],
+        tags: [],
+      };
+    },
+  };
+  const { h, db, api } = await base({
+    vision,
+    embedder: emb.port,
+    vectors: vectors.port,
+  });
+  const atob = globalThis.atob;
+  globalThis.atob = () => {
+    throw Error("atob loop");
+  };
+  try {
+    const thumb = png;
+    const raw = await api.media.retainWithMedia(owner, {
+      scope: "team",
+      body: "Deploy board",
+      media: [{ bytes: png, mimeType: "image/png", thumbnailBytes: thumb }],
+    });
+    const inline = await api.media.retainWithMedia(owner, {
+      scope: "team",
+      body: "Second board",
+      media: [
+        {
+          dataBase64: "data:image/png;base64," + b64(png),
+          mimeType: "image/png",
+          thumbnailBase64: b64(thumb),
+        },
+      ],
+    });
+    // No R2: the assets stay pending, yet Vision read the image and the multimodal vector exists.
+    for (const r of [raw, inline]) {
+      expect(r.degraded_vision).toBe(false);
+      expect(r.degraded_embed).toBe(false);
+      expect(r.media[0].status).toBe("pending");
+      expect(r.media[0].byte_size).toBe(png.length);
+      expect((await memory(db, r.memories[0].id)).vector_id).not.toBeNull();
+    }
+    expect(seen.map((x) => x.dataUri)).toEqual([
+      "data:image/png;base64," + b64(png),
+      "data:image/png;base64," + b64(png),
+    ]);
+    const id = raw.media[0].id;
+    expect(await api.media.getBytes(owner, id)).toEqual({
+      data: thumb,
+      mimeType: "image/png",
+    });
+    expect(await api.media.getBytes(reader, id)).not.toBeNull();
+    expect(
+      await api.media.getBytes({ ...reader, scopeKeys: ["space"] }, id),
+    ).toBeNull();
+    // A thumbnail over 32 KB or one that is no raster is refused before anything is written.
+    const big = new Uint8Array(32769);
+    big.set(png);
+    for (const t of [big, new TextEncoder().encode("<svg/>")])
+      await expect(
+        api.media.retainWithMedia(owner, {
+          scope: "team",
+          body: "Refused",
+          media: [{ bytes: png, mimeType: "image/png", thumbnailBytes: t }],
+        }),
+      ).rejects.toThrow("INVALID_INPUT");
+    // Revocation removes the thumbnail; withdrawn consent blocks the other one.
+    await api.decide(owner, raw.memories[0].id, "revoke");
+    expect(await api.media.getBytes(owner, id)).toBeNull();
+    const thumbs = () =>
+      db.all<{ asset_id: number }>("SELECT asset_id FROM sp_media_thumbs");
+    expect(await thumbs()).toEqual([{ asset_id: inline.media[0].id }]);
+    await api.admin.updateSettings(owner, { consent_at: null });
+    expect(await api.media.getBytes(owner, inline.media[0].id)).toBeNull();
+    expect(await thumbs()).toEqual([]);
+  } finally {
+    globalThis.atob = atob;
+  }
+  indexed(h, "media.thumb");
+  indexed(h, "media.thumbnail");
+});
+
+test("Matryoshka slices keep unit length and coarse partitions never widen what D1 shows", async () => {
+  const full = Array.from({ length: 768 }, (_, i) => Math.sin(i + 1));
+  const cut = mrlSlice(full, 256),
+    norm = Math.hypot(...full.slice(0, 256));
+  expect(cut).toHaveLength(256);
+  expect(Math.hypot(...cut)).toBeCloseTo(1, 6);
+  expect(cut[7]).toBeCloseTo(full[7] / norm, 6);
+  expect([...mrlSlice(full, 768)]).toEqual([...new Float32Array(full)]);
+  expect(() => mrlSlice([NaN, ...full], 256)).toThrow();
+  expect(() => mrlSlice(Array(768).fill(0), 128)).toThrow();
+  const coarse = keysetPolicy({ partitionMode: "coarse" });
+  expect(["team", "space", "org-internal"].map(coarse.partitionOf)).toEqual([
+    "public",
+    "public",
+    "internal",
+  ]);
+  expect(keysetPolicy().partitionOf("team")).toBe("team");
+  const vectors = vectorStore();
+  const { api } = await base({
+    scope: coarse,
+    embedder: embedder().port,
+    vectors: vectors.port,
+  });
+  const ids: number[] = [];
+  for (const scope of ["team", "space", "org-internal"])
+    ids.push(
+      (await api.retain(owner, { scope, body: "Harbor crane " + scope }))
+        .memories[0].id,
+    );
+  await api.jobs.queue({ limit: 20 });
+  expect([...vectors.items.values()].sort()).toEqual([
+    "internal",
+    "public",
+    "public",
+  ]);
+  // A query no word matches reaches the memories through the dense leg alone.
+  const dense = (p: Principal) =>
+    api
+      .recall(p, { query: "zzzz", abstain: "off" })
+      .then((r) => r.memories.map((x) => x.id));
+  vectors.asked.length = 0;
+  expect(await dense(reader)).toEqual([ids[0]]);
+  expect(vectors.asked).toEqual(["public"]);
+  vectors.asked.length = 0;
+  expect((await dense(owner)).sort()).toEqual([...ids].sort());
+  expect(vectors.asked.sort()).toEqual(["internal", "public"]);
+  expect(await dense({ ...reader, scopeKeys: ["space"] })).toEqual([ids[1]]);
+});
+
+test("fewer vectors: extracted parents and closed memories drop theirs, empty scopes and settled answers skip dense", async () => {
+  const vectors = vectorStore(),
+    emb = embedder();
+  const generator: Generator = {
+    model: "g",
+    async json<T>() {
+      return {
+        facts: [
+          "Alice moved from Munich to Berlin in March 2025 to lead the platform team.",
+          "Alice returned her Munich office badge after the move to Berlin.",
+        ].map((body) => ({
+          title: "",
+          body,
+          kind: "fact",
+          occurred_start: "",
+          occurred_end: "",
+          tags: [],
+          canonical_name: "Alice",
+        })),
+      } as T;
+    },
+  };
+  const { h, db, api, deps, tick } = await base({
+    config: freePreset(),
+    embedder: emb.port,
+    vectors: vectors.port,
+    generator,
+  });
+  const parent = (
+    await api.retain(owner, {
+      scope: "team",
+      body: "Alice said she moved to Berlin last week. She no longer uses the old Munich office.",
+      source: { ref: "chat-1" },
+      extractFacts: true,
+    })
+  ).memories[0].id;
+  for (let i = 0; i < 3; i++) {
+    await api.jobs.queue({ limit: 20 });
+    tick(600000);
+  }
+  const facts = await db.all<{ id: number; vector_id: string | null }>(
+    "SELECT id,vector_id FROM sp_memories WHERE origin='ai' ORDER BY id",
+  );
+  expect(facts).toHaveLength(2);
+  expect(facts.every((x) => x.vector_id)).toBe(true);
+  expect((await memory(db, parent)).vector_id).toBeNull();
+  // The trigger on `vector_id` staged the delete and the queue sent it to Vectorize.
+  const stored = [...vectors.items.keys()];
+  expect(stored.some((k) => k.startsWith(`sp-m${parent}-`))).toBe(false);
+  expect(facts.every((x) => stored.includes(x.vector_id!))).toBe(true);
+  // Once its facts are closed and purged, the parent takes its vector back.
+  await db.run(
+    "UPDATE sp_memories SET lifecycle='superseded' WHERE origin='ai'",
+  );
+  await api.jobs.queue({ limit: 20 });
+  await api.jobs.queue({ limit: 20 });
+  const back = (await memory(db, parent)).vector_id;
+  expect(back).not.toBeNull();
+  expect(vectors.items.has(back!)).toBe(true);
+  // A superseded memory gives up its vector and stays in full-text search.
+  const old = (
+    await api.retain(owner, { scope: "space", body: "Billing runs on MySQL" })
+  ).memories[0].id;
+  await api.jobs.queue({ limit: 20 });
+  expect((await memory(db, old)).vector_id).not.toBeNull();
+  await api.retain(owner, {
+    scope: "space",
+    body: "Billing runs on Postgres",
+    supersedes: [old],
+  });
+  await api.jobs.queue({ limit: 20 });
+  expect(await memory(db, old)).toMatchObject({
+    lifecycle: "superseded",
+    vector_id: null,
+  });
+  expect(
+    (
+      await api.recall(owner, {
+        query: "billing mysql",
+        include: { superseded: true },
+        abstain: "off",
+      })
+    ).memories.map((x) => x.id),
+  ).toContain(old);
+  // A scope without a vector costs no embedding and is not a degradation.
+  emb.calls.length = 0;
+  const empty = await api.recall(
+    { ...owner, scopeKeys: ["org-internal"] },
+    { query: "billing" },
+  );
+  expect(emb.calls).toEqual([]);
+  expect(empty.degraded.dense).toBe(false);
+  // lazyDense: a rare, fully covered match settles the query; a common one still asks Vectorize.
+  deps.config = { vector: { ...defaults.vector!, lazyDense: true } };
+  for (let i = 0; i < 40; i++)
+    await api.retain(owner, {
+      scope: "team",
+      body: `Project update meeting notes ${i}`,
+      chunk: "none",
+    });
+  await api.retain(owner, {
+    scope: "team",
+    body: "Zebra quokka narwhal axolotl",
+    chunk: "none",
+  });
+  await api.jobs.queue({ limit: 100 });
+  emb.calls.length = 0;
+  const settled = await api.recall(owner, {
+    query: "zebra quokka narwhal axolotl",
+    scope: ["team"],
+  });
+  expect(settled.memories[0].body).toBe("Zebra quokka narwhal axolotl");
+  expect(emb.calls).toEqual([]);
+  const open = await api.recall(owner, {
+    query: "project update",
+    scope: ["team"],
+    explain: true,
+  });
+  expect(emb.calls).toHaveLength(1);
+  expect(
+    open.explain!.results.some((x) => x.legs.some((l) => l.leg === "dense")),
+  ).toBe(true);
+  indexed(h, "recall.vector_scopes");
+  indexed(h, "vector.purge");
+  indexed(h, "vector.skip");
+  indexed(h, "vector.parent");
+});
+
+test("the information gate skips atomic statements and chunks of one source and audience share one call", async () => {
+  expect(shouldExtractFacts("Billing runs on Postgres.")).toBe(false);
+  expect(shouldExtractFacts("請求は Postgres で動く")).toBe(false);
+  for (const body of [
+    "Billing runs on Postgres. Reports run on BigQuery.",
+    "It runs on Postgres.",
+    "Billing moved to Postgres yesterday",
+    "彼は請求を Postgres に移した",
+    "昨日 Postgres に移した",
+    "Billing runs on Postgres ".repeat(6),
+  ])
+    expect(shouldExtractFacts(body)).toBe(true);
+  expect(shouldExtractFacts("Runs on Postgres", "This service")).toBe(true);
+  const calls: { system: string; user: string; max: number }[] = [];
+  const generator: Generator = {
+    model: "g",
+    async json<T>(system: string, user: string, opts: { schema: object }) {
+      const max = (
+        opts.schema as { properties: { facts: { maxItems: number } } }
+      ).properties.facts.maxItems;
+      calls.push({ system, user, max });
+      const fact = (chunk_index: number, body: string) => ({
+        chunk_index,
+        title: "",
+        body,
+        kind: "fact",
+        occurred_start: "",
+        occurred_end: "",
+        tags: [],
+        canonical_name: "",
+      });
+      return {
+        facts: user.includes("Chunk 0")
+          ? [
+              fact(
+                0,
+                "The billing service moved from MySQL to Postgres in 2025.",
+              ),
+              fact(
+                1,
+                "The reporting jobs read from the Postgres replica nightly.",
+              ),
+              fact(7, "A fact that names no chunk of the request."),
+            ]
+          : [fact(0, "Finance reads the archived invoices every month.")],
+      } as T;
+    },
+  };
+  const { h, db, api } = await base({ generator });
+  const chunk = (body: string, seq: number, visibilityKey: string) =>
+    api
+      .retain(owner, {
+        scope: "team",
+        body,
+        source: { ref: "doc-9", seq, visibilityKey },
+        chunk: "none",
+        extractFacts: true,
+      })
+      .then((r) => r.memories[0].id);
+  const ids = [
+    await chunk("Billing moved to Postgres. It used MySQL before.", 0, "team"),
+    await chunk("Reports read the replica. They run every night.", 1, "team"),
+    await chunk("Postgres is the store", 2, "team"),
+    await chunk("Invoices go to cold storage. Finance reads them.", 3, "space"),
+  ];
+  expect((await api.jobs.queue({ limit: 20 })).failed).toBe(0);
+  // The chunk with other readers goes alone.
+  expect(calls).toHaveLength(2);
+  expect(calls[0].user).toContain("Chunk 0\nMentioned:");
+  expect(calls[0].user).toContain("Chunk 1\nMentioned:");
+  expect(calls[0].user).not.toContain("Postgres is the store");
+  expect(calls[0].system).toContain("chunk_index");
+  expect(calls[0].max).toBe(24);
+  expect(calls[1].user).not.toContain("Chunk");
+  const made = await db.all<{
+    parent: number;
+    version: number;
+    visibility: string;
+    pinned: number;
+  }>(
+    "SELECT e.dst_id parent,e.dst_version version,(SELECT visibility_key FROM sp_memory_sources s WHERE s.memory_id=m.id AND s.source_type<>'memory') visibility,(SELECT memory_id FROM sp_digest_members g WHERE g.digest_id=m.id) pinned FROM sp_memories m JOIN sp_edges e ON e.src_id=m.id AND e.relation='derived_from' WHERE m.origin='ai' ORDER BY m.id",
+  );
+  expect(made).toEqual([
+    { parent: ids[0], version: 1, visibility: "team", pinned: ids[0] },
+    { parent: ids[1], version: 1, visibility: "team", pinned: ids[1] },
+    { parent: ids[3], version: 1, visibility: "space", pinned: ids[3] },
+  ]);
+  // Every chunk is marked, including the one the gate kept from the model.
+  expect(
+    await db.all(
+      "SELECT memory_id,extracted_version FROM sp_memory_state WHERE extracted_version>0 ORDER BY memory_id",
+    ),
+  ).toEqual(ids.map((memory_id) => ({ memory_id, extracted_version: 1 })));
+  expect(
+    await db.all("SELECT 1 FROM sp_queue WHERE task='extract_facts'"),
+  ).toEqual([]);
+  indexed(h, "fact.done");
+  indexed(h, "queue.target");
+});
+
+test("a spent background budget defers extraction to the next UTC day without using an attempt", async () => {
+  const generator: Generator = {
+    model: "g",
+    async json<T>() {
+      return { facts: [] } as T;
+    },
+  };
+  const { db, api, deps } = await base({ generator });
+  const time = deps.clock!();
+  await db.run(
+    "INSERT OR REPLACE INTO sp_budget(day,calls,tokens) VALUES(?,?,?)",
+    [day(time), 1000, 1000000],
+  );
+  await api.retain(owner, {
+    scope: "team",
+    body: "Billing moved to Postgres. It used MySQL before.",
+    extractFacts: true,
+  });
+  expect((await api.jobs.queue()).failed).toBe(0);
+  const t = new Date(time);
+  expect(
+    await db.all(
+      "SELECT attempts,state,run_after FROM sp_queue WHERE task='extract_facts'",
+    ),
+  ).toEqual([
+    {
+      attempts: 0,
+      state: "pending",
+      run_after:
+        Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate() + 1) +
+        60000,
+    },
+  ]);
+});
+
+test("the free preset works in small cron batches and runs the daily consolidation from the queue", async () => {
+  const { db, api, deps } = await base({ config: freePreset() });
+  for (const scope of ["space", "team"])
+    for (let i = 0; i < 3; i++)
+      await api.retain(owner, { scope, body: `Weekly note ${scope} ${i}` });
+  const queued = async () =>
+    (await db.all<{ n: number }>("SELECT count(*) n FROM sp_queue"))[0].n;
+  expect(await queued()).toBe(6);
+  expect((await api.jobs.queue()).done).toBe(4);
+  expect(await queued()).toBe(2);
+  const [state] = await db.all<{
+    last_night_day: string;
+    night_cursor: string;
+  }>("SELECT last_night_day,night_cursor FROM sp_consolidation_state");
+  // One scope per night, so the cursor stops after the first.
+  expect(state).toEqual({
+    last_night_day: day(deps.clock!()),
+    night_cursor: "space",
+  });
+  expect(freePreset().runtime).toMatchObject({
+    queueLimit: 4,
+    nightlyInCron: true,
+  });
+  expect(defaults.runtime).toMatchObject({
+    queueLimit: 15,
+    nightlyInCron: false,
+  });
+});
+
+test("the ten best rerank candidates get full excerpts and the rest focused ones", async () => {
+  const sent: string[][] = [];
+  const { api } = await base({
+    reranker: {
+      model: "r",
+      async rank(_, texts) {
+        sent.push(texts);
+        return texts.map((_, i) => 1 - i / 100);
+      },
+    },
+  });
+  for (let i = 0; i < 15; i++)
+    await api.retain(owner, {
+      scope: "team",
+      body:
+        `Invoice reconciliation ledger ${i}. ` + "Padding words ".repeat(200),
+      chunk: "none",
+    });
+  await api.recall(owner, {
+    query: "invoice reconciliation ledger",
+    rerank: "on",
+    limit: 20,
+  });
+  expect(sent).toHaveLength(1);
+  const lengths = sent[0].map((x) => x.length);
+  expect(lengths).toHaveLength(15);
+  expect(lengths.slice(0, 10).every((n) => n === 1800)).toBe(true);
+  expect(lengths.slice(10).every((n) => n === 600)).toBe(true);
+});
