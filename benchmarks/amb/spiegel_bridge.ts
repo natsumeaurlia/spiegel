@@ -196,10 +196,37 @@ async function search(
       windows: input.windows,
     });
     const hits = r.memories.map((x) => [x.source_ref, x.source_seq, x.score]);
+    const extra = r as typeof r & {
+      context?: (typeof r.memories)[number][];
+    };
+    const context = (extra.context ?? []).map((x) => [
+      x.source_ref,
+      x.source_seq,
+      x.score,
+    ]);
+    const frames = [...r.memories, ...(extra.context ?? [])].flatMap((x) => {
+      const fr = (
+        x as typeof x & { frame?: { before?: string; after?: string } }
+      ).frame;
+      return fr && (fr.before || fr.after)
+        ? [[x.source_ref, x.source_seq, fr]]
+        : [];
+    });
     result.push({
       hits,
+      context,
+      frames,
+      open_questions: r.open_questions.map((x) => [
+        x.source_ref,
+        x.source_seq,
+        x.score,
+      ]),
       ms: performance.now() - t,
-      leaks: r.memories.filter((m) => m.scope !== req.scope[0]).length,
+      leaks: [
+        ...r.memories,
+        ...(extra.context ?? []),
+        ...r.open_questions,
+      ].filter((m) => m.scope !== req.scope[0]).length,
       reason: r.abstained,
       rt: r.explain?.d1_round_trips,
       degraded: Object.values(r.degraded).some(Boolean),
@@ -207,7 +234,7 @@ async function search(
         .filter((x) => x.rerank_logit !== null)
         .map((x) => [input.documents[x.id - 1]?.source?.ref, x.rerank_logit]),
       gate: r.explain?.gate,
-      evidence: r.memories.map(
+      evidence: [...r.memories, ...(extra.context ?? [])].map(
         (x) => x.evidence + ":" + x.match_legs.join("+"),
       ),
     });

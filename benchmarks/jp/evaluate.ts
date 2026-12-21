@@ -254,6 +254,12 @@ export async function measure(config: SpiegelConfig = defaults) {
     "流星群予測",
     "acoustic impedance",
     "砂糖菓子",
+    "在庫照合の外部監査",
+    "印刷機の電力料金",
+    "冷凍庫の購入予算",
+    "harbor tide insurance",
+    "printer warranty claim",
+    "garden planting tax",
   ])
     core.push({ query });
   let leaks = 0,

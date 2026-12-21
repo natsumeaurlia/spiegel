@@ -79,10 +79,13 @@ def summarize(rows):
         "recall",
         "r5",
         "r10",
+        "r5_mem",
+        "r10_mem",
         "mrr",
         "ndcg5",
         "ndcg10",
         "found8",
+        "found8_mem",
         "ms",
         "rt",
         "degraded",
@@ -128,7 +131,7 @@ def dispatch(data):
     raise RuntimeError("bridge exited")
 
 
-def run(corpus, qs, docs, scorer=None, structured=False, top=20):
+def run(corpus, qs, docs, scorer=None, structured=False, top=20, fields=False):
     users = {
         u: str(i)
         for i, u in enumerate(
@@ -138,6 +141,13 @@ def run(corpus, qs, docs, scorer=None, structured=False, top=20):
 
     def scope(u):
         return "user:" + users[u]
+
+    names = (
+        {b["_id"]: b for b in scorer._beliefs}
+        if structured and fields and scorer
+        else {}
+    )
+    ranking = scorer is None or top == 8
 
     documents = [
         dict(
@@ -150,6 +160,14 @@ def run(corpus, qs, docs, scorer=None, structured=False, top=20):
             **(
                 dict(tags=docs[di].tags or [], labels=scorer.extraction_labels())
                 if structured and di < len(docs)
+                else {}
+            ),
+            **(
+                dict(
+                    canonicalName=(names[docs[di].id].get("canonical_name") or "").replace("_", " "),
+                    aliases=list(names[docs[di].id].get("aliases") or []),
+                )
+                if structured and fields and di < len(docs) and docs[di].id in names
                 else {}
             ),
         )
@@ -172,6 +190,8 @@ def run(corpus, qs, docs, scorer=None, structured=False, top=20):
             dedupe="none",
             rerank=args.rerank,
             explain=True,
+            **(dict(fill=True) if ranking else {}),
+            **(dict(frame=True) if args.frame and top == 8 else {}),
         )
         filters = [None]
         if structured:
@@ -203,15 +223,34 @@ def run(corpus, qs, docs, scorer=None, structured=False, top=20):
         grouped[i].append(r)
     for i, q in enumerate(qs):
         group = grouped[i]
-        order = {}
+        mem_order, ctx_order, frame_map = {}, {}, {}
         for r in group:
             for di, ci, score in r["hits"]:
-                order[(int(di), ci)] = max(order.get((int(di), ci), 0), score)
-        pairs = sorted(order, key=order.get, reverse=True)[:top]
-        hits = [
-            Document(corpus[di][0], corpus[di][3][ci], corpus[di][1])
-            for di, ci in pairs
+                mem_order[(int(di), ci)] = max(mem_order.get((int(di), ci), 0), score)
+            for di, ci, score in r.get("context") or []:
+                ctx_order[(int(di), ci)] = max(ctx_order.get((int(di), ci), 0), score)
+            for di, ci, fr in r.get("frames") or []:
+                if di is not None:
+                    frame_map[(int(di), ci)] = fr
+        mem_pairs = sorted(mem_order, key=mem_order.get, reverse=True)[:top]
+        ctx_pairs = [
+            p
+            for p in sorted(ctx_order, key=ctx_order.get, reverse=True)
+            if p not in mem_order
         ]
+        pairs = (mem_pairs + ctx_pairs)[:top] if ranking else mem_pairs
+
+        def mk_doc(di, ci):
+            text = corpus[di][3][ci]
+            if args.frame and top == 8 and (di, ci) in frame_map:
+                fr = frame_map[(di, ci)]
+                text = "\n".join(
+                    p for p in [fr.get("before"), text, fr.get("after")] if p
+                )
+            return Document(corpus[di][0], text, corpus[di][1])
+
+        hits = [mk_doc(di, ci) for di, ci in pairs]
+        mem_hits = [mk_doc(di, ci) for di, ci in mem_pairs]
         row = dict(
             category=q.meta.get("category") or q.meta.get("question_type") or "general",
             leaks=sum(x["leaks"] for x in group),
@@ -229,27 +268,32 @@ def run(corpus, qs, docs, scorer=None, structured=False, top=20):
             ],
         )
         if scorer and top == 8:
+            scorer.score_retrieval(q, mem_hits)
+            row["found8_mem"] = q.meta["metrics"]["found@8"]
             scorer.score_retrieval(q, hits)
             row["found8"] = q.meta["metrics"]["found@8"]
             row["reply_chars"] = q.meta.get("reply_chars")
         elif scorer:
-            correct, _ = scorer.score_retrieval(q, hits)
+            correct, _ = scorer.score_retrieval(q, mem_hits)
             row.update(
                 correct=int(correct),
                 active=int(q.meta["active_pass"]),
                 precision=q.meta["retrieval_precision"],
                 recall=q.meta["retrieval_recall"],
             )
-            if args.scale and any(di >= len(docs) for di, ci in pairs):
+            if args.scale and any(di >= len(docs) for di, ci in mem_pairs):
                 row.update(correct=0, active=0)
             if not q.gold_ids:
-                row["empty_error"] = int(bool(hits))
+                row["empty_error"] = int(bool(mem_hits))
         else:
             gold = dict.fromkeys(q.gold_ids, 1)
             ids = ranked_documents(hits)
+            mem_ids = ranked_documents(mem_hits)
             row.update(
                 r5=recall_at_k(ids, gold, 5),
                 r10=recall_at_k(ids, gold, 10),
+                r5_mem=recall_at_k(mem_ids, gold, 5),
+                r10_mem=recall_at_k(mem_ids, gold, 10),
                 mrr=next((1 / j for j, id in enumerate(ids, 1) if id in gold), 0),
                 ndcg5=ndcg_at_k(ids, gold, 5),
                 ndcg10=ndcg_at_k(ids, gold, 10),
@@ -261,7 +305,7 @@ if __name__ == "__main__":
     a = argparse.ArgumentParser()
     a.add_argument("--split", required=True, choices=["dev"])
     a.add_argument("--tag", required=True)
-    for opt in ["port", "lexical", "cold", "fresh-db", "scale", "synthetic", "guard"]:
+    for opt in ["port", "lexical", "cold", "fresh-db", "scale", "synthetic", "guard", "frame"]:
         a.add_argument("--" + opt, action="store_true")
     a.add_argument("--rerank", choices=["off", "on", "auto"], default="off")
     a.add_argument("--windows", type=int, default=1)
@@ -295,18 +339,11 @@ if __name__ == "__main__":
         sys.exit()
     model = Overlay()
     files = Path("packages/core/src")
+    migrations = Path("packages/core/migrations")
     signature = sha(
         b"".join(
-            (files / f).read_bytes()
-            for f in [
-                "migration.ts",
-                "text.ts",
-                "tags.ts",
-                "store.ts",
-                "redact.ts",
-                "time.ts",
-                "policy.ts",
-            ]
+            p.read_bytes()
+            for p in sorted(files.rglob("*.ts")) + sorted(migrations.glob("*.sql"))
         )
     )
     config = json.loads(
@@ -439,6 +476,9 @@ if __name__ == "__main__":
             results[ds].extend(run(c, qs, docs, scorer))
             if scorer:
                 results["structured"].extend(run(c, qs, docs, scorer, True))
+                results["structured_fields"].extend(
+                    run(c, qs, docs, scorer, True, fields=True)
+                )
             if i < 6 or len(results[ds]) % 20 == 0:
                 save()
         if args.recall_eval != "skip":

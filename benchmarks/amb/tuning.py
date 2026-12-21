@@ -9,7 +9,7 @@ home = Path(os.environ["B"]) / "results"
 # across accepted steps. A tag's scale ladder is read from TAG-scale.
 base_tag, *tags = sys.argv[1:]
 NAMES = ["pmb", "struct", "locomoR10", "lmeR5", "jp", "empty", "mh"]
-LADDER = ["100", "200"]
+LADDER = ["35", "50", "100", "200", "350", "3500", "25008"]
 
 
 def load(tag):
@@ -41,17 +41,20 @@ def load(tag):
     ]
 
 
-def ladder(tag):
-    """PMB text-only correctness and empty-gold correctness at 100 and 200 documents, or None without a ladder run."""
+def ladder(tag, sizes=LADDER):
+    """PMB text-only correctness and empty-gold correctness at selected scale sizes, or None without a ladder run."""
     path = home / ("spiegel-" + tag + "-scale.json")
     if not path.exists():
         return None
     source = json.loads(path.read_text())
     assert source["protocol"]["split"] == "dev"
     rows = source["rows"]
-    return [[x["correct"] for x in rows[k]] for k in LADDER] + [
-        [1 - x["empty_error"] for x in rows[k] if "empty_error" in x] for k in LADDER
-    ]
+    kept = [k for k in sizes if k in rows]
+    return (
+        kept,
+        [[x["correct"] for x in rows[k]] for k in kept]
+        + [[1 - x["empty_error"] for x in rows[k] if "empty_error" in x] for k in kept],
+    )
 
 
 def avg(a):
@@ -73,18 +76,23 @@ def paired(a, b):
 
 
 if __name__ == "__main__":
-    base, base_ladder = load(base_tag), ladder(base_tag)
-    names = NAMES + [f"ladder{k}" for k in LADDER] + [f"empty{k}" for k in LADDER]
+    base, base_lad = load(base_tag), ladder(base_tag)
     for t in tags:
-        x, x_ladder = load(t), ladder(t)
-        measured = base_ladder is not None and x_ladder is not None
-        dif, se, global_se = paired(
-            x + (x_ladder if measured else []), base + (base_ladder if measured else [])
-        )
+        x, x_lad = load(t), ladder(t)
+        measured = base_lad is not None and x_lad is not None
+        sizes = [k for k in LADDER if k in (base_lad[0] if base_lad else []) and k in (x_lad[0] if x_lad else [])]
+        if measured and sizes:
+            _, b_rows = ladder(base_tag, sizes)
+            _, x_rows = ladder(t, sizes)
+        else:
+            b_rows, x_rows = [], []
+        names = NAMES + [f"ladder{k}" for k in sizes] + [f"empty{k}" for k in sizes]
+        dif, se, global_se = paired(x + x_rows, base + b_rows)
         J = avg(list(map(avg, x))[:6])
         # The mean gain must clear its own noise, no metric may fall by more than its SE and multi-hop may not fall.
         accept = (
             measured
+            and bool(sizes)
             and avg(dif[:6]) > global_se
             and dif[6] >= 0
             and all(v >= -e for v, e in zip(dif, se))

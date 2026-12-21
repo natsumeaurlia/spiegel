@@ -3,7 +3,7 @@ import { measure } from "./evaluate";
 test("bilingual core and restricted structural probes", async () => {
   const { rows, ...result } = await measure();
   console.log(result);
-  expect(rows.length).toBe(79);
+  expect(rows.length).toBe(85);
   expect(result.structural).toBe(21);
   expect(result.leaks).toBe(0);
   expect(result.companion).toBe(1);
