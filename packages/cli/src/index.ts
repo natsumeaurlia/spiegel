@@ -40,6 +40,9 @@ export async function main(args: string[]) {
       "reference-time": string,
       tz: string,
       rerank: string,
+      fill: flag,
+      frame: flag,
+      "frame-tokens": string,
       explain: flag,
       topic: string,
       tokens: string,
@@ -163,6 +166,11 @@ export async function main(args: string[]) {
           referenceTime: v["reference-time"],
           timeZone: v.tz,
           rerank: v.rerank,
+          fill: v.fill || undefined,
+          frame: v.frame || undefined,
+          frameTokens: v["frame-tokens"]
+            ? Number(v["frame-tokens"])
+            : undefined,
           explain: v.explain,
         }),
       );

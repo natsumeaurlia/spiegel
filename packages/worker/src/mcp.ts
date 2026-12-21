@@ -11,7 +11,14 @@ import {
 export const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const str = z.string(),
   strs = z.array(str),
-  ids = z.coerce.number().int().min(1);
+  ids = z.union([
+    z.int().min(1),
+    z
+      .string()
+      .regex(/^[1-9]\d*$/)
+      .transform((s) => Number(s))
+      .pipe(z.int().min(1)),
+  ]);
 // Loose objects pass undeclared fields on to core, which validates the whole request as before.
 const filter = z.looseObject({
   all: strs.optional(),
@@ -73,7 +80,7 @@ const tools = {
       scope: strs.optional(),
       filter: filter.optional(),
       limit: z.int().optional(),
-      fill: z.union([z.boolean(), z.int().min(1).max(20)]).optional(),
+      fill: z.boolean().optional(),
       frame: z.boolean().optional(),
       frameTokens: z.int().min(1).max(4000).optional(),
       explain: z.boolean().optional(),
@@ -146,6 +153,11 @@ const listed = Object.entries(tools).map(([name, t]) => {
         delete schema.anyOf;
         schema.type = "boolean";
       }
+      if (["id", "version"].includes(String(path.at(-1)))) {
+        delete schema.anyOf;
+        schema.type = "integer";
+        schema.minimum = 1;
+      }
       if (schema.type === "object") delete schema.additionalProperties;
       if (schema.type === "integer") {
         if (schema.minimum === Number.MIN_SAFE_INTEGER) delete schema.minimum;
@@ -160,7 +172,10 @@ const listed = Object.entries(tools).map(([name, t]) => {
     grant: t.grant,
     tool: {
       name: "spiegel_" + name,
-      description: name.replaceAll("_", " ") + " in authorized scopes",
+      description:
+        name === "recall"
+          ? "recall in authorized scopes (optional fill adds ungrounded context, frame attaches adjacent chunks)"
+          : name.replaceAll("_", " ") + " in authorized scopes",
       inputSchema: { type: "object", properties, required },
     },
   };

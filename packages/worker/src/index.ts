@@ -175,9 +175,10 @@ app.use(async (c, next) => {
   check(!origin || origin === new URL(c.req.url).origin, "FORBIDDEN");
   if (path === "/mcp" && c.req.method !== "POST")
     return c.body(null, 405, { Allow: "POST", "Cache-Control": "no-store" });
-  const { db, api } = await open(c.env);
+  const { db, api, externalRerank } = await open(c.env);
   c.set("db", db);
   c.set("api", api);
+  c.set("externalRerank", externalRerank);
   if (bodied(c))
     check(type(c) === "application/json" || lines(c), "UNSUPPORTED");
   await next();
@@ -440,6 +441,7 @@ app.get(
       ...summary,
       bindings: {
         ...summary.bindings,
+        EXTERNAL_RERANKER: c.var.externalRerank,
         SETUP_TOKEN: c.env.SETUP_TOKEN ? "ok" : "missing",
         ASSETS: c.env.ASSETS ? "ok" : "missing",
       },

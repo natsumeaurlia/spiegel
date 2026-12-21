@@ -1,5 +1,6 @@
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { appendFileSync, readFileSync, existsSync } from "node:fs";
+import http from "node:http";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -443,6 +444,149 @@ if (serve) {
         process.env.SQL_CAPTURE,
         JSON.stringify(await call("/__registry")) + "\n",
       );
+    // Exercise external HTTP reranker under the bundled workerd compatibility settings (no fetch_redirect_error).
+    let mode = "ok";
+    let redirectHits = 0;
+    const seenBodies = [];
+    const srv = http.createServer((req, res) => {
+      if (req.url === "/redirected") {
+        redirectHits++;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("[]");
+        return;
+      }
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        seenBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        if (mode === "302") {
+          res.writeHead(302, { Location: "/redirected" });
+          res.end();
+        } else if (mode === "slow") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.flushHeaders();
+          setTimeout(() => {
+            res.end(
+              JSON.stringify({
+                scores: seenBodies.at(-1).documents.map(() => 0.5),
+              }),
+            );
+          }, 1500);
+        } else {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify(
+              seenBodies
+                .at(-1)
+                .documents.map((_, i) => ({ index: i, score: 0.7 })),
+            ),
+          );
+        }
+      });
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    const port = srv.address().port;
+    const startExt = (rerankUrl) =>
+      new Miniflare(
+        convertV4MiniflareOptions({
+          modules: true,
+          script,
+          compatibilityDate: "2026-03-27",
+          compatibilityFlags: ["nodejs_compat"],
+          d1Databases: ["DB"],
+          bindings: {
+            SETUP_TOKEN: secret,
+            SPIEGEL_RERANK_URL: rerankUrl,
+            SPIEGEL_RERANK_MODEL: "@cf/baai/bge-reranker-base",
+            SPIEGEL_RERANK_SCALE: "probability",
+          },
+        }),
+      );
+    const extMf = startExt(`http://127.0.0.1:${port}/rerank`);
+    const badMf = startExt("http://example.invalid/rerank");
+    try {
+      const extCall = async (m, path, body, tok) => {
+        const res = await m.dispatchFetch(url + path, {
+          method: body ? "POST" : "GET",
+          headers: {
+            "Content-Type": "application/json",
+            ...(tok ? { Authorization: "Bearer " + tok } : {}),
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        assert.equal(res.status, 200, path + " " + res.status);
+        return res.json();
+      };
+      const badStatus = await extCall(badMf, "/api/status");
+      assert.equal(badStatus.setup, false);
+      const { token: badTok } = await extCall(badMf, "/api/setup", {
+        setup_token: secret,
+      });
+      assert.equal(
+        (await extCall(badMf, "/api/settings", null, badTok)).bindings
+          .EXTERNAL_RERANKER,
+        "error",
+      );
+
+      const { token: extTok } = await extCall(extMf, "/api/setup", {
+        setup_token: secret,
+      });
+      const extDb = await extMf.getD1Database("DB");
+      await extDb
+        .prepare(
+          "UPDATE sp_settings SET ai_enabled=1,consent_at=1,rerank_mode='on',search_daily_calls=100,search_daily_tokens=100000",
+        )
+        .run();
+      assert.equal(
+        (await extCall(extMf, "/api/settings", null, extTok)).bindings
+          .EXTERNAL_RERANKER,
+        "ok",
+      );
+      for (const body of [
+        "Harbor lantern alpha check.",
+        "Harbor lantern beta check.",
+        "Harbor lantern gamma check.",
+        "Cedar timber dry rack.",
+        "Granite dock rail note.",
+      ])
+        await extCall(extMf, "/api/retain", { scope: "space", body }, extTok);
+
+      mode = "ok";
+      const okRes = await extCall(
+        extMf,
+        "/api/recall",
+        { query: "harbor lantern", rerank: "on" },
+        extTok,
+      );
+      assert.equal(okRes.degraded.rerank, false);
+      assert.equal(seenBodies.at(-1).return_documents, false);
+      assert.equal("model" in seenBodies.at(-1), false);
+
+      mode = "302";
+      const r302 = await extCall(
+        extMf,
+        "/api/recall",
+        { query: "harbor lantern", rerank: "on" },
+        extTok,
+      );
+      assert.equal(r302.degraded.rerank, true);
+      assert.equal(redirectHits, 0);
+
+      mode = "slow";
+      const t0 = Date.now();
+      const rSlow = await extCall(
+        extMf,
+        "/api/recall",
+        { query: "harbor lantern", rerank: "on" },
+        extTok,
+      );
+      assert.equal(rSlow.degraded.rerank, true);
+      assert.ok(Date.now() - t0 < 1400);
+    } finally {
+      await extMf.dispose();
+      await badMf.dispose();
+      srv.close();
+    }
     console.log("Worker API, setup, recovery, scope, MCP and CSRF passed");
   } finally {
     await mf.dispose();

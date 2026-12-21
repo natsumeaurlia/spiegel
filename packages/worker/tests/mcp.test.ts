@@ -59,17 +59,36 @@ test("MCP schemas omit unconstrained object flags and implementation limits", as
   });
   expect(props("spiegel_recall").fill.type).toBe("boolean");
   expect(props("spiegel_get_skill").id.minimum).toBe(1);
+  expect(props("spiegel_get_memory").id).toEqual({
+    type: "integer",
+    minimum: 1,
+  });
+  const recallTool = result.tools.find(
+    (t: { name: string }) => t.name === "spiegel_recall",
+  );
+  expect(recallTool.description).toContain("fill");
+  expect(recallTool.description).toContain("frame");
 });
-test("MCP accepts boolean or integer fill and omits null fill", async () => {
-  for (const fill of [true, false, 5, null]) {
+test("MCP accepts boolean fill, strict integer IDs and omits null options", async () => {
+  for (const fill of [true, false, null]) {
     const res = await call("recall", { query: "q", fill });
     const text = (await res.json()).result.content[0].text;
     if (fill === null) expect(text).not.toContain('"fill"');
     else expect(text).toContain(`"fill":${JSON.stringify(fill)}`);
   }
-  await expect(call("recall", { query: "q", fill: 25 })).rejects.toThrow(
+  await expect(call("recall", { query: "q", fill: 5 })).rejects.toThrow(
     "INVALID_INPUT",
   );
+  for (const good of [1, "4"]) {
+    const res = await call("get_memory", { id: good });
+    expect((await res.json()).result.content[0].text).toContain(
+      String(Number(good)),
+    );
+  }
+  for (const bad of [true, [1], " 1 ", "1e0", "01", 0, -1, 1.5, null])
+    await expect(call("get_memory", { id: bad })).rejects.toThrow(
+      "INVALID_INPUT",
+    );
 });
 test("MCP accepts frame and frameTokens and omits null options", async () => {
   const res = await call("recall", {

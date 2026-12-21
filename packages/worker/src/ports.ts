@@ -40,21 +40,27 @@ export interface Env {
   SPIEGEL_RERANK_URL?: string;
   SPIEGEL_RERANK_TOKEN?: string;
 }
-function rerankUrl(raw: string) {
-  const url = new URL(raw);
-  const host = url.hostname.toLowerCase();
-  const loopback =
-    host === "localhost" || host === "127.0.0.1" || host === "[::1]";
-  check(
-    url.protocol === "https:" || (url.protocol === "http:" && loopback),
-    "INVALID_INPUT",
-  );
-  return url.toString();
+function validateRerankUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    if (url.username || url.password) return null;
+    const host = url.hostname.toLowerCase();
+    const loopback =
+      host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+    return url.protocol === "https:" || (url.protocol === "http:" && loopback)
+      ? url.toString()
+      : null;
+  } catch {
+    return null;
+  }
 }
 const MAX_RERANK_BYTES = 262144;
 async function readBoundedJson(res: Response): Promise<unknown> {
   const len = Number(res.headers.get("content-length"));
-  check(!Number.isFinite(len) || len <= MAX_RERANK_BYTES, "INVALID_INPUT");
+  if (Number.isFinite(len) && len > MAX_RERANK_BYTES) {
+    await res.body?.cancel();
+    throw Error("INVALID_INPUT");
+  }
   let bytes: Uint8Array;
   if (res.body) {
     const reader = res.body.getReader();
@@ -206,35 +212,59 @@ export function service(e: Env) {
     scale = e.SPIEGEL_RERANK_SCALE,
     parsedScale =
       scale === "logit" || scale === "probability" ? scale : undefined;
+  let externalRerank: "ok" | "missing" | "error" = "missing";
   if (e.SPIEGEL_RERANK_URL) {
-    const endpoint = rerankUrl(e.SPIEGEL_RERANK_URL);
-    const token = e.SPIEGEL_RERANK_TOKEN;
-    d.reranker = {
-      model: rank,
-      scale: parsedScale,
-      async rank(query, texts) {
-        const res = await timed(
-          fetch(endpoint, {
-            method: "POST",
-            redirect: "error",
-            headers: {
-              "Content-Type": "application/json",
-              ...(token ? { Authorization: "Bearer " + token } : {}),
-            },
-            body: JSON.stringify({
-              model: rank,
-              query,
-              documents: texts,
-              top_n: texts.length,
-              return_documents: false,
-            }),
-          }),
-          800,
-        );
-        check(res.ok);
-        return parseRerankScores(await readBoundedJson(res), texts.length);
-      },
-    };
+    const endpoint = validateRerankUrl(e.SPIEGEL_RERANK_URL);
+    if (!endpoint) {
+      externalRerank = "error";
+      d.reranker = {
+        model: "external",
+        async rank() {
+          throw Error("INVALID_INPUT");
+        },
+      };
+    } else {
+      externalRerank = "ok";
+      // Do not inherit Workers AI model IDs or calibration scales for external endpoints.
+      const explicitExtModel =
+        e.SPIEGEL_RERANK_MODEL && !e.SPIEGEL_RERANK_MODEL.startsWith("@cf/")
+          ? e.SPIEGEL_RERANK_MODEL
+          : undefined;
+      const extScale = explicitExtModel ? parsedScale : undefined;
+      const token = e.SPIEGEL_RERANK_TOKEN;
+      d.reranker = {
+        model: explicitExtModel ?? "external",
+        scale: extScale,
+        async rank(query, texts) {
+          return timed(
+            (async () => {
+              const res = await fetch(endpoint, {
+                method: "POST",
+                redirect: "manual",
+                signal: AbortSignal.timeout(800),
+                headers: {
+                  "Content-Type": "application/json",
+                  ...(token ? { Authorization: "Bearer " + token } : {}),
+                },
+                body: JSON.stringify({
+                  ...(explicitExtModel ? { model: explicitExtModel } : {}),
+                  query,
+                  documents: texts,
+                  top_n: texts.length,
+                  return_documents: false,
+                }),
+              });
+              check(res.ok);
+              return parseRerankScores(
+                await readBoundedJson(res),
+                texts.length,
+              );
+            })(),
+            800,
+          );
+        },
+      };
+    }
   } else if (ai) {
     // Workers AI @cf/baai/bge-reranker-base returns probabilities (measured live); wrangler configs set SPIEGEL_RERANK_SCALE="probability".
     d.reranker = {
@@ -315,5 +345,5 @@ export function service(e: Env) {
         for (const id of ids) await profile.deleteSession(id);
       },
     };
-  return { api: createSpiegel(d), db, deps: d };
+  return { api: createSpiegel(d), db, deps: d, externalRerank };
 }

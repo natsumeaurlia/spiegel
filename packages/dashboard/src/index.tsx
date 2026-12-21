@@ -521,6 +521,8 @@ function Recall({ scope }: Props) {
                 filter,
                 focus: v.focus,
                 rerank: v.rerank || undefined,
+                fill: !!v.fill || undefined,
+                frame: !!v.frame || undefined,
                 explain: true,
               }),
             );
@@ -557,6 +559,12 @@ function Recall({ scope }: Props) {
                 <option>off</option>
                 <option>on</option>
               </select>
+            </label>
+            <label>
+              <input type="checkbox" name="fill" /> Fill context
+            </label>
+            <label>
+              <input type="checkbox" name="frame" /> Adjacent frames
             </label>
           </div>
           <details>
@@ -615,10 +623,29 @@ function Answer({ r }: { r: RecallResult }) {
                 </span>
               ))}
             </div>
+            {(m.frame?.before || m.frame?.after) && (
+              <Info title="Adjacent frame" v={m.frame} />
+            )}
             <Info title="Fusion, reranking and excerpts" v={y} />
           </article>
         );
       })}
+      {!!r.context?.length && (
+        <>
+          <h3>Context (ungrounded)</h3>
+          {r.context.map((m) => (
+            <article>
+              <Memory m={m} />
+              <strong>
+                {m.evidence} · {m.score.toFixed(4)}
+              </strong>
+              {(m.frame?.before || m.frame?.after) && (
+                <Info title="Adjacent frame" v={m.frame} />
+              )}
+            </article>
+          ))}
+        </>
+      )}
     </>
   );
 }
