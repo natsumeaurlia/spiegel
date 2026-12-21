@@ -23,7 +23,7 @@ import {
 import { now, scopeClause, clean } from "../store";
 import { detectInstructionInjection } from "../poisoning";
 import { tagPlan } from "../tags";
-import { queryTerms, unique } from "../text";
+import { normTag, queryTerms, unique } from "../text";
 import { parseTimeIntent } from "../time";
 import {
   defaults,
@@ -60,7 +60,12 @@ export const isProfileOrTimeline = (m: {
   tags: readonly string[];
 }) =>
   m.kind === "card" &&
-  (m.tags.includes("card:profile") || m.tags.includes("card:timeline"));
+  m.tags.some((t) => {
+    const k = t.indexOf(":");
+    if (k <= 0 || t.slice(0, k) !== "card") return false;
+    const norm = normTag(t.slice(k + 1));
+    return norm === "profile" || norm === "timeline";
+  });
 const isProfileCardRow = (m: Row) => {
   if (m.kind !== "card") return false;
   try {
@@ -120,7 +125,7 @@ export async function recall(
     limit = bounded(req.limit, 8, 50);
   check(
     typeof req.query === "string" &&
-      new TextEncoder().encode(req.query).length <= 1024 &&
+      req.query.length <= 1024 &&
       (req.fill === undefined ||
         typeof req.fill === "boolean" ||
         (Number.isInteger(req.fill) && req.fill >= 1 && req.fill <= 50)) &&

@@ -94,38 +94,7 @@ try {
     groups.set(name, group);
   }
   const plans = join(dir, "plans.json");
-  writeFileSync(
-    plans,
-    JSON.stringify(
-      [...records].filter(([, x]) =>
-        [
-          "graph.G1",
-          "graph.G2",
-          "digest.stale",
-          "sweep.next",
-          "proposal.orphaned",
-          "budget.expire",
-          "expire",
-          "scope.stats",
-          "stats.clear",
-          "stats.store",
-          "stats.backfill",
-          "recall.frame",
-          "recall.drilldown",
-          "recall.profile_cards",
-          "session.search",
-          "session.flush_due",
-          "session.sweep",
-          "recall.profile_df",
-          "recall.imprint",
-          "recall.vector_scopes",
-          "vector.purge",
-          "media.thumb",
-          "queue.target",
-        ].includes(x.name),
-      ),
-    ),
-  );
+  writeFileSync(plans, JSON.stringify([...records]));
   const probe = run([
     "node",
     "--experimental-strip-types",

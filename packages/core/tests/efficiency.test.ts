@@ -1200,3 +1200,314 @@ test("Free-tier queue drains a 60-turn scan session and a 20k-char turn under a 
   expect(deleted).toContain("orphan-1");
   expect(maxSeen).toBeLessThanOrEqual(50);
 });
+
+test("Free-tier batched fact extraction handles 2 parents x 12 facts under strict 50-call D1 cap with and without R2 (P1 F1)", async () => {
+  const makeFacts = (perChunk: number) => ({
+    facts: [0, 1].flatMap((chunk_index) =>
+      Array.from({ length: perChunk }, (_, i) => ({
+        chunk_index,
+        title: `Project fact c${chunk_index}-${i}`,
+        body: `Project service component ${chunk_index}-${i} runs on Postgres cluster ${i} in region eu-central.`,
+        kind: "fact",
+        occurred_start: "2026-01-10",
+        occurred_end: "",
+        tags: [`svc-${chunk_index}`],
+        canonical_name: `Service-${chunk_index}-${i}`,
+      })),
+    ),
+  });
+  for (const withR2 of [true, false]) {
+    const h = new Database(":memory:"),
+      rawDb = sqlite(h);
+    await ensureSchema(rawDb);
+    let tickCalls = 0,
+      enforcing = false,
+      maxSeen = 0;
+    const count = () => {
+      if (!enforcing) return;
+      tickCalls++;
+      maxSeen = Math.max(maxSeen, tickCalls);
+      if (tickCalls > 50) throw Error("D1_LIMIT_EXCEEDED: " + tickCalls);
+    };
+    const strictDb: SqlLike = {
+      all(s, v) {
+        count();
+        return rawDb.all(s, v);
+      },
+      run(s, v) {
+        count();
+        return rawDb.run(s, v);
+      },
+      batch(ss) {
+        if (ss.length) count();
+        return rawDb.batch(ss);
+      },
+    };
+    let clock = Date.now() + 60000;
+    const vectors = vectorStore(),
+      emb = embedder(),
+      blobsMap = new Map<string, string>();
+    let genCalls = 0;
+    const generator: Generator = {
+      model: "g",
+      async json<T>() {
+        genCalls++;
+        return makeFacts(12) as T;
+      },
+    };
+    const deps: SpiegelDeps = {
+      db: strictDb,
+      scope: keysetPolicy({ partitionMode: "coarse" }),
+      privacy: defaultPrivacy(strictDb),
+      clock: () => clock,
+      config: freePreset(),
+      embedder: emb.port,
+      vectors: vectors.port,
+      generator,
+      ...(withR2
+        ? {
+            blobs: {
+              put: async (k, body) => {
+                blobsMap.set(k, body);
+              },
+              delete: async (k) => {
+                blobsMap.delete(k);
+              },
+            },
+          }
+        : {}),
+    };
+    const api = createSpiegel(deps);
+    await api.admin.updateSettings(owner, {
+      ...consent,
+      blob_enabled: withR2,
+    });
+    expect(freePreset().runtime?.d1Budget).toBe(44);
+    const parentIds: number[] = [];
+    for (const seq of [0, 1]) {
+      parentIds.push(
+        (
+          await api.retain(owner, {
+            scope: "team",
+            body: `We shipped project release ${seq} yesterday. It updated twelve service components across the cluster.`,
+            source: { ref: "project", seq },
+            chunk: "none",
+            extractFacts: true,
+          })
+        ).memories[0].id,
+      );
+    }
+    let drained = false;
+    for (let t = 0; t < 20; t++) {
+      tickCalls = 0;
+      enforcing = true;
+      let res: { done: number; failed: number };
+      try {
+        res = await api.jobs.queue();
+      } finally {
+        enforcing = false;
+      }
+      expect(res.failed).toBe(0);
+      expect(tickCalls).toBeLessThanOrEqual(50);
+      expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+      const [health] = await rawDb.all<{ q: number | null }>(
+        "SELECT health_json->>'$.queue' q FROM sp_consolidation_state WHERE id=1",
+      );
+      expect(health.q).toBe(clock);
+      if (t === 0) {
+        const firstTickFacts = await rawDb.all<{ n: number }>(
+          "SELECT count(*) n FROM sp_memories WHERE origin='ai'",
+        );
+        expect(firstTickFacts[0].n).toBe(24);
+        const states = await rawDb.all<{
+          memory_id: number;
+          extracted_version: number;
+        }>(
+          "SELECT memory_id,extracted_version FROM sp_memory_state ORDER BY memory_id",
+        );
+        expect(states).toEqual(
+          parentIds.map((memory_id) => ({ memory_id, extracted_version: 1 })),
+        );
+      }
+      const left = await rawDb.all("SELECT id FROM sp_queue");
+      if (!left.length) {
+        drained = true;
+        break;
+      }
+      clock += 300000;
+    }
+    expect(drained).toBe(true);
+    expect(genCalls).toBe(1);
+    expect(maxSeen).toBeLessThanOrEqual(50);
+    const aiFacts = await rawDb.all<{ id: number }>(
+      "SELECT id FROM sp_memories WHERE origin='ai' ORDER BY id",
+    );
+    expect(aiFacts).toHaveLength(24);
+    expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+    const states = await rawDb.all<{
+      memory_id: number;
+      extracted_version: number;
+    }>(
+      "SELECT memory_id,extracted_version FROM sp_memory_state ORDER BY memory_id",
+    );
+    expect(states).toEqual(
+      parentIds.map((memory_id) => ({ memory_id, extracted_version: 1 })),
+    );
+    if (withR2) expect(blobsMap.size).toBeGreaterThanOrEqual(24);
+  }
+});
+
+test("mid-extraction D1 budget deferral preserves pending queue rows, avoids premature extracted_version, and completes cleanly on subsequent ticks (P1 F1)", async () => {
+  const h = new Database(":memory:"),
+    rawDb = sqlite(h);
+  await ensureSchema(rawDb);
+  let tickCalls = 0,
+    enforcing = false,
+    maxSeen = 0;
+  const count = () => {
+    if (!enforcing) return;
+    tickCalls++;
+    maxSeen = Math.max(maxSeen, tickCalls);
+    if (tickCalls > 50) throw Error("D1_LIMIT_EXCEEDED: " + tickCalls);
+  };
+  const strictDb: SqlLike = {
+    all(s, v) {
+      count();
+      return rawDb.all(s, v);
+    },
+    run(s, v) {
+      count();
+      return rawDb.run(s, v);
+    },
+    batch(ss) {
+      if (ss.length) count();
+      return rawDb.batch(ss);
+    },
+  };
+  let clock = Date.now() + 60000;
+  const generator: Generator = {
+    model: "g",
+    async json<T>() {
+      return {
+        facts: [0, 1].flatMap((chunk_index) =>
+          Array.from({ length: 12 }, (_, i) => ({
+            chunk_index,
+            title: `Deferred fact c${chunk_index}-${i}`,
+            body: `Deferred project detail ${chunk_index}-${i} tracks migration batch ${i} cleanly.`,
+            kind: "fact",
+            occurred_start: "2026-01-12",
+            occurred_end: "",
+            tags: [`batch-${chunk_index}`],
+            canonical_name: `Item-${chunk_index}-${i}`,
+          })),
+        ),
+      } as T;
+    },
+  };
+  const baseFree = freePreset();
+  const deps: SpiegelDeps = {
+    db: strictDb,
+    scope: keysetPolicy({ partitionMode: "coarse" }),
+    privacy: defaultPrivacy(strictDb),
+    clock: () => clock,
+    config: {
+      ...baseFree,
+      runtime: { ...baseFree.runtime!, d1Budget: 28 },
+    },
+    generator,
+  };
+  const api = createSpiegel(deps);
+  await api.admin.updateSettings(owner, consent);
+  const parentIds: number[] = [];
+  for (const seq of [0, 1]) {
+    parentIds.push(
+      (
+        await api.retain(owner, {
+          scope: "team",
+          body: `We migrated project module ${seq} yesterday. It split into twelve tracked milestones.`,
+          source: { ref: "project", seq },
+          chunk: "none",
+          extractFacts: true,
+        })
+      ).memories[0].id,
+    );
+  }
+  const runTick = async () => {
+    tickCalls = 0;
+    enforcing = true;
+    try {
+      const res = await api.jobs.queue();
+      expect(res.failed).toBe(0);
+      expect(tickCalls).toBeLessThanOrEqual(50);
+      expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+      const [health] = await rawDb.all<{ q: number | null }>(
+        "SELECT health_json->>'$.queue' q FROM sp_consolidation_state WHERE id=1",
+      );
+      expect(health.q).toBe(clock);
+      return res;
+    } finally {
+      enforcing = false;
+    }
+  };
+  const beforeQueue = await rawDb.all<{
+    target_id: string;
+    state: string;
+    attempts: number;
+    run_after: number;
+  }>(
+    "SELECT target_id,state,attempts,run_after FROM sp_queue WHERE task='extract_facts' ORDER BY id",
+  );
+  expect(beforeQueue).toHaveLength(2);
+  expect(
+    beforeQueue.every((q) => q.state === "pending" && q.attempts === 0),
+  ).toBe(true);
+  // Tick 1 starts extraction, writes partial packed batches, and defers before budget exhaustion.
+  await runTick();
+  const midFacts = (
+    await rawDb.all<{ n: number }>(
+      "SELECT count(*) n FROM sp_memories WHERE origin='ai'",
+    )
+  )[0].n;
+  expect(midFacts).toBeGreaterThan(0);
+  expect(midFacts).toBeLessThan(24);
+  const midQueue = await rawDb.all<{
+    target_id: string;
+    state: string;
+    attempts: number;
+    run_after: number;
+  }>(
+    "SELECT target_id,state,attempts,run_after FROM sp_queue WHERE task='extract_facts' ORDER BY id",
+  );
+  expect(midQueue).toEqual(beforeQueue);
+  const midStates = await rawDb.all(
+    "SELECT memory_id,extracted_version FROM sp_memory_state WHERE extracted_version>0",
+  );
+  expect(midStates).toEqual([]);
+  // Subsequent ticks finish remaining facts without duplicates and mark both parents extracted.
+  let drained = false;
+  for (let t = 0; t < 15; t++) {
+    clock += 300000;
+    await runTick();
+    const left = await rawDb.all("SELECT id FROM sp_queue");
+    if (!left.length) {
+      drained = true;
+      break;
+    }
+  }
+  expect(drained).toBe(true);
+  expect(maxSeen).toBeLessThanOrEqual(50);
+  const finalFacts = await rawDb.all<{ id: number }>(
+    "SELECT id FROM sp_memories WHERE origin='ai' ORDER BY id",
+  );
+  expect(finalFacts).toHaveLength(24);
+  const finalStates = await rawDb.all<{
+    memory_id: number;
+    extracted_version: number;
+  }>(
+    "SELECT memory_id,extracted_version FROM sp_memory_state ORDER BY memory_id",
+  );
+  expect(finalStates).toEqual(
+    parentIds.map((memory_id) => ({ memory_id, extracted_version: 1 })),
+  );
+  expect(await rawDb.all("SELECT * FROM sp_queue")).toEqual([]);
+});

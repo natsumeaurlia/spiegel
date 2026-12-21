@@ -13,6 +13,7 @@ import {
   type PrivacyPolicy,
   type RetainInput,
   type SpiegelDeps,
+  type SqlDriver,
 } from "../src";
 import { sqlite } from "../src/drivers/sqlite";
 import { registry } from "../src/driver";
@@ -854,4 +855,264 @@ test("P2 R3 & R4: reflect never synthesizes on profile cards alone and truncates
     /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/,
   );
   expect(safe.synthesis!).toMatch(/\[m\d+\]/);
+});
+
+test("P1 R1: atomic verify+reserve prevents synth call on pre-reserve revocation, blocks leaked planner follow-ups, and drops synthesis if any sent input is revoked", async () => {
+  // Case 1: Revoke m1 right before the combined synthesizer verify+reserve batch -> synthesizer LLM call count is 0.
+  {
+    const baseDb = sqlite(new Database(":memory:"));
+    await ensureSchema(baseDb);
+    await baseDb.run(
+      "UPDATE sp_settings SET enabled=1,ai_enabled=1,consent_at=1765999999000,daily_calls=100,daily_tokens=200000",
+    );
+    let m1 = 0;
+    let reserveCount = 0;
+    const f = fake(
+      { sufficient: true, missing_aspects: [], follow_up_queries: [] },
+      (u) => `Confirmed [m${/\[m(\d+)\]/.exec(u)?.[1] ?? "1"}].`,
+    );
+    const wrappedDb: SqlDriver = {
+      all: (q, b) => baseDb.all(q, b),
+      run: (q, b) => baseDb.run(q, b),
+      async batch(ss) {
+        if (
+          m1 &&
+          ss.some((s) => s.name === "budget.reserve") &&
+          ss.some((s) => s.name === "reflect.verify")
+        ) {
+          reserveCount++;
+          // 1st combined verify+reserve is planner; 2nd is synthesizer.
+          if (reserveCount === 2) await baseApi.decide(owner, m1, "revoke");
+        }
+        return baseDb.batch(ss);
+      },
+    };
+    const baseApi = createSpiegel({
+      db: baseDb,
+      scope: keysetPolicy(),
+      privacy: defaultPrivacy(baseDb),
+      clock: () => 1766000000000,
+    });
+    m1 = (
+      await baseApi.retain(owner, {
+        scope: "space",
+        kind: "rule",
+        canonicalName: "OrchidRelease",
+        body: "OrchidRelease Friday shipment leaves at 18:00.",
+      })
+    ).memories[0].id;
+    const api = createSpiegel({
+      db: wrappedDb,
+      scope: keysetPolicy(),
+      privacy: defaultPrivacy(wrappedDb),
+      clock: () => 1766000000000,
+      decider: f.decider,
+    });
+    const r = await api.reflect(owner, {
+      query: "OrchidRelease",
+      synthesize: true,
+    });
+    expect(reserveCount).toBe(2);
+    expect(f.synthesized()).toHaveLength(0);
+    expect(r.synthesis).toBeNull();
+    expect(r.memories).toEqual([]);
+    expect(r.grounded).toBe(false);
+    expect(r.degraded.reflect).toBe(true);
+  }
+
+  // Case 2: Revoke m1 during planner call when planner returns missing_aspects & follow_up_queries -> 0 follow-up recalls and no leaked planner strings.
+  {
+    const baseDb = sqlite(new Database(":memory:"));
+    await ensureSchema(baseDb);
+    await baseDb.run(
+      "UPDATE sp_settings SET enabled=1,ai_enabled=1,consent_at=1765999999000,daily_calls=100,daily_tokens=200000",
+    );
+    let m1 = 0;
+    let recallRuns = 0;
+    let synthCalls = 0;
+    const countedDb: SqlDriver = {
+      all: (q, b) => baseDb.all(q, b),
+      run: (q, b) => baseDb.run(q, b),
+      batch(ss) {
+        if (ss.some((s) => s.name === "usage.search")) recallRuns++;
+        return baseDb.batch(ss);
+      },
+    };
+    const baseApi = createSpiegel({
+      db: baseDb,
+      scope: keysetPolicy(),
+      privacy: defaultPrivacy(baseDb),
+      clock: () => 1766000000000,
+    });
+    const decider: Generator = {
+      model: "test-decider",
+      async json<T>(_system: string, _user: string, opts: GenerateOptions) {
+        if (opts.maxTokens === 256) {
+          await baseApi.decide(owner, m1, "revoke");
+          return {
+            sufficient: false,
+            missing_aspects: ["Friday shipment"],
+            follow_up_queries: ["Friday shipment"],
+          } as T;
+        }
+        synthCalls++;
+        return { answer: `Friday shipment [m${m1}]` } as T;
+      },
+    };
+    m1 = (
+      await baseApi.retain(owner, {
+        scope: "space",
+        kind: "rule",
+        canonicalName: "OrchidRelease",
+        body: "OrchidRelease Friday shipment leaves at 18:00.",
+      })
+    ).memories[0].id;
+    const api = createSpiegel({
+      db: countedDb,
+      scope: keysetPolicy(),
+      privacy: defaultPrivacy(countedDb),
+      clock: () => 1766000000000,
+      decider,
+    });
+    const r = await api.reflect(owner, {
+      query: "OrchidRelease",
+      synthesize: true,
+    });
+    // Only Pass 1 ran; zero follow-up recalls were launched.
+    expect(recallRuns).toBe(1);
+    expect(synthCalls).toBe(0);
+    expect(r.missing_aspects).toEqual([]);
+    expect(r.subqueries).toEqual(["OrchidRelease"]);
+    expect(r.memories).toEqual([]);
+    expect(r.grounded).toBe(false);
+    expect(r.synthesis).toBeNull();
+    expect(r.degraded.reflect).toBe(true);
+  }
+
+  // Case 3: Send [m1, m2] to synthesizer, revoke m1 during synthesis when model cites only surviving [m2] -> synthesis is dropped, only m2 remains, degraded.reflect is true.
+  {
+    const db = sqlite(new Database(":memory:"));
+    await ensureSchema(db);
+    await db.run(
+      "UPDATE sp_settings SET enabled=1,ai_enabled=1,consent_at=1765999999000,daily_calls=100,daily_tokens=200000",
+    );
+    let m1 = 0,
+      m2 = 0;
+    let synthPrompt = "";
+    const decider: Generator = {
+      model: "test-decider",
+      async json<T>(_system: string, user: string, opts: GenerateOptions) {
+        if (opts.maxTokens === 256)
+          return {
+            sufficient: true,
+            missing_aspects: [],
+            follow_up_queries: [],
+          } as T;
+        synthPrompt = user;
+        await api.decide(owner, m1, "revoke");
+        return { answer: `Friday shipment [m${m2}]` } as T;
+      },
+    };
+    const api = createSpiegel({
+      db,
+      scope: keysetPolicy(),
+      privacy: defaultPrivacy(db),
+      clock: () => 1766000000000,
+      decider,
+    });
+    m1 = (
+      await api.retain(owner, {
+        scope: "space",
+        kind: "rule",
+        canonicalName: "OrchidRelease",
+        body: "OrchidRelease Friday shipment leaves at 18:00.",
+      })
+    ).memories[0].id;
+    m2 = (
+      await api.retain(owner, {
+        scope: "space",
+        kind: "rule",
+        canonicalName: "OrchidRelease",
+        body: "OrchidRelease uses carrier NorthStar.",
+      })
+    ).memories[0].id;
+    const r = await api.reflect(owner, {
+      query: "OrchidRelease",
+      synthesize: true,
+    });
+    expect(synthPrompt).toContain(`[m${m1}]`);
+    expect(synthPrompt).toContain(`[m${m2}]`);
+    expect(r.synthesis).toBeNull();
+    expect(r.memories.map((m) => m.id)).toEqual([m2]);
+    expect(r.grounded).toBe(true);
+    expect(r.degraded.reflect).toBe(true);
+  }
+});
+
+test("P2 R3: uppercase card:Profile and card:Timeline tags never ground recall, widened fallback, or reflect", async () => {
+  for (const tag of ["card:Profile", "card:Timeline"]) {
+    const f = fake(
+      { sufficient: true, missing_aspects: [], follow_up_queries: [] },
+      (u) => `yes [m${/\[m(\d+)\]/.exec(u)?.[1] ?? "1"}]`,
+    );
+    const { api, add } = await setup(f.decider);
+    await add({
+      scope: "space",
+      kind: "card",
+      canonicalName: "ZirconSignal",
+      tags: [tag],
+      body: "ZirconSignal summary card.",
+    });
+    for (const body of [
+      "Warehouse shelving inspection happens yearly.",
+      "Office plants are watered on Mondays.",
+      "The cafeteria menu rotates weekly.",
+      "Parking permits renew in April.",
+    ])
+      await add({ scope: "space", body });
+
+    const direct = await api.recall(owner, {
+      query: "ZirconSignal",
+      fill: true,
+    });
+    expect(direct.grounded).toBe(false);
+    expect(direct.memories).toEqual([]);
+
+    const widened = await api.recall(owner, {
+      query: "ZirconSignal",
+      fill: true,
+      filter: {
+        narrow: ["topic:absent"],
+        fallback: { widen: true, minScore: 0 },
+      },
+    });
+    expect(widened.grounded).toBe(false);
+    expect(widened.memories).toEqual([]);
+
+    const reflected = await api.reflect(owner, {
+      query: "ZirconSignal",
+      synthesize: true,
+    });
+    expect(reflected.grounded).toBe(false);
+    expect(reflected.memories).toEqual([]);
+    expect(reflected.synthesis).toBeNull();
+    expect(f.synthesized()).toHaveLength(0);
+  }
+
+  // T1: recall and reflect also enforce 1024-character query limit for multibyte text.
+  const { api } = await setup();
+  for (const len of [341, 342, 1024]) {
+    await expect(
+      api.recall(owner, { query: "あ".repeat(len) }),
+    ).resolves.toMatchObject({ grounded: false });
+    await expect(
+      api.reflect(owner, { query: "あ".repeat(len) }),
+    ).resolves.toMatchObject({ grounded: false });
+  }
+  await expect(api.recall(owner, { query: "あ".repeat(1025) })).rejects.toThrow(
+    "INVALID_INPUT",
+  );
+  await expect(
+    api.reflect(owner, { query: "あ".repeat(1025) }),
+  ).rejects.toThrow("INVALID_INPUT");
 });

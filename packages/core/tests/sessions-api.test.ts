@@ -3,9 +3,19 @@ import { test, expect, afterAll } from "bun:test";
 import { appendFileSync } from "node:fs";
 import { createSpiegel } from "../src";
 import { sqlite } from "../src/drivers/sqlite";
-import { ensureSchema } from "../src/schema";
+import { ensureSchema, vocabSQL } from "../src/schema";
+import {
+  initialSchema,
+  hardeningSchema,
+  indexSchema,
+  profileSchema,
+  v3Schema,
+  sessionsSchema,
+  efficiencySchema,
+  sessionsHardeningSchema,
+} from "../src/migration";
 import { defaultPrivacy, keysetPolicy } from "../src/policy";
-import { registry } from "../src/driver";
+import { raw, registry, stmt } from "../src/driver";
 import { splitSession } from "../src/sessions";
 import { redactSourceRef } from "../src/redact";
 import {
@@ -15,7 +25,7 @@ import {
   sweepExpiredSessionTurns,
   type SessionMessageInput,
 } from "../src/session-store";
-import type { Principal, SpiegelDeps } from "../src/types";
+import type { Principal, SpiegelDeps, SqlDriver } from "../src/types";
 
 afterAll(() => {
   if (process.env.SQL_CAPTURE)
@@ -1272,4 +1282,372 @@ test("P2 S4: flush lease + actor-independent key prevent concurrent duplicates a
   clock.now += 6 * DAY;
   await sweepExpiredSessionTurns(d);
   expect(await db.all("SELECT client_msg_id FROM sp_session_seen")).toEqual([]);
+});
+
+test("P1 X2: recreating a deleted session with the same ID uses a distinct idempotency key while same-session retries deduplicate", async () => {
+  const { api, db, memories } = await fixture();
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "reuse",
+    session: { dropSavedTurns: true },
+    messages: [say("m1", "user", "Task number 1")],
+  });
+  expect(await api.flush(owner, "reuse")).toMatchObject({
+    retained: 1,
+    droppedTurns: 1,
+    flushedSeq: 1,
+  });
+  expect(await api.remove(owner, "reuse")).toEqual({ removed: 1 });
+
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "reuse",
+    session: { dropSavedTurns: true },
+    messages: [say("m2", "user", "Task number 2")],
+  });
+  expect(await api.flush(owner, "reuse")).toMatchObject({
+    retained: 1,
+    droppedTurns: 1,
+    flushedSeq: 1,
+  });
+  const saved = await memories();
+  expect(saved).toHaveLength(2);
+  expect(saved.map((m) => m.body)).toEqual([
+    "user: Task number 1",
+    "user: Task number 2",
+  ]);
+
+  // Same-session retry (e.g. re-flushing the same session PK + seq range) matches the existing receipt without duplicating.
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "same.retry",
+    messages: [say("r1", "user", "Same session retry payload")],
+  });
+  expect(await api.flush(owner, "same.retry")).toMatchObject({
+    retained: 1,
+    chunks: 1,
+    flushedSeq: 1,
+  });
+  await db.run(
+    "UPDATE sp_sessions SET flushed_seq=0 WHERE session_id='same.retry'",
+  );
+  expect(await api.flush(owner, "same.retry")).toMatchObject({
+    retained: 0,
+    chunks: 1,
+    flushedSeq: 1,
+  });
+  expect(
+    (await memories()).filter((m) => m.source_ref === "session:same.retry"),
+  ).toHaveLength(1);
+});
+
+test("P1 X1: upgrading a 0001..0007 database applies 0008_sessions_hardening, backfills sp_session_seen and is idempotent", async () => {
+  const db = sqlite(new Database(":memory:"));
+  for (const s of initialSchema) await db.run(s);
+  await db.run(vocabSQL);
+  for (const list of [
+    hardeningSchema,
+    indexSchema,
+    profileSchema,
+    v3Schema,
+    sessionsSchema,
+    efficiencySchema,
+  ])
+    for (const s of list) await db.run(s);
+  for (const name of [
+    "0001_init",
+    "0002_hardening",
+    "0003_indexes",
+    "0004_profile",
+    "0005_v3",
+    "0006_sessions",
+    "0007_efficiency",
+  ])
+    await db.run("INSERT OR IGNORE INTO sp_migrations(name) VALUES(?)", [name]);
+
+  expect(
+    await db.all(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sp_session_seen','sp_session_progress')",
+    ),
+  ).toEqual([]);
+
+  const t0 = Date.UTC(2026, 10, 2, 9);
+  await db.run(
+    "INSERT INTO sp_sessions(scope_key,session_id,is_internal,owner_ref,drop_saved_turns,retention_days,last_seq,flushed_seq,last_activity_at,created_at) VALUES('space','upgrade',0,NULL,1,7,1,0,?,?)",
+    [t0, t0],
+  );
+  const [{ id: sessionPk }] = await db.all<{ id: number }>(
+    "SELECT id FROM sp_sessions WHERE session_id='upgrade'",
+  );
+  await db.run(
+    "INSERT INTO sp_session_turns(session_pk,scope_key,seq,client_msg_id,role,content,created_at,expires_at) VALUES(?,'space',1,'msg-pre','user','Pre-upgrade turn payload',?,?)",
+    [sessionPk, t0, t0 + 7 * DAY],
+  );
+
+  await ensureSchema(db);
+  expect(
+    await db.all<{ name: string }>(
+      "SELECT name FROM sp_migrations WHERE name='0008_sessions_hardening'",
+    ),
+  ).toEqual([{ name: "0008_sessions_hardening" }]);
+  expect(
+    await db.all<{ client_msg_id: string }>(
+      "SELECT client_msg_id FROM sp_session_seen WHERE session_pk=?",
+      [sessionPk],
+    ),
+  ).toEqual([{ client_msg_id: "msg-pre" }]);
+
+  // Re-running 0008 statements is completely idempotent.
+  await db.batch(
+    sessionsHardeningSchema.map((s, i) => stmt("rerun.0008." + i, raw(s))),
+  );
+
+  const d: SpiegelDeps = {
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+    clock: () => t0,
+  };
+  const api = sessions(d);
+  expect(await api.flush(owner, "upgrade")).toMatchObject({
+    retained: 1,
+    droppedTurns: 1,
+    flushedSeq: 1,
+  });
+  expect(
+    await api.append(owner, {
+      scope: "space",
+      sessionId: "upgrade",
+      messages: [say("msg-pre", "user", "Pre-upgrade turn payload")],
+    }),
+  ).toMatchObject({ inserted: 0, skipped: 1 });
+});
+
+test("P2 S1: suspending owner or removing session between reload and retain batch aborts manual, cron and existing-receipt flushes", async () => {
+  const personalUser = member("user:p", ["user:p"]);
+  const otherOwner: Principal = {
+    kind: "owner",
+    ref: "owner:2",
+    scopeKeys: ["user:p", "space"],
+  };
+
+  function interceptBeforeRetain(
+    base: SqlDriver,
+    hook: () => Promise<void>,
+  ): SqlDriver {
+    let sawReload = false,
+      fired = false;
+    return {
+      all: (q, b) => base.all(q, b),
+      run: (q, b) => base.run(q, b),
+      async batch(ss) {
+        if (sawReload && !fired && ss.some((s) => s.name === "memory.insert")) {
+          fired = true;
+          await hook();
+        }
+        const res = await base.batch(ss);
+        if (ss.some((s) => s.name === "session.reload")) sawReload = true;
+        return res;
+      },
+    };
+  }
+
+  // 1a. Manual flush + suspend between reload and retain batch.
+  {
+    const { d, db, api, memories, turns } = await fixture();
+    const spiegel = createSpiegel(d);
+    await api.append(personalUser, {
+      scope: "user:p",
+      sessionId: "s1.manual.suspend",
+      session: { dropSavedTurns: true },
+      messages: [say("m1", "user", "Private note before suspension")],
+    });
+    const intercepted = sessions({
+      ...d,
+      db: interceptBeforeRetain(db, () =>
+        spiegel.protect.principal("user:p", "suspend"),
+      ),
+    });
+    await expect(
+      intercepted.flush(otherOwner, "s1.manual.suspend"),
+    ).rejects.toThrow("FORBIDDEN");
+    expect(await memories()).toEqual([]);
+    expect(await turns()).toBe(1);
+    const [row] = await db.all<{ flushed_seq: number }>(
+      "SELECT flushed_seq FROM sp_sessions WHERE session_id='s1.manual.suspend'",
+    );
+    expect(row.flushed_seq).toBe(0);
+  }
+
+  // 1b. Cron flushDueSessions + suspend between reload and retain batch.
+  {
+    const { d, db, api, clock, memories, turns } = await fixture();
+    const spiegel = createSpiegel(d);
+    await api.append(personalUser, {
+      scope: "user:p",
+      sessionId: "s1.cron.suspend",
+      session: { dropSavedTurns: true },
+      messages: [say("m1", "user", "Private cron note before suspension")],
+    });
+    clock.now += 11 * MIN;
+    const r = await flushDueSessions({
+      ...d,
+      db: interceptBeforeRetain(db, () =>
+        spiegel.protect.principal("user:p", "suspend"),
+      ),
+    });
+    expect(r).toEqual({ sessions: 0, chunks: 0, retained: 0, failed: 1 });
+    expect(await memories()).toEqual([]);
+    expect(await turns()).toBe(1);
+    const [row] = await db.all<{ flushed_seq: number }>(
+      "SELECT flushed_seq FROM sp_sessions WHERE session_id='s1.cron.suspend'",
+    );
+    expect(row.flushed_seq).toBe(0);
+  }
+
+  // 2a. Manual flush + session.remove between reload and retain batch.
+  {
+    const { d, db, api, memories, turns } = await fixture();
+    await api.append(personalUser, {
+      scope: "user:p",
+      sessionId: "s1.manual.remove",
+      session: { dropSavedTurns: true },
+      messages: [say("m1", "user", "Note before session delete")],
+    });
+    const intercepted = sessions({
+      ...d,
+      db: interceptBeforeRetain(db, async () => {
+        await api.remove(otherOwner, "s1.manual.remove");
+      }),
+    });
+    await expect(
+      intercepted.flush(otherOwner, "s1.manual.remove"),
+    ).rejects.toThrow("FORBIDDEN");
+    expect(await memories()).toEqual([]);
+    expect(await turns()).toBe(0);
+  }
+
+  // 2b. Cron flushDueSessions + session.remove between reload and retain batch.
+  {
+    const { d, db, api, clock, memories } = await fixture();
+    await api.append(personalUser, {
+      scope: "user:p",
+      sessionId: "s1.cron.remove",
+      session: { dropSavedTurns: true },
+      messages: [say("m1", "user", "Cron note before session delete")],
+    });
+    clock.now += 11 * MIN;
+    const r = await flushDueSessions({
+      ...d,
+      db: interceptBeforeRetain(db, async () => {
+        await api.remove(otherOwner, "s1.cron.remove");
+      }),
+    });
+    expect(r).toEqual({ sessions: 0, chunks: 0, retained: 0, failed: 1 });
+    expect(await memories()).toEqual([]);
+  }
+
+  // 3. Existing-receipt retry + suspend between reload and retain batch must not advance flushed_seq or drop turns.
+  {
+    const { d, db, api, memories, turns } = await fixture();
+    const spiegel = createSpiegel(d);
+    await api.append(personalUser, {
+      scope: "user:p",
+      sessionId: "s1.existing.receipt",
+      messages: [say("m1", "user", "Pre-existing receipt turn")],
+    });
+    expect(await api.flush(otherOwner, "s1.existing.receipt")).toMatchObject({
+      retained: 1,
+      flushedSeq: 1,
+    });
+    await db.run(
+      "UPDATE sp_sessions SET flushed_seq=0,drop_saved_turns=1 WHERE session_id='s1.existing.receipt'",
+    );
+    const intercepted = sessions({
+      ...d,
+      db: interceptBeforeRetain(db, () =>
+        spiegel.protect.principal("user:p", "suspend"),
+      ),
+    });
+    await expect(
+      intercepted.flush(otherOwner, "s1.existing.receipt"),
+    ).rejects.toThrow("FORBIDDEN");
+    expect(await memories()).toHaveLength(1);
+    expect(await turns()).toBe(1);
+    const [row] = await db.all<{ flushed_seq: number }>(
+      "SELECT flushed_seq FROM sp_sessions WHERE session_id='s1.existing.receipt'",
+    );
+    expect(row.flushed_seq).toBe(0);
+  }
+});
+
+test("P2 S4: mid-batch failure on session.flushed rolls back memory insert atomically so retry with appended turn writes one combined memory", async () => {
+  const { d, db, api, memories, turns } = await fixture();
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "atomic.s4",
+    session: { dropSavedTurns: true },
+    messages: [say("t1", "user", "First short turn")],
+  });
+
+  let injected = false;
+  const failingDb: SqlDriver = {
+    all: (q, b) => db.all(q, b),
+    run: (q, b) => db.run(q, b),
+    batch(ss) {
+      if (!injected && ss.some((s) => s.name === "session.flushed")) {
+        injected = true;
+        return db.batch(
+          ss.map((s) =>
+            s.name === "session.flushed"
+              ? {
+                  name: s.name,
+                  sql: "SELECT spiegel_injected_flush_error()",
+                  binds: [],
+                }
+              : s,
+          ),
+        );
+      }
+      return db.batch(ss);
+    },
+  };
+  await expect(
+    sessions({ ...d, db: failingDb }).flush(owner, "atomic.s4"),
+  ).rejects.toThrow();
+  expect(injected).toBe(true);
+  // Atomic rollback leaves zero orphan memory, flushed_seq=0, and turn 1 intact.
+  expect(await memories()).toEqual([]);
+  expect(await turns()).toBe(1);
+  expect((await api.get(owner, "atomic.s4"))!.session.flushedSeq).toBe(0);
+
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "atomic.s4",
+    messages: [say("t2", "user", "Second short turn")],
+  });
+  expect(await api.flush(owner, "atomic.s4")).toMatchObject({
+    retained: 1,
+    droppedTurns: 2,
+    flushedSeq: 2,
+  });
+  const saved = await memories();
+  expect(saved).toHaveLength(1);
+  expect(saved[0].body).toBe("user: First short turn\nuser: Second short turn");
+});
+
+test("P2 T1: sessions.search enforces 1024-character query limit for multibyte text", async () => {
+  const { api } = await fixture();
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "jp.query",
+    messages: [say("j1", "user", "ああああ")],
+  });
+  for (const len of [341, 342, 1024])
+    await expect(
+      api.search(owner, { query: "あ".repeat(len) }),
+    ).resolves.toMatchObject({ totalReturned: expect.any(Number) });
+  await expect(api.search(owner, { query: "あ".repeat(1025) })).rejects.toThrow(
+    "INVALID_INPUT",
+  );
 });
