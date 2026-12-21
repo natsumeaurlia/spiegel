@@ -674,6 +674,7 @@ test("new statements reach memories and edges through indexes", async () => {
   const { db } = await base();
   const names = [
     "fact.done",
+    "fact.existing",
     "fact.insert",
     "fact.sources",
     "fact.pin",

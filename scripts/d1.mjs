@@ -255,12 +255,11 @@ try {
       if (isConstantFalse(sql)) return true;
       return false;
     };
+    const input = JSON.parse(readFileSync(process.argv[2], "utf8"));
     const checked = new Set(),
       logged = new Set();
     let totalShapes = 0;
-    for (const [sql, { name }] of JSON.parse(
-      readFileSync(process.argv[2], "utf8"),
-    )) {
+    for (const [sql, { name }] of input) {
       totalShapes++;
       const binds = Array(sql.split("?").length - 1).fill(null);
       const real = await db.all("EXPLAIN QUERY PLAN " + sql, binds);
@@ -293,6 +292,11 @@ try {
       }
     }
     assert.equal(checked.size, Object.keys(watched).length);
+    assert.equal(totalShapes, input.length);
+    assert(
+      totalShapes >= 500,
+      "expected full statement registry, got " + totalShapes,
+    );
     console.log("checked_shapes", totalShapes);
   }
   try {

@@ -513,27 +513,35 @@ export function jobs(d: SpiegelDeps): JobsApi {
               if (key) open.set(key, groups.get(x)!);
             }
           }
-          let calls = 0;
+          let calls = 0,
+            deferred = false;
           for (const x of pending) {
             if (now(qd) >= end || remaining() <= 8) break;
             if (joined.has(x)) continue;
             const batch = groups.get(x) ?? [x],
               items = batch.flatMap((y) => target(y) ?? []);
-            if ((x.task === "extract_facts" || items[0]) && remaining() < 10)
+            if (x.task === "extract_facts") {
+              const needsModel = items.some((m) =>
+                shouldExtractFacts(m.body, m.title, rowContextHeader(m)),
+              );
+              if (needsModel && calls >= rt.extractLimit) continue;
+              if (remaining() < 12) break;
+              if (needsModel) calls++;
+            } else if (items[0] && remaining() < 10) {
               break;
+            }
             const guard = (y: Pending) =>
               sql`id=${y.id} AND generation=${y.generation}`;
             try {
               if (x.task === "extract_facts") {
-                if (
-                  items.some((m) =>
-                    shouldExtractFacts(m.body, m.title, rowContextHeader(m)),
-                  )
-                ) {
-                  if (calls >= rt.extractLimit) continue;
-                  calls++;
+                const r = await extractAtomicFactsBatch(qd, items, s, {
+                  remaining,
+                  minRemaining: 5,
+                });
+                if (r.deferred) {
+                  deferred = true;
+                  break;
                 }
-                const r = await extractAtomicFactsBatch(qd, items, s);
                 // A spent day budget waits for the next UTC day without using up an attempt.
                 if (r.budget) {
                   await qd.db.batch(
@@ -588,6 +596,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
           if (
             rt.nightlyInCron &&
             done === 0 &&
+            !deferred &&
             end - now(qd) > 2000 &&
             remaining() >= 12
           )

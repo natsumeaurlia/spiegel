@@ -1,5 +1,11 @@
-import type { SpiegelDeps, Settings, SqlFragment, MemoryKind } from "./types";
-import { sql, raw, stmt, read, hash, bounded, check, day, ms } from "./driver";
+import type {
+  SpiegelDeps,
+  Settings,
+  SqlFragment,
+  MemoryKind,
+  Statement,
+} from "./types";
+import { sql, raw, stmt, hash, bounded, check, day, ms } from "./driver";
 import { type Row, boundary, quote, safeTerms, scrub } from "./policy";
 import { now, indexStatements, enqueue } from "./store";
 import { reserve } from "./settings";
@@ -129,6 +135,11 @@ export function shouldExtractFacts(
     hasContext
   );
 }
+const extractedStmt = (m: Row, markTime: number) =>
+  stmt(
+    "fact.extracted",
+    sql`INSERT INTO sp_memory_state(memory_id,extracted_version) SELECT id,version FROM sp_memories WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} AND status='approved' AND privacy_state IN ('clean','redacted') AND lifecycle='current' AND (valid_until IS NULL OR valid_until>${markTime}) AND (expires_at IS NULL OR expires_at>${markTime}) AND NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=sp_memories.owner_ref AND sp.state='suspended') ON CONFLICT(memory_id) DO UPDATE SET extracted_version=excluded.extracted_version`,
+  );
 export const extractAtomicFacts = (d: SpiegelDeps, m: Row, s: Settings) =>
   extractAtomicFactsBatch(d, [m], s);
 /**
@@ -139,18 +150,22 @@ export async function extractAtomicFactsBatch(
   d: SpiegelDeps,
   items: Row[],
   s: Settings,
+  opts?: { remaining?: () => number; minRemaining?: number },
 ): Promise<{
   created: number;
   skipped_held: number;
   degraded: boolean;
   /** The background budget of the day is spent. */
   budget?: true;
+  /** D1 call budget for this tick is nearly spent; retry later without marking extracted. */
+  deferred?: true;
 }> {
   const out: {
     created: number;
     skipped_held: number;
     degraded: boolean;
     budget?: true;
+    deferred?: true;
   } = { created: 0, skipped_held: 0, degraded: false };
   if (!d.generator || !s.enabled || !s.ai_enabled || !s.consent_at) return out;
   const startTime = now(d);
@@ -165,30 +180,46 @@ export async function extractAtomicFactsBatch(
       ["clean", "redacted"].includes(m.privacy_state),
   );
   if (!open.length) return out;
-  const done = new Set(
-    (
-      await read<{ id: number }>(
-        d.db,
-        stmt(
-          "fact.done",
-          sql`SELECT x.memory_id id FROM json_each(${JSON.stringify(open.map((m) => [m.id, m.version]))}) j CROSS JOIN sp_memory_state x ON x.memory_id=j.value->>0 WHERE x.extracted_version>=j.value->>1`,
-        ),
-      )
-    ).map((x) => x.id),
-  );
-  const todo = open.filter((x) => !done.has(x.id));
-  if (!todo.length) return out;
-  // Partition items by full audience key so different visibility sets never share a single LLM prompt.
-  const visMap = new Map<number, string>();
-  if (todo.length > 1) {
-    for (const r of await read<{ id: number; keys: string }>(
-      d.db,
+  const reserveCalls = opts?.minRemaining ?? 5;
+  if (opts?.remaining && opts.remaining() < reserveCalls + 1) {
+    out.deferred = true;
+    return out;
+  }
+  const openPairs = JSON.stringify(open.map((m) => [m.id, m.version]));
+  const preStmts: Statement[] = [
+    stmt(
+      "fact.done",
+      sql`SELECT x.memory_id id FROM json_each(${openPairs}) j CROSS JOIN sp_memory_state x ON x.memory_id=j.value->>0 WHERE x.extracted_version>=j.value->>1`,
+    ),
+    stmt(
+      "fact.existing",
+      sql`SELECT m.source_fingerprint fp FROM json_each(${openPairs}) j CROSS JOIN sp_edges e ON e.dst_id=j.value->>0 AND e.state='accepted' AND e.relation='derived_from' CROSS JOIN sp_memories m ON m.id=e.src_id WHERE e.dst_version=j.value->>1 AND m.source_fingerprint IS NOT NULL`,
+    ),
+  ];
+  if (open.length > 1) {
+    preStmts.push(
       stmt(
         "fact.visibility",
-        sql`SELECT j.value id,(SELECT json_group_array(DISTINCT s.visibility_key ORDER BY s.visibility_key) FROM sp_memory_sources s WHERE s.memory_id=j.value AND s.visibility_key IS NOT NULL) keys FROM json_each(${JSON.stringify(todo.map((m) => m.id))}) j`,
+        sql`SELECT j.value id,(SELECT json_group_array(DISTINCT s.visibility_key ORDER BY s.visibility_key) FROM sp_memory_sources s WHERE s.memory_id=j.value AND s.visibility_key IS NOT NULL) keys FROM json_each(${JSON.stringify(open.map((m) => m.id))}) j`,
       ),
-    ))
+    );
+  }
+  const pre = await d.db.batch(preStmts);
+  const done = new Set((pre[0].rows as { id: number }[]).map((x) => x.id));
+  const todo = open.filter((x) => !done.has(x.id));
+  if (!todo.length) return out;
+  const existingFp = new Set(
+    (pre[1].rows as { fp: string }[]).map((x) => x.fp),
+  );
+  // Partition items by full audience key so different visibility sets never share a single LLM prompt.
+  const visMap = new Map<number, string>();
+  if (pre[2]) {
+    for (const r of pre[2].rows as { id: number; keys: string }[])
       visMap.set(r.id, r.keys);
+  }
+  if (opts?.remaining && opts.remaining() < reserveCalls + 1) {
+    out.deferred = true;
+    return out;
   }
   const terms = await safeTerms(d.privacy),
     marked: Row[] = [],
@@ -228,9 +259,14 @@ export async function extractAtomicFactsBatch(
     byAudience.set(audience, group);
   }
   const max = bounded(s.config.extract?.maxFacts, 12, 24),
-    maxPack = s.config.runtime?.preset === "free" ? 2 : 4;
+    maxPack = s.config.runtime?.preset === "free" ? 2 : 4,
+    FACT_BATCH = 4;
   for (const group of byAudience.values()) {
     for (let offset = 0; offset < group.length; offset += maxPack) {
+      if (opts?.remaining && opts.remaining() < reserveCalls + 4) {
+        out.deferred = true;
+        break;
+      }
       const chunks = group.slice(offset, offset + maxPack),
         many = chunks.length > 1;
       const input = many
@@ -262,6 +298,7 @@ export async function extractAtomicFactsBatch(
         continue;
       }
       const counts = chunks.map(() => 0);
+      const factWrites: { insertStmt: Statement; rest: Statement[] }[] = [];
       for (const f of facts) {
         const at = many ? f?.chunk_index : 0;
         if (!Number.isInteger(at) || at! < 0 || at! >= chunks.length) continue;
@@ -311,76 +348,101 @@ export async function extractAtomicFactsBatch(
           ? "proposed"
           : "approved";
         const fp = await hash(
-            "fact:" +
-              m.id +
-              ":v" +
-              m.version +
-              ":g" +
-              m.scope_generation +
-              ":" +
-              idx,
-          ),
-          marker = crypto.randomUUID(),
+          "fact:" +
+            m.id +
+            ":v" +
+            m.version +
+            ":g" +
+            m.scope_generation +
+            ":" +
+            idx,
+        );
+        if (existingFp.has(fp)) continue;
+        const marker = crypto.randomUUID(),
           time = now(d),
           fresh = sql`m.source_fingerprint=${fp} AND m.sync_error=${marker}`,
           names = Object.keys(fields);
-        const results = await d.db.batch([
-          put(
+        factWrites.push({
+          insertStmt: put(
             "fact.insert",
             sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,lifecycle,mentioned_at,valid_from,valid_until,expires_at,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(names.join(","))})
  SELECT ${marker},p.scope_key,p.is_internal,p.owner_ref,'ai',${status === "approved" ? m.authority : "candidate"},${status},${await hash(JSON.stringify([fields, kept]))},${fp},p.source_ref,p.source_seq,p.lifecycle,p.mentioned_at,p.valid_from,p.valid_until,p.expires_at,'system',${status === "approved" ? m.approved_by : null},${status === "approved" ? time : null},${time},${time},${raw(names.map(() => "?").join(","), ...Object.values(fields))}
  FROM sp_memories p WHERE p.id=${m.id} AND p.version=${m.version} AND p.scope_generation=${m.scope_generation} AND p.status='approved' AND p.privacy_state IN ('clean','redacted') AND p.lifecycle='current' AND (p.valid_until IS NULL OR p.valid_until>${time}) AND (p.expires_at IS NULL OR p.expires_at>${time}) AND NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=p.owner_ref AND sp.state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id`,
           ),
-          put(
-            "fact.revision",
-            sql`INSERT INTO sp_memory_revisions(memory_id,version,title,body,canonical_name,aliases,tags_json,kind,lifecycle,occurred_start,occurred_end,mentioned_at,valid_from,valid_until,content_hash,privacy_state,edited_by,created_at)
+          rest: [
+            put(
+              "fact.revision",
+              sql`INSERT INTO sp_memory_revisions(memory_id,version,title,body,canonical_name,aliases,tags_json,kind,lifecycle,occurred_start,occurred_end,mentioned_at,valid_from,valid_until,content_hash,privacy_state,edited_by,created_at)
  SELECT id,version,title,body,canonical_name,aliases,${JSON.stringify(kept)},kind,lifecycle,occurred_start,occurred_end,mentioned_at,valid_from,valid_until,content_hash,privacy_state,'system',updated_at FROM sp_memories m WHERE ${fresh}`,
-          ),
-          put(
-            "fact.sources",
-            sql`INSERT OR IGNORE INTO sp_memory_sources(memory_id,source_type,source_ref,source_version,visibility_key,cited) SELECT m.id,s.source_type,s.source_ref,s.source_version,s.visibility_key,s.cited FROM sp_memories m CROSS JOIN sp_memory_sources s ON s.memory_id=${m.id} WHERE ${fresh} UNION ALL SELECT m.id,'memory','m'||${m.id},${String(m.version)},NULL,1 FROM sp_memories m WHERE ${fresh}`,
-          ),
-          put(
-            "fact.pin",
-            sql`INSERT INTO sp_digest_members(digest_id,memory_id,memory_version) SELECT m.id,${m.id},${m.version} FROM sp_memories m WHERE ${fresh}`,
-          ),
-          put(
-            "fact.edge",
-            sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state) SELECT m.id,${m.id},m.version,${m.version},'derived_from','ai','accepted' FROM sp_memories m WHERE ${fresh}`,
-          ),
-          ...(status === "approved"
-            ? [
-                ...indexStatements(
-                  d,
-                  terms,
-                  fresh,
-                  { ...fields, lifecycle: m.lifecycle },
-                  kept,
-                ),
-                enqueue(fresh),
-              ]
-            : []),
-          put(
-            "fact.finish",
-            sql`UPDATE sp_memories AS m SET sync_error=NULL WHERE ${fresh}`,
-          ),
-        ]);
-        out.created += results[0].rows.length;
+            ),
+            put(
+              "fact.sources",
+              sql`INSERT OR IGNORE INTO sp_memory_sources(memory_id,source_type,source_ref,source_version,visibility_key,cited) SELECT m.id,s.source_type,s.source_ref,s.source_version,s.visibility_key,s.cited FROM sp_memories m CROSS JOIN sp_memory_sources s ON s.memory_id=${m.id} WHERE ${fresh} UNION ALL SELECT m.id,'memory','m'||${m.id},${String(m.version)},NULL,1 FROM sp_memories m WHERE ${fresh}`,
+            ),
+            put(
+              "fact.pin",
+              sql`INSERT INTO sp_digest_members(digest_id,memory_id,memory_version) SELECT m.id,${m.id},${m.version} FROM sp_memories m WHERE ${fresh}`,
+            ),
+            put(
+              "fact.edge",
+              sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state) SELECT m.id,${m.id},m.version,${m.version},'derived_from','ai','accepted' FROM sp_memories m WHERE ${fresh}`,
+            ),
+            ...(status === "approved"
+              ? [
+                  ...indexStatements(
+                    d,
+                    terms,
+                    fresh,
+                    { ...fields, lifecycle: m.lifecycle },
+                    kept,
+                  ),
+                  enqueue(fresh),
+                ]
+              : []),
+            put(
+              "fact.finish",
+              sql`UPDATE sp_memories AS m SET sync_error=NULL WHERE ${fresh}`,
+            ),
+          ],
+        });
       }
-      marked.push(...chunks.map((c) => c.m));
+      if (!factWrites.length) {
+        marked.push(...chunks.map((c) => c.m));
+        continue;
+      }
+      for (let i = 0; i < factWrites.length; i += FACT_BATCH) {
+        if (opts?.remaining && opts.remaining() < reserveCalls + 1) {
+          out.deferred = true;
+          break;
+        }
+        const slice = factWrites.slice(i, i + FACT_BATCH);
+        const isLast = i + FACT_BATCH >= factWrites.length;
+        const batchStmts: Statement[] = [];
+        const insertOffsets: number[] = [];
+        for (const fw of slice) {
+          insertOffsets.push(batchStmts.length);
+          batchStmts.push(fw.insertStmt, ...fw.rest);
+        }
+        if (isLast) {
+          const markTime = now(d);
+          for (const c of chunks) batchStmts.push(extractedStmt(c.m, markTime));
+        }
+        const results = await d.db.batch(batchStmts);
+        for (const off of insertOffsets) {
+          out.created += results[off].rows.length;
+        }
+      }
+      if (out.deferred) break;
     }
-    if (out.budget) break;
+    if (out.budget || out.deferred) break;
   }
-  if (marked.length) {
-    const markTime = now(d);
-    await d.db.batch(
-      marked.map((m) =>
-        stmt(
-          "fact.extracted",
-          sql`INSERT INTO sp_memory_state(memory_id,extracted_version) SELECT id,version FROM sp_memories WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} AND status='approved' AND privacy_state IN ('clean','redacted') AND lifecycle='current' AND (valid_until IS NULL OR valid_until>${markTime}) AND (expires_at IS NULL OR expires_at>${markTime}) AND NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=sp_memories.owner_ref AND sp.state='suspended') ON CONFLICT(memory_id) DO UPDATE SET extracted_version=excluded.extracted_version`,
-        ),
-      ),
-    );
+  if (marked.length && !out.deferred) {
+    if (opts?.remaining && opts.remaining() < reserveCalls + 1) {
+      out.deferred = true;
+    } else {
+      const markTime = now(d);
+      await d.db.batch(marked.map((m) => extractedStmt(m, markTime)));
+    }
   }
   return out;
 }
