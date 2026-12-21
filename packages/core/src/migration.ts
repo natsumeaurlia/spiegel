@@ -165,3 +165,9 @@ export const sessionsReviewSchema = [
 export const sessionWindowSchema = [
   "CREATE TABLE IF NOT EXISTS sp_session_window (\n  session_pk INTEGER PRIMARY KEY REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  page_upto INTEGER NOT NULL\n);",
 ];
+// Generated from migrations/0011_session_boundaries.sql.
+export const sessionBoundariesSchema = [
+  "CREATE TABLE IF NOT EXISTS sp_session_boundaries (\n  session_pk INTEGER NOT NULL REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  upto_seq INTEGER NOT NULL,\n  PRIMARY KEY (session_pk, upto_seq)\n);",
+  "INSERT OR IGNORE INTO sp_session_boundaries (session_pk, upto_seq)\n  SELECT sp_session_window.session_pk, sp_session_window.page_upto\n  FROM sp_session_window\n  INNER JOIN sp_sessions s ON s.id = sp_session_window.session_pk\n  WHERE sp_session_window.page_upto > s.flushed_seq\n    AND sp_session_window.page_upto <= s.last_seq;",
+  "DELETE FROM sp_session_window;",
+];

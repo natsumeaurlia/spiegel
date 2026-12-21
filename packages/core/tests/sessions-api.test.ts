@@ -13,9 +13,12 @@ import {
   sessionsSchema,
   efficiencySchema,
   sessionsHardeningSchema,
+  sessionsReviewSchema,
+  sessionWindowSchema,
+  sessionBoundariesSchema,
 } from "../src/migration";
 import { defaultPrivacy, keysetPolicy } from "../src/policy";
-import { raw, registry, stmt } from "../src/driver";
+import { and, raw, registry, stmt } from "../src/driver";
 import { splitSession } from "../src/sessions";
 import { redactSourceRef } from "../src/redact";
 import {
@@ -1401,6 +1404,16 @@ test("P1 X1: upgrading a 0001..0007 database applies 0008_sessions_hardening, ba
     ),
   ).toEqual([{ name: "sp_session_window" }]);
   expect(
+    await db.all<{ name: string }>(
+      "SELECT name FROM sp_migrations WHERE name='0011_session_boundaries'",
+    ),
+  ).toEqual([{ name: "0011_session_boundaries" }]);
+  expect(
+    await db.all<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='sp_session_boundaries'",
+    ),
+  ).toEqual([{ name: "sp_session_boundaries" }]);
+  expect(
     await db.all<{ client_msg_id: string }>(
       "SELECT client_msg_id FROM sp_session_seen WHERE session_pk=?",
       [sessionPk],
@@ -1864,14 +1877,14 @@ test("Round 4 AA3: manual flush with status proposed at maxChunks=16 keeps turn 
     messages: [say("t18", "user", `${chunkText} #17`)],
   });
   clock.now += 11 * MIN;
-  // Pass 1 completes the pinned page (turn 17) and clears sp_session_window; pass 2 flushes turn 18 as approved.
+  // Pass 1 completes the pinned page (turn 17) and clears sp_session_boundaries; pass 2 flushes turn 18 as approved.
   await flushDueSessions(d, { idleMs: 600_000 });
   const afterPage = (await memories()).filter(
     (m) => m.source_ref === "session:aa3.manual17",
   );
   expect(afterPage).toHaveLength(17);
   expect(afterPage.every((m) => m.status === "proposed")).toBe(true);
-  expect(await db.all("SELECT * FROM sp_session_window")).toEqual([]);
+  expect(await db.all("SELECT * FROM sp_session_boundaries")).toEqual([]);
   await flushDueSessions(d, { idleMs: 600_000 });
   const rows = (await memories()).filter(
     (m) => m.source_ref === "session:aa3.manual17",
@@ -3044,10 +3057,10 @@ test("Round 8 A: sp_session_window preserves chunk boundaries across Free-tier q
   const afterTick1 = (await api.get(owner, "r8.split"))!.session.flushedSeq;
   expect(afterTick1).toBeLessThan(502);
   expect(
-    await db.all<{ page_upto: number }>(
-      "SELECT page_upto FROM sp_session_window WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r8.split')",
+    await db.all<{ upto_seq: number }>(
+      "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r8.split') ORDER BY upto_seq",
     ),
-  ).toEqual([{ page_upto: 501 }]);
+  ).toEqual([{ upto_seq: 501 }, { upto_seq: 502 }]);
   await sessions({ ...freeDeps, scope: botPolicy }).flush(bot, "r8.split", {
     status: "proposed",
   });
@@ -3071,7 +3084,7 @@ test("Round 8 A: sp_session_window preserves chunk boundaries across Free-tier q
     preChunks.map(([seq, , body]): [number, string] => [seq, body]),
   );
   expect(saved502.every((r) => r.status === "proposed")).toBe(true);
-  expect(await db.all("SELECT * FROM sp_session_window")).toEqual([]);
+  expect(await db.all("SELECT * FROM sp_session_boundaries")).toEqual([]);
   expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
 
   // 501 short turns (no long turn) with initial maxChunks=1 also keeps exact pre-check parity.
@@ -3118,10 +3131,10 @@ test("Round 8 A: sp_session_window preserves chunk boundaries across Free-tier q
   }).flush(bot, "r8.short501", { status: "proposed", maxChunks: 1 });
   shortDone = true;
   expect(
-    await db.all<{ page_upto: number }>(
-      "SELECT page_upto FROM sp_session_window WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r8.short501')",
+    await db.all<{ upto_seq: number }>(
+      "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r8.short501') ORDER BY upto_seq",
     ),
-  ).toEqual([{ page_upto: 500 }]);
+  ).toEqual([{ upto_seq: 500 }, { upto_seq: 501 }]);
   const shortQueue = createSpiegel({
     ...freeDeps,
     scope: {
@@ -3160,7 +3173,7 @@ test("Round 8 A: sp_session_window preserves chunk boundaries across Free-tier q
     preShort.map(([seq, , body]): [number, string] => [seq, body]),
   );
   expect(savedShort.every((r) => r.status === "proposed")).toBe(true);
-  expect(await db.all("SELECT * FROM sp_session_window")).toEqual([]);
+  expect(await db.all("SELECT * FROM sp_session_boundaries")).toEqual([]);
   expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
 });
 
@@ -3365,4 +3378,439 @@ test("Round 8 D: rejected forced-scope append leaves no sp_sessions row so owner
   });
   expect(ok.scope).toBe("team");
   expect(ok.inserted).toBe(1);
+});
+
+test("Round 9 (1): partial long-turn flush records sp_session_boundaries after progress_set for fixed and scan chunking", async () => {
+  for (const [sid, chunking, longLen, checkRetry] of [
+    ["r9.p.fixed.cron", "fixed", 2600, false],
+    ["r9.p.fixed.retry", "fixed", 2600, true],
+    ["r9.p.scan.cron", "scan", 4700, false],
+    ["r9.p.scan.retry", "scan", 4700, true],
+  ] as const) {
+    const { d, db, clock, api } = await fixture();
+    const base = keysetPolicy();
+    const freeDeps: SpiegelDeps = { ...d, config: freePreset() };
+    const freeSpiegel = createSpiegel(freeDeps);
+    await freeSpiegel.admin.updateSettings(owner, {
+      auto_approve_agent_writes: true,
+    });
+    const bot: Principal = {
+      kind: "agent",
+      ref: "agent:partial-bot",
+      scopeKeys: ["space"],
+      grants: ["read", "write"],
+    };
+    await api.append(owner, {
+      scope: "space",
+      sessionId: sid,
+      session: { chunking },
+      messages: [
+        say("p1", "user", "x".repeat(longLen)),
+        say("p2", "user", "Special note"),
+      ],
+    });
+    const noCombine = {
+      ...base,
+      async writable(
+        p: Principal,
+        k: string,
+        input: Parameters<typeof base.writable>[2],
+      ) {
+        if (
+          p.ref === bot.ref &&
+          input.body.includes("Special note") &&
+          input.body !== "user: Special note"
+        )
+          return { allowed: false, status: "proposed" as const };
+        return base.writable(p, k, input);
+      },
+    };
+    await sessions({ ...freeDeps, scope: noCombine }).flush(bot, sid, {
+      status: "proposed",
+      maxChunks: 1,
+    });
+    expect(
+      await db.all<{ turn_seq: number; chunk_index: number }>(
+        "SELECT turn_seq,chunk_index FROM sp_session_progress WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id=?)",
+        [sid],
+      ),
+    ).toEqual([{ turn_seq: 1, chunk_index: 1 }]);
+    expect(
+      await db.all<{ upto_seq: number }>(
+        "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id=?) ORDER BY upto_seq",
+        [sid],
+      ),
+    ).toEqual([{ upto_seq: 2 }]);
+
+    await api.append(owner, {
+      scope: "space",
+      sessionId: sid,
+      messages: [say("p3", "user", "Later entry")],
+    });
+    if (checkRetry) {
+      await sessions({ ...freeDeps, scope: noCombine }).flush(bot, sid, {
+        status: "proposed",
+        maxChunks: 1,
+      });
+    }
+
+    clock.now += 11 * MIN;
+    for (let i = 0; i < 6; i++) {
+      if ((await api.get(owner, sid))!.session.flushedSeq >= 3) break;
+      await freeSpiegel.jobs.queue();
+    }
+    const saved = await db.all<{
+      source_seq: number;
+      body: string;
+      status: string;
+    }>(
+      "SELECT source_seq,body,status FROM sp_memories WHERE source_ref=? ORDER BY source_seq",
+      ["session:" + sid],
+    );
+    expect(saved.at(-2)).toMatchObject({
+      body: "user: Special note",
+      status: "proposed",
+    });
+    expect(saved.at(-1)).toMatchObject({
+      body: "user: Later entry",
+      status: checkRetry ? "proposed" : "approved",
+    });
+    expect(await db.all("SELECT * FROM sp_session_boundaries")).toEqual([]);
+    expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+  }
+});
+
+test("Round 9 (2): review ceiling prevents later appends from merging into inspected Special note tail", async () => {
+  // Case A (maxChunks:1 cron/retry) & Case B (maxChunks:100 cron) on 500 'a' + 501 'Special note'
+  for (const [sid, maxChunks, checkRetry] of [
+    ["r9.tail.1.cron", 1, false],
+    ["r9.tail.1.retry", 1, true],
+    ["r9.tail.100", 100, false],
+  ] as const) {
+    const { d, db, clock, api } = await fixture();
+    const base = keysetPolicy();
+    const freeDeps: SpiegelDeps = { ...d, config: freePreset() };
+    const freeSpiegel = createSpiegel(freeDeps);
+    await freeSpiegel.admin.updateSettings(owner, {
+      auto_approve_agent_writes: true,
+    });
+    const bot: Principal = {
+      kind: "agent",
+      ref: "agent:tail-bot",
+      scopeKeys: ["space"],
+      grants: ["read", "write"],
+    };
+    const msgs = [
+      ...Array.from({ length: 500 }, (_, i) => say(`a${i + 1}`, "user", "a")),
+      say("t501", "user", "Special note"),
+    ];
+    for (let i = 0; i < msgs.length; i += 100) {
+      await api.append(owner, {
+        scope: "space",
+        sessionId: sid,
+        messages: msgs.slice(i, i + 100),
+      });
+    }
+    const noCombine = {
+      ...base,
+      async writable(
+        p: Principal,
+        k: string,
+        input: Parameters<typeof base.writable>[2],
+      ) {
+        if (
+          p.ref === bot.ref &&
+          input.body.includes("Special note") &&
+          input.body !== "user: Special note"
+        )
+          return { allowed: false, status: "proposed" as const };
+        return base.writable(p, k, input);
+      },
+    };
+    await sessions({ ...freeDeps, scope: noCombine }).flush(bot, sid, {
+      status: "proposed",
+      maxChunks,
+    });
+    const expectedBounds =
+      maxChunks === 1
+        ? [{ upto_seq: 500 }, { upto_seq: 501 }]
+        : [{ upto_seq: 501 }];
+    expect(
+      await db.all<{ upto_seq: number }>(
+        "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id=?) ORDER BY upto_seq",
+        [sid],
+      ),
+    ).toEqual(expectedBounds);
+
+    await api.append(owner, {
+      scope: "space",
+      sessionId: sid,
+      messages: [say("t502", "user", "Later entry")],
+    });
+    if (checkRetry) {
+      await sessions({ ...freeDeps, scope: noCombine }).flush(bot, sid, {
+        status: "proposed",
+        maxChunks: 1,
+      });
+    }
+    clock.now += 11 * MIN;
+    for (let i = 0; i < 6; i++) {
+      if ((await api.get(owner, sid))!.session.flushedSeq >= 502) break;
+      await freeSpiegel.jobs.queue();
+    }
+    const saved = await db.all<{
+      source_seq: number;
+      body: string;
+      status: string;
+    }>(
+      "SELECT source_seq,body,status FROM sp_memories WHERE source_ref=? ORDER BY source_seq",
+      ["session:" + sid],
+    );
+    expect(saved.at(-2)).toMatchObject({
+      body: "user: Special note",
+      status: "proposed",
+    });
+    expect(saved.at(-1)).toMatchObject({
+      body: "user: Later entry",
+      status: checkRetry ? "proposed" : "approved",
+    });
+    expect(await db.all("SELECT * FROM sp_session_boundaries")).toEqual([]);
+    expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+  }
+
+  // Case C: single turn with d1Budget=8 writes mark + boundary (0 saved), later turn 2 stays separate & approved.
+  const { d, db, clock, api } = await fixture();
+  const freeDeps: SpiegelDeps = { ...d, config: freePreset() };
+  const freeSpiegel = createSpiegel(freeDeps);
+  await freeSpiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "r9.tail.b8",
+    messages: [say("m1", "user", "Special note")],
+  });
+  const markOnly = await api.flush(owner, "r9.tail.b8", {
+    status: "proposed",
+    d1Budget: 8,
+  });
+  expect(markOnly.retained).toBe(0);
+  expect(
+    await db.all<{ upto_seq: number }>(
+      "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r9.tail.b8')",
+    ),
+  ).toEqual([{ upto_seq: 1 }]);
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "r9.tail.b8",
+    messages: [say("m2", "user", "Later entry")],
+  });
+  clock.now += 11 * MIN;
+  await freeSpiegel.jobs.queue();
+  await freeSpiegel.jobs.queue();
+  const savedB8 = await db.all<{
+    source_seq: number;
+    body: string;
+    status: string;
+  }>(
+    "SELECT source_seq,body,status FROM sp_memories WHERE source_ref='session:r9.tail.b8' ORDER BY source_seq",
+  );
+  expect(savedB8.map((r) => [r.body, r.status])).toEqual([
+    ["user: Special note", "proposed"],
+    ["user: Later entry", "approved"],
+  ]);
+  expect(await db.all("SELECT * FROM sp_session_boundaries")).toEqual([]);
+  expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+});
+
+test("Round 9 (3): readable policy referencing <alias>.id works for new/existing appends and cleans up denied creates", async () => {
+  const { d, db, api } = await fixture();
+  const base = keysetPolicy();
+  await db.run("CREATE TABLE host_hidden (record_id INTEGER PRIMARY KEY)");
+  const beforeRegistry = new Set(registry.keys());
+  try {
+    const idPolicy = {
+      ...base,
+      readable(p: Principal, alias: string) {
+        return and(
+          base.readable(p, alias),
+          raw(
+            `NOT EXISTS(SELECT 1 FROM host_hidden h WHERE h.record_id=${alias}.id)`,
+          ),
+        );
+      },
+    };
+    const idSessions = sessions({ ...d, scope: idPolicy });
+
+    // Empty host_hidden: new session and existing session append cleanly.
+    const first = await idSessions.append(owner, {
+      scope: "space",
+      sessionId: "r9.id.ok",
+      messages: [say("i1", "user", "First turn")],
+    });
+    expect(first.lastSeq).toBe(1);
+    const second = await idSessions.append(owner, {
+      scope: "space",
+      sessionId: "r9.id.ok",
+      messages: [say("i2", "user", "Second turn")],
+    });
+    expect(second.lastSeq).toBe(2);
+
+    // Pre-block next allocated id via sqlite_sequence (prior INSERT OR IGNORE advances seq): cleanup deletes denied row.
+    const [{ seq: currentSeq }] = await db.all<{ seq: number }>(
+      "SELECT seq FROM sqlite_sequence WHERE name='sp_sessions'",
+    );
+    await db.run("INSERT INTO host_hidden(record_id) VALUES (?)", [
+      currentSeq + 1,
+    ]);
+    await expect(
+      idSessions.append(owner, {
+        scope: "space",
+        sessionId: "r9.id.blocked",
+        session: { retentionDays: 0, document: false },
+        messages: [say("b1", "user", "Blocked new session")],
+      }),
+    ).rejects.toThrow("FORBIDDEN");
+    expect(
+      await db.all(
+        "SELECT * FROM sp_sessions WHERE session_id='r9.id.blocked'",
+      ),
+    ).toEqual([]);
+
+    // Subsequent owner append on the unblocked next id creates the session cleanly with owner settings.
+    const ownerCreated = await idSessions.append(owner, {
+      scope: "space",
+      sessionId: "r9.id.blocked",
+      session: { retentionDays: 2 },
+      messages: [say("b2", "user", "Owner created session")],
+    });
+    expect(ownerCreated.lastSeq).toBe(1);
+    expect((await api.get(owner, "r9.id.blocked"))?.session.retentionDays).toBe(
+      2,
+    );
+
+    // Blocking an existing session's id rejects append without deleting the existing session or turns.
+    const [{ id: existingId }] = await db.all<{ id: number }>(
+      "SELECT id FROM sp_sessions WHERE session_id='r9.id.ok'",
+    );
+    await db.run("INSERT INTO host_hidden(record_id) VALUES (?)", [existingId]);
+    await expect(
+      idSessions.append(owner, {
+        scope: "space",
+        sessionId: "r9.id.ok",
+        messages: [say("i3", "user", "Should be forbidden")],
+      }),
+    ).rejects.toThrow("FORBIDDEN");
+    expect((await api.get(owner, "r9.id.ok"))?.session.lastSeq).toBe(2);
+  } finally {
+    // Drop synthetic host-table statement shapes so sql-limits only compiles against the shipped schema.
+    for (const k of registry.keys())
+      if (!beforeRegistry.has(k) && k.includes("host_hidden"))
+        registry.delete(k);
+  }
+
+  // Positive allowlist policy (`${alias}.id > 0`) runs against the real row id for create and append.
+  const allowPositive = {
+    ...base,
+    readable(p: Principal, alias: string) {
+      return and(base.readable(p, alias), raw(`${alias}.id > 0`));
+    },
+  };
+  const posSessions = sessions({ ...d, scope: allowPositive });
+  expect(
+    (
+      await posSessions.append(owner, {
+        scope: "space",
+        sessionId: "r9.id.positive",
+        messages: [say("p1", "user", "Positive id check 1")],
+      })
+    ).lastSeq,
+  ).toBe(1);
+  expect(
+    (
+      await posSessions.append(owner, {
+        scope: "space",
+        sessionId: "r9.id.positive",
+        messages: [say("p2", "user", "Positive id check 2")],
+      })
+    ).lastSeq,
+  ).toBe(2);
+});
+
+test("Round 10: upgrading a 0001..0010 database migrates live sp_session_window rows, skips stale rows, and clears sp_session_window idempotently", async () => {
+  const db = sqlite(new Database(":memory:"));
+  for (const s of initialSchema) await db.run(s);
+  await db.run(vocabSQL);
+  for (const list of [
+    hardeningSchema,
+    indexSchema,
+    profileSchema,
+    v3Schema,
+    sessionsSchema,
+    efficiencySchema,
+    sessionsHardeningSchema,
+    sessionsReviewSchema,
+    sessionWindowSchema,
+  ])
+    for (const s of list) await db.run(s);
+  for (const name of [
+    "0001_init",
+    "0002_hardening",
+    "0003_indexes",
+    "0004_profile",
+    "0005_v3",
+    "0006_sessions",
+    "0007_efficiency",
+    "0008_sessions_hardening",
+    "0009_sessions_review",
+    "0010_session_window",
+  ])
+    await db.run("INSERT OR IGNORE INTO sp_migrations(name) VALUES(?)", [name]);
+
+  const t0 = Date.UTC(2026, 10, 2, 9);
+  await db.run(
+    "INSERT INTO sp_sessions(scope_key,session_id,is_internal,owner_ref,last_seq,flushed_seq,last_activity_at,created_at) VALUES('space','win-live',0,NULL,2,0,?,?),('space','win-stale',0,NULL,2,2,?,?)",
+    [t0, t0, t0, t0],
+  );
+  const [{ id: livePk }] = await db.all<{ id: number }>(
+    "SELECT id FROM sp_sessions WHERE session_id='win-live'",
+  );
+  const [{ id: stalePk }] = await db.all<{ id: number }>(
+    "SELECT id FROM sp_sessions WHERE session_id='win-stale'",
+  );
+  await db.run(
+    "INSERT INTO sp_session_turns(session_pk,scope_key,seq,client_msg_id,role,content,created_at,expires_at) VALUES(?,'space',1,'w1','user','Live window turn 1',?,?),(?,'space',2,'w2','user','Live window turn 2',?,?)",
+    [livePk, t0, t0 + 7 * DAY, livePk, t0, t0 + 7 * DAY],
+  );
+  await db.run(
+    "INSERT INTO sp_session_window(session_pk,page_upto) VALUES(?,1),(?,2)",
+    [livePk, stalePk],
+  );
+
+  await ensureSchema(db);
+  expect(
+    await db.all<{ session_pk: number; upto_seq: number }>(
+      "SELECT session_pk,upto_seq FROM sp_session_boundaries ORDER BY session_pk,upto_seq",
+    ),
+  ).toEqual([{ session_pk: livePk, upto_seq: 1 }]);
+  expect(await db.all("SELECT * FROM sp_session_window")).toEqual([]);
+
+  const d: SpiegelDeps = {
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+    clock: () => t0,
+  };
+  const api = sessions(d);
+  await api.flush(owner, "win-live");
+  await api.flush(owner, "win-live");
+  expect((await api.get(owner, "win-live"))?.session.flushedSeq).toBe(2);
+  expect(await db.all("SELECT * FROM sp_session_boundaries")).toEqual([]);
+
+  // Re-running 0011 statements directly (Wrangler + ensureSchema overlap) cannot resurrect stale windows.
+  await db.batch(
+    sessionBoundariesSchema.map((s, i) => stmt("rerun.0011." + i, raw(s))),
+  );
+  expect(await db.all("SELECT * FROM sp_session_boundaries")).toEqual([]);
+  expect(await db.all("SELECT * FROM sp_session_window")).toEqual([]);
 });

@@ -25,7 +25,7 @@ bun packages/cli/src/index.ts deploy --name my-spiegel --free
 
 1. creates or reuses the D1 database named after the deployment,
 2. creates the optional resources given with `--with` (`vectorize`, `r2`, `agent-memory`); `--free` always adds Vectorize,
-3. applies the D1 migrations (`0001_init.sql` to `0010_session_window.sql`),
+3. applies the D1 migrations (`0001_init.sql` to `0011_session_boundaries.sql`),
 4. stores a fresh random `SETUP_TOKEN` secret and prints it once,
 5. deploys the Worker and checks `/api/status`.
 
@@ -33,16 +33,17 @@ The generated Wrangler configuration lives in a temporary directory and is remov
 
 ## Upgrading to v3
 
-v3 adds six migrations and no required binding:
+v3 adds seven migrations and no required binding:
 
 - `0005_v3.sql`: `sp_memory_context` (context headers), an index on scope, source and sequence for drilldown, `sp_media_assets` for retained images, and triggers that queue deletion of an image's R2 copy when the asset is deleted or its memory is unapproved, held, moved or given a new scope generation.
 - `0006_sessions.sql`: `sp_sessions`, `sp_session_turns` and the `sp_session_turns_fts` index for agent sessions.
 - `0007_efficiency.sql`: `sp_media_thumbs` (image previews of at most 32 KB) with the `sp_media_thumbs_stale` trigger, the `sp_fact_vector_dropped`, `sp_fact_vector_deleted`, `sp_digest_member_lifecycle` and `sp_principal_suspended_media` triggers, and partial indexes on memories that hold a vector (by scope and status, and superseded or historical ones).
 - `0008_sessions_hardening.sql`: `sp_session_seen` (retry deduplication across `dropSavedTurns`, backfilling existing un-dropped turns on upgrade) and `sp_session_progress` (sub-turn chunk cursor for bounded D1 flushes).
 - `0009_sessions_review.sql`: `sp_session_review` (persisting explicit `status: "proposed"` per session turn and across in-progress partial flushes so subsequent or resumed flushes stay in review even when `auto_approve_agent_writes` is enabled).
-- `0010_session_window.sql`: `sp_session_window` (pinning the ending turn `seq` of an in-progress flush page so bounded resumes keep identical chunk boundaries).
+- `0010_session_window.sql`: `sp_session_window` (legacy single-boundary table pinning the ending turn `seq` of an in-progress flush page).
+- `0011_session_boundaries.sql`: `sp_session_boundaries` (backfilling live `sp_session_window` rows, clearing `sp_session_window`, and storing ordered turn-`seq` boundaries for both active page ends and inspected review ceilings so neither bounded resumes nor later appends cross inspected chunk boundaries).
 
-All six are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker checks `sp_migrations` in a single query on cold start and applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
+All seven are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker checks `sp_migrations` in a single query on cold start and applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
 
 ## Free and paid plans
 

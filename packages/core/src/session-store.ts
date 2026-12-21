@@ -665,12 +665,16 @@ function buildFlushUnits(
 
 const FLUSH_LEASE_MS = 30000;
 
-function sliceFlushBatch(rows: (TurnRow & { force_proposed: number })[]) {
+function sliceFlushBatch(
+  rows: (TurnRow & { force_proposed: number })[],
+  maxSeq?: number,
+) {
   const turns: FlushTurn[] = [];
   let size = 0,
     used = 0;
   for (const r of rows) {
     if (used >= FLUSH_TURNS) break;
+    if (maxSeq !== undefined && r.seq > maxSeq) break;
     const text = render(r);
     if (turns.length && size + text.length > FLUSH_CHARS) break;
     used++;
@@ -789,7 +793,7 @@ async function flushSession(
       reloaded,
       progressRes,
       progressReviewRes,
-      windowRes,
+      boundariesRes,
       turnsRes,
       maxSeqRes,
       settingsRes,
@@ -807,12 +811,12 @@ async function flushSession(
         sql`SELECT 1 ok FROM sp_session_review WHERE session_pk=${s.id} AND seq=0 LIMIT 1`,
       ),
       stmt(
-        "session.window",
-        sql`SELECT page_upto FROM sp_session_window WHERE session_pk=${s.id} LIMIT 1`,
+        "session.boundaries",
+        sql`SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=${s.id} AND upto_seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND upto_seq<=(SELECT last_seq FROM sp_sessions WHERE id=${s.id}) ORDER BY upto_seq LIMIT 500`,
       ),
       stmt(
         "session.unflushed",
-        sql`SELECT seq,role,content,tool_calls_json,created_at,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND t.seq<=coalesce((SELECT w.page_upto FROM sp_session_window w WHERE w.session_pk=${s.id} AND w.page_upto>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id})),(SELECT last_seq FROM sp_sessions WHERE id=${s.id})) AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
+        sql`SELECT seq,role,content,tool_calls_json,created_at,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND t.seq<=coalesce((SELECT min(b.upto_seq) FROM sp_session_boundaries b WHERE b.session_pk=${s.id} AND b.upto_seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND b.upto_seq<=(SELECT last_seq FROM sp_sessions WHERE id=${s.id})),(SELECT last_seq FROM sp_sessions WHERE id=${s.id})) AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
       ),
       stmt(
         "session.max_seq",
@@ -836,13 +840,12 @@ async function flushSession(
       { turn_seq: number; chunk_index: number } | undefined;
     const rows = turnsRes.rows as (TurnRow & { force_proposed: number })[];
     // Held turns and tool results are passed over too, or the session would stay due forever.
-    const windowRow = windowRes.rows[0] as { page_upto: number } | undefined;
-    const activeWindow =
-      windowRow && windowRow.page_upto > fresh.flushed_seq
-        ? Math.min(windowRow.page_upto, fresh.last_seq)
-        : undefined;
+    const boundaryList = (boundariesRes.rows as { upto_seq: number }[])
+      .map((r) => r.upto_seq)
+      .filter((seq) => seq > fresh.flushed_seq && seq <= fresh.last_seq);
+    const activeWindow = boundaryList[0];
     const readEnd = activeWindow ?? fresh.last_seq;
-    const firstBatch = sliceFlushBatch(rows);
+    const firstBatch = sliceFlushBatch(rows, readEnd);
     const turns = firstBatch.turns;
     const consumedRows = firstBatch.used;
     const upto =
@@ -1000,63 +1003,108 @@ async function flushSession(
           "FORBIDDEN",
         );
       }
+      const ceilings: number[] = [];
+      let loadedBoundaries = boundaryList;
+      let moreBoundaries =
+        loadedBoundaries.length === 500 &&
+        loadedBoundaries.at(-1)! < fresh.last_seq;
+      let boundaryAfter = loadedBoundaries.at(-1) ?? fresh.flushed_seq;
+      for (const b of loadedBoundaries)
+        if (b > upto && b <= fresh.last_seq) ceilings.push(b);
+      while (moreBoundaries) {
+        if (d1Budget !== undefined && d1Budget - d1Calls < 3)
+          check(false, "CONFLICT");
+        const nextBoundaries = await read<{ upto_seq: number }>(
+          fd.db,
+          stmt(
+            "session.boundaries_page",
+            sql`SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=${fresh.id} AND upto_seq>${boundaryAfter} AND upto_seq<=${fresh.last_seq} ORDER BY upto_seq LIMIT 500`,
+          ),
+        );
+        if (!nextBoundaries.length) break;
+        for (const { upto_seq } of nextBoundaries)
+          if (upto_seq > upto && upto_seq <= fresh.last_seq)
+            ceilings.push(upto_seq);
+        boundaryAfter = nextBoundaries.at(-1)!.upto_seq;
+        moreBoundaries =
+          nextBoundaries.length === 500 && boundaryAfter < fresh.last_seq;
+      }
+      if (!ceilings.length || ceilings.at(-1)! < fresh.last_seq)
+        ceilings.push(fresh.last_seq);
       let pendingRows = rows.slice(consumedRows);
       let scanAfter = scanEnd;
       let morePages = hasMorePages;
       let simMaxSeq = units.length ? seqStart + units.length - 1 : prevMaxSeq;
       let simBatch = fresh.flush_batch + 1;
-      while (pendingRows.length || morePages) {
-        while (morePages && pendingRows.length < FLUSH_TURNS) {
-          // Reserve 3 calls: this page read + review_mark_flush batch + finally lock_release.
-          if (d1Budget !== undefined && d1Budget - d1Calls < 3)
-            check(false, "CONFLICT");
-          const pageRows = await read<TurnRow & { force_proposed: number }>(
-            fd.db,
-            stmt(
-              "session.unflushed_page",
-              sql`SELECT seq,role,content,tool_calls_json,created_at,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${scanAfter} AND t.seq<=${fresh.last_seq} AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
-            ),
-          );
-          if (!pageRows.length) {
-            morePages = false;
-            break;
-          }
-          pendingRows.push(...pageRows);
-          scanAfter = pageRows.at(-1)!.seq;
-          morePages =
-            pageRows.length === FLUSH_TURNS && scanAfter < fresh.last_seq;
-        }
-        if (!pendingRows.length) break;
-        const batch = sliceFlushBatch(pendingRows);
-        pendingRows = pendingRows.slice(batch.used);
-        const batchUnits = buildFlushUnits(batch.turns, fresh.chunking);
-        if (batchUnits.length > 0) {
-          const batchSeqStart = allocateSeqRange(
-            simMaxSeq,
-            simBatch,
-            0,
-            batchUnits.length,
-          );
-          for (const [bi, u] of batchUnits.entries()) {
-            const ud = await d.scope.writable(
-              p,
-              fresh.scope_key,
-              unitRetainInput(u, batchSeqStart + bi, "proposed"),
+      for (const ceiling of ceilings) {
+        let segmentBatches = 0;
+        while (true) {
+          let avail = 0;
+          while (
+            avail < pendingRows.length &&
+            pendingRows[avail].seq <= ceiling
+          )
+            avail++;
+          while (morePages && avail < FLUSH_TURNS && scanAfter < ceiling) {
+            // Reserve 3 calls: this page read + review_mark_flush batch + finally lock_release.
+            if (d1Budget !== undefined && d1Budget - d1Calls < 3)
+              check(false, "CONFLICT");
+            const pageRows = await read<TurnRow & { force_proposed: number }>(
+              fd.db,
+              stmt(
+                "session.unflushed_page",
+                sql`SELECT seq,role,content,tool_calls_json,created_at,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${scanAfter} AND t.seq<=${fresh.last_seq} AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
+              ),
             );
-            check(
-              ud.allowed &&
-                (ud.forceScope ?? fresh.scope_key) === fresh.scope_key,
-              "FORBIDDEN",
-            );
+            if (!pageRows.length) {
+              morePages = false;
+              break;
+            }
+            pendingRows.push(...pageRows);
+            scanAfter = pageRows.at(-1)!.seq;
+            morePages =
+              pageRows.length === FLUSH_TURNS && scanAfter < fresh.last_seq;
+            avail = 0;
+            while (
+              avail < pendingRows.length &&
+              pendingRows[avail].seq <= ceiling
+            )
+              avail++;
           }
-          simMaxSeq = batchSeqStart + batchUnits.length - 1;
+          if (avail === 0) break;
+          const batch = sliceFlushBatch(pendingRows, ceiling);
+          pendingRows = pendingRows.slice(batch.used);
+          segmentBatches++;
+          const batchUnits = buildFlushUnits(batch.turns, fresh.chunking);
+          if (batchUnits.length > 0) {
+            const batchSeqStart = allocateSeqRange(
+              simMaxSeq,
+              simBatch,
+              0,
+              batchUnits.length,
+            );
+            for (const [bi, u] of batchUnits.entries()) {
+              const ud = await d.scope.writable(
+                p,
+                fresh.scope_key,
+                unitRetainInput(u, batchSeqStart + bi, "proposed"),
+              );
+              check(
+                ud.allowed &&
+                  (ud.forceScope ?? fresh.scope_key) === fresh.scope_key,
+                "FORBIDDEN",
+              );
+            }
+            simMaxSeq = batchSeqStart + batchUnits.length - 1;
+          }
+          simBatch++;
         }
-        simBatch++;
+        if (segmentBatches === 0) simBatch++;
       }
       if (d1Budget !== undefined && d1Budget - d1Calls < 2)
         check(false, "CONFLICT");
       const lg = leaseGuard();
-      const [callerCheck, , leaseCheck] = await fd.db.batch([
+      const [callerCheck, , , leaseCheck] = await fd.db.batch([
         stmt(
           "session.caller_check",
           sql`SELECT 1 suspended FROM sp_principals WHERE ref=${p.ref} AND state='suspended' LIMIT 1`,
@@ -1065,9 +1113,13 @@ async function flushSession(
           "session.review_mark_flush",
           sql`INSERT OR IGNORE INTO sp_session_review(session_pk,seq) SELECT t.session_pk,t.seq FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${fresh.flushed_seq} AND t.seq<=${fresh.last_seq} AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref}) AND (${ownerActiveGuard}) AND (${callerActiveGuard}) AND (${lg})`,
         ),
+        put(
+          "session.boundary_mark_flush",
+          sql`INSERT OR IGNORE INTO sp_session_boundaries(session_pk,upto_seq) SELECT ${fresh.id},${fresh.last_seq} WHERE EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref}) AND (${ownerActiveGuard}) AND (${callerActiveGuard}) AND (${lg})`,
+        ),
         stmt(
           "session.lease_check",
-          sql`SELECT 1 ok FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref} AND (${ownerActiveGuard}) AND (${callerActiveGuard}) AND (${lg}) AND NOT EXISTS(SELECT 1 FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${fresh.flushed_seq} AND t.seq<=${fresh.last_seq} AND NOT EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq)) LIMIT 1`,
+          sql`SELECT 1 ok FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref} AND (${ownerActiveGuard}) AND (${callerActiveGuard}) AND (${lg}) AND EXISTS(SELECT 1 FROM sp_session_boundaries b WHERE b.session_pk=${fresh.id} AND b.upto_seq=${fresh.last_seq}) AND NOT EXISTS(SELECT 1 FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${fresh.flushed_seq} AND t.seq<=${fresh.last_seq} AND NOT EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq)) LIMIT 1`,
         ),
       ]);
       check(!callerCheck.rows.length, "FORBIDDEN");
@@ -1099,8 +1151,8 @@ async function flushSession(
           sql`DELETE FROM sp_session_review WHERE session_pk=${fresh.id} AND seq>=0 AND seq<=min(${upto},(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id})) AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq>=${upto}) AND (${active})`,
         ),
         put(
-          "session.window_clear",
-          sql`DELETE FROM sp_session_window WHERE session_pk=${fresh.id} AND page_upto<=(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id}) AND (${active})`,
+          "session.boundary_clear",
+          sql`DELETE FROM sp_session_boundaries WHERE session_pk=${fresh.id} AND upto_seq<=(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id}) AND (${active})`,
         ),
       ];
       const res = await fd.db.batch(batchStmts);
@@ -1155,8 +1207,8 @@ async function flushSession(
                     sql`INSERT INTO sp_session_progress(session_pk,turn_seq,chunk_index) SELECT ${fresh.id},${u.startSeq},${u.chunkIdx + 1} WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE ${existing}) AND (${extraGuard}) ON CONFLICT(session_pk) DO UPDATE SET turn_seq=excluded.turn_seq,chunk_index=excluded.chunk_index`,
                   ),
                   put(
-                    "session.window_set",
-                    sql`INSERT INTO sp_session_window(session_pk,page_upto) SELECT ${fresh.id},${upto} WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE ${existing}) AND (${extraGuard}) ON CONFLICT(session_pk) DO UPDATE SET page_upto=excluded.page_upto`,
+                    "session.boundary_set",
+                    sql`INSERT OR IGNORE INTO sp_session_boundaries(session_pk,upto_seq) SELECT ${fresh.id},${upto} WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE ${existing}) AND EXISTS(SELECT 1 FROM sp_session_progress pr WHERE pr.session_pk=${fresh.id} AND pr.turn_seq=${u.startSeq} AND pr.chunk_index=${u.chunkIdx + 1}) AND (${active})`,
                   ),
                   ...(unitForceProposed
                     ? [
@@ -1190,12 +1242,12 @@ async function flushSession(
                   ),
                   nextFlushedSeq < upto
                     ? put(
-                        "session.window_set",
-                        sql`INSERT INTO sp_session_window(session_pk,page_upto) SELECT ${fresh.id},${upto} WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE ${existing}) AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq=${nextFlushedSeq}) AND (${active}) ON CONFLICT(session_pk) DO UPDATE SET page_upto=excluded.page_upto`,
+                        "session.boundary_set",
+                        sql`INSERT OR IGNORE INTO sp_session_boundaries(session_pk,upto_seq) SELECT ${fresh.id},${upto} WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE ${existing}) AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq=${nextFlushedSeq}) AND (${active})`,
                       )
                     : put(
-                        "session.window_clear",
-                        sql`DELETE FROM sp_session_window WHERE session_pk=${fresh.id} AND page_upto<=(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id}) AND (${active})`,
+                        "session.boundary_clear",
+                        sql`DELETE FROM sp_session_boundaries WHERE session_pk=${fresh.id} AND upto_seq<=(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id}) AND (${active})`,
                       ),
                 ],
           onAfterResults: (afterRes) => {
@@ -1305,7 +1357,7 @@ export async function sweepExpiredSessionTurns(
     time = now(d);
   // D1 counts trigger and cascade changes too, so deleted rows are counted from RETURNING.
   const expiredIds = sql`SELECT id FROM sp_session_turns WHERE expires_at IS NOT NULL AND expires_at<=${time} ORDER BY expires_at,id LIMIT ${lim}`;
-  const [, , , turns] = await d.db.batch([
+  const [, , , , turns] = await d.db.batch([
     stmt(
       "session.sweep_review",
       sql`DELETE FROM sp_session_review WHERE rowid IN (SELECT r.rowid FROM sp_session_turns t CROSS JOIN sp_session_review r ON r.session_pk=t.session_pk AND r.seq=t.seq WHERE t.id IN (${expiredIds}))`,
@@ -1317,6 +1369,10 @@ export async function sweepExpiredSessionTurns(
     stmt(
       "session.sweep_progress",
       sql`DELETE FROM sp_session_progress WHERE session_pk IN (SELECT pr.session_pk FROM sp_session_turns t CROSS JOIN sp_session_progress pr ON pr.session_pk=t.session_pk AND pr.turn_seq=t.seq WHERE t.id IN (${expiredIds}))`,
+    ),
+    stmt(
+      "session.sweep_boundaries",
+      sql`DELETE FROM sp_session_boundaries WHERE rowid IN (SELECT b.rowid FROM sp_session_turns t CROSS JOIN sp_session_boundaries b ON b.session_pk=t.session_pk AND b.upto_seq>=t.seq WHERE t.id IN (${expiredIds}) AND NOT EXISTS(SELECT 1 FROM sp_session_turns r WHERE r.session_pk=b.session_pk AND r.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=b.session_pk) AND r.seq<=b.upto_seq AND r.id NOT IN (${expiredIds})))`,
     ),
     stmt(
       "session.sweep",
@@ -1490,15 +1546,26 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       };
     });
     const at = sql`s.scope_key=${key} AND s.session_id=${req.sessionId}`;
+    check(
+      keys(p).includes(key) && (p.kind !== "agent" || !internal(key)),
+      "FORBIDDEN",
+    );
     for (let attempt = 0; ; attempt++) {
       const time = now(d);
-      const [, found, seen] = await db.batch([
+      const [, , , found, seen] = await db.batch([
         put(
           "session.create",
-          sql`INSERT OR IGNORE INTO sp_sessions(scope_key,session_id,is_internal,owner_ref,title,document_enabled,index_tool_output,drop_saved_turns,retention_days,chunking,metadata_json,last_activity_at,created_at)
- SELECT r.scope_key,r.session_id,r.is_internal,r.owner_ref,r.title,r.document_enabled,r.index_tool_output,r.drop_saved_turns,r.retention_days,r.chunking,r.metadata_json,r.last_activity_at,r.created_at
- FROM (SELECT ${key} scope_key,${req.sessionId} session_id,${+internal(key)} is_internal,${decision.ownerRef ?? null} owner_ref,${title.state === "held" ? "" : title.text} title,${config.document} document_enabled,${config.index} index_tool_output,${config.drop} drop_saved_turns,${config.retention} retention_days,${config.chunking} chunking,${metadataJson} metadata_json,${time} last_activity_at,${time} created_at) r
- WHERE ${access(d, p, undefined, "r")}`,
+          sql`INSERT OR IGNORE INTO sp_sessions(scope_key,session_id,is_internal,owner_ref,title,document_enabled,index_tool_output,drop_saved_turns,retention_days,chunking,metadata_json,flush_batch,last_activity_at,created_at)
+ SELECT ${key},${req.sessionId},${+internal(key)},${decision.ownerRef ?? null},${title.state === "held" ? "" : title.text},${config.document},${config.index},${config.drop},${config.retention},${config.chunking},${metadataJson},-1,${time},${time}
+ WHERE NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref IN (${p.ref},${decision.ownerRef ?? null}) AND u.state='suspended')`,
+        ),
+        put(
+          "session.create_cleanup",
+          sql`DELETE FROM sp_sessions WHERE scope_key=${key} AND session_id=${req.sessionId} AND flush_batch=-1 AND NOT EXISTS(SELECT 1 FROM sp_sessions s WHERE s.id=sp_sessions.id AND ${access(d, p)})`,
+        ),
+        put(
+          "session.create_commit",
+          sql`UPDATE sp_sessions SET flush_batch=0 WHERE scope_key=${key} AND session_id=${req.sessionId} AND flush_batch=-1`,
         ),
         stmt(
           "session.open",
