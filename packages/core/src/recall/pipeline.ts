@@ -55,7 +55,25 @@ const PROFILE_ROW_LIMIT = 60000;
 const ARMS = ["ident", "dense", "imprint", "graph", "tag", "body_strict"];
 const NEGATION =
   /\b(?:no|not|never|don't|didn't|without|except)\b|ない|禁止|不|没/i;
-const profileCard = (x: RecalledMemory) => x.match_legs.includes("profile");
+export const isProfileOrTimeline = (m: {
+  kind: string;
+  tags: readonly string[];
+}) =>
+  m.kind === "card" &&
+  (m.tags.includes("card:profile") || m.tags.includes("card:timeline"));
+const isProfileCardRow = (m: Row) => {
+  if (m.kind !== "card") return false;
+  try {
+    return isProfileOrTimeline({
+      kind: m.kind,
+      tags: JSON.parse(m.tags_json || "[]") as string[],
+    });
+  } catch {
+    return false;
+  }
+};
+const profileCard = (x: RecalledMemory) =>
+  isProfileOrTimeline(x) || x.match_legs.includes("profile");
 const ruleEvidence = {
   R1: "identity",
   R2: "lexical",
@@ -205,7 +223,8 @@ export async function recall(
   }
   async function finish(reason: RecallResult["abstained"]) {
     // A profile card never grounds an answer by itself: without one it only joins the context tier.
-    const tier = out.grounded ? out.memories : out.context,
+    const hasEvidence = out.memories.some((x) => !profileCard(x));
+    const tier = out.grounded && hasEvidence ? out.memories : out.context,
       shown = new Set(
         [...out.memories, ...out.open_questions, ...(out.context ?? [])].map(
           (x) => x.id,
@@ -581,14 +600,17 @@ export async function recall(
       imprintQuery(profiled, unitRows, scopeStats, where, c.gate.listK),
     );
   const cardAt = asOf ?? time;
-  if (req.includeProfile === true)
-    queries.push(
-      stmt(
-        "recall.profile_cards",
-        sql`SELECT ${columns},max(v.norm='profile') is_profile,max(v.norm='timeline') is_timeline FROM sp_tag_vocab v CROSS JOIN sp_memory_tags t ON t.vocab_id=v.id CROSS JOIN sp_memories m ON m.id=t.memory_id WHERE v.key='card' AND v.norm IN ('profile','timeline') AND v.scope_key IN ${ids(scopeKeys)} AND m.kind='card' AND m.lifecycle='current' AND (m.valid_from IS NULL OR m.valid_from<=${cardAt}) AND (m.valid_until IS NULL OR m.valid_until>${cardAt}) AND ${and(visible(d, p), scopeClause(req.scope), clean)} GROUP BY m.id ORDER BY m.updated_at DESC,m.id DESC LIMIT 4`,
-        "visible",
-      ),
-    );
+  if (req.includeProfile === true) {
+    const cardFilter = and(visible(d, p), scopeClause(req.scope), clean);
+    for (const norm of ["profile", "timeline"] as const)
+      queries.push(
+        stmt(
+          "recall.profile_cards",
+          sql`SELECT ${columns} FROM sp_tag_vocab v CROSS JOIN sp_memory_tags t ON t.vocab_id=v.id CROSS JOIN sp_memories m ON m.id=t.memory_id WHERE v.key='card' AND v.norm=${norm} AND v.scope_key IN ${ids(scopeKeys)} AND m.kind='card' AND m.lifecycle='current' AND (m.valid_from IS NULL OR m.valid_from<=${cardAt}) AND (m.valid_until IS NULL OR m.valid_until>${cardAt}) AND ${cardFilter} GROUP BY m.id ORDER BY m.updated_at DESC,m.id DESC LIMIT 1`,
+          "visible",
+        ),
+      );
+  }
   type Tokens = { ident_tokens?: string; body_tokens?: string };
   const lexical = new Map<number, Tokens>();
   const collect = (name: string, rows: (Hit & Tokens)[]) => {
@@ -606,23 +628,15 @@ export async function recall(
   const lex = await db.batch(queries);
   mark("retrieve");
   explain.d1_round_trips++;
+  cards = [];
+  const cardSeen = new Set<number>();
   for (const [i, r] of lex.entries()) {
     if (queries[i].name === "recall.profile_cards") {
-      let gotProfile = false,
-        gotTimeline = false;
-      cards = [];
-      for (const row of r.rows as (Row & {
-        is_profile?: number;
-        is_timeline?: number;
-      })[]) {
-        const wantP = !!row.is_profile && !gotProfile;
-        const wantT = !!row.is_timeline && !gotTimeline;
-        if (!wantP && !wantT) continue;
-        cards.push(row);
-        if (wantP) gotProfile = true;
-        if (wantT) gotTimeline = true;
-        if (gotProfile && gotTimeline) break;
-      }
+      for (const row of r.rows as Row[])
+        if (!cardSeen.has(row.id)) {
+          cardSeen.add(row.id);
+          cards.push(row);
+        }
     } else if (queries[i].name === "recall.imprint")
       legs.imprint = r.rows as Hit[];
     else collect(queries[i].name.slice(4), r.rows as Hit[]);
@@ -861,6 +875,10 @@ export async function recall(
       const r = nonTag();
       if (r === "R5") rescued++;
       x.rule = r;
+    }
+    if (isProfileCardRow(m)) {
+      x.rule = null;
+      fallbackRule.delete(x.id);
     }
     const floor = c.decay[m.kind] ?? 0.9,
       half =
@@ -1132,6 +1150,7 @@ export async function recall(
     for (const x of candidates)
       if (x.rule !== "R5" && x.rule !== "R6")
         x.rule = confirm(x.rule, null, false, undefined, marginOf(x));
+  for (const x of candidates) if (isProfileCardRow(x.m)) x.rule = null;
   mark("rerank");
   if (req.explain)
     explain.results = items.map(
@@ -1139,7 +1158,11 @@ export async function recall(
     );
   // Drilled chunks the gate did not admit never surface: they were pulled in only for the reranker.
   const pass = candidates
-    .filter((x) => x.rule || (req.abstain === "off" && !drilled.has(x.id)))
+    .filter(
+      (x) =>
+        !isProfileCardRow(x.m) &&
+        (x.rule || (req.abstain === "off" && !drilled.has(x.id))),
+    )
     .sort((a, b) => b.score - a.score);
   const selected = mmr(pass, c.mmr.lambda, 60);
   const links = relations.rows as { a: number; b: number; relation: string }[];
@@ -1213,7 +1236,7 @@ export async function recall(
       item,
     );
     for (const m of companions) {
-      if (emitted.has(m.id)) continue;
+      if (emitted.has(m.id) || isProfileCardRow(m)) continue;
       if (out.memories.length + out.open_questions.length >= limit) {
         support(item, m.id, m.body);
         continue;

@@ -885,3 +885,90 @@ test("fallback minScore abstention removes profileCard from memories and resets 
     (withFill.context ?? []).some((m) => m.match_legs.includes("profile")),
   ).toBe(true);
 });
+
+test("P2 R3: profile and timeline cards matched via ident/tag/canonicalName or widened minScore 0 never ground or emit standalone", async () => {
+  const db = sqlite(new Database(":memory:"));
+  await ensureSchema(db);
+  const api = createSpiegel({
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+  });
+  await api.retain(owner, {
+    scope: "space",
+    kind: "card",
+    canonicalName: "ZirconSignal",
+    tags: ["card:profile"],
+    body: "ZirconSignal profile card: prefers asynchronous reviews.",
+  });
+  await api.retain(owner, {
+    scope: "space",
+    kind: "card",
+    canonicalName: "CobaltChronicle",
+    tags: ["card:timeline"],
+    body: "CobaltChronicle timeline card: joined in 2024.",
+  });
+  for (let i = 0; i < 6; i++)
+    await api.retain(owner, {
+      scope: "space",
+      body: `Unrelated harbor manifest ${i}.`,
+    });
+
+  // Direct ident/tag/canonicalName hit on card:profile never grounds and never emits standalone.
+  const direct = await api.recall(owner, {
+    scope: ["space"],
+    query: "ZirconSignal",
+    fill: true,
+  });
+  expect(direct.grounded).toBe(false);
+  expect(direct.memories).toEqual([]);
+  expect(direct.abstained).toBe("gate");
+  expect(direct.match_confidence).toBe("none");
+  expect(direct.independent_evidence_count).toBe(0);
+  expect(direct.context?.some((m) => m.canonical_name === "ZirconSignal")).toBe(
+    true,
+  );
+  expect(direct.context?.every((m) => m.evidence === "context")).toBe(true);
+
+  // Same for card:timeline.
+  const timeline = await api.recall(owner, {
+    scope: ["space"],
+    query: "CobaltChronicle",
+    fill: true,
+  });
+  expect(timeline.grounded).toBe(false);
+  expect(timeline.memories).toEqual([]);
+  expect(timeline.abstained).toBe("gate");
+  expect(timeline.match_confidence).toBe("none");
+  expect(
+    timeline.context?.some((m) => m.canonical_name === "CobaltChronicle"),
+  ).toBe(true);
+
+  // Widened fallback with minScore: 0 still demotes the profile card to context and abstains.
+  const widened = await api.recall(owner, {
+    scope: ["space"],
+    query: "ZirconSignal",
+    fill: true,
+    filter: {
+      narrow: ["name:missing-entity"],
+      fallback: { widen: true, minScore: 0 },
+    },
+  });
+  expect(widened.grounded).toBe(false);
+  expect(widened.memories).toEqual([]);
+  expect(widened.abstained).toBe("gate");
+  expect(widened.match_confidence).toBe("none");
+  expect(widened.independent_evidence_count).toBe(0);
+  expect(
+    widened.context?.some((m) => m.canonical_name === "ZirconSignal"),
+  ).toBe(true);
+
+  // Without fill, card:profile is not emitted standalone in memories.
+  const noFill = await api.recall(owner, {
+    scope: ["space"],
+    query: "ZirconSignal",
+  });
+  expect(noFill.grounded).toBe(false);
+  expect(noFill.memories).toEqual([]);
+  expect(noFill.abstained).toBe("gate");
+});

@@ -1,5 +1,22 @@
-import type { Principal, SpiegelDeps, SqlFragment } from "./types";
-import { and, bounded, check, ids, ms, raw, read, sql, stmt } from "./driver";
+import type {
+  Principal,
+  PrivacyTerms,
+  SpiegelDeps,
+  SqlDriver,
+  SqlFragment,
+} from "./types";
+import {
+  and,
+  bounded,
+  check,
+  ids,
+  ms,
+  raw,
+  read,
+  sql,
+  stmt,
+  write,
+} from "./driver";
 import { can, internal, keys, safeTerms, scrub } from "./policy";
 import {
   bodyTokens,
@@ -8,9 +25,8 @@ import {
   queryTerms,
   unique,
 } from "./text";
-import { splitSession } from "./sessions";
 import { now, store } from "./store";
-import { settings } from "./settings";
+import { settingsStatement, unpack, type SettingsRow } from "./settings";
 import { redactSourceRef } from "./redact";
 
 export interface SessionConfigInput {
@@ -161,7 +177,13 @@ export interface SessionsApi {
   flush(
     p: Principal,
     sessionId: string,
-    opts?: { scope?: string[]; force?: boolean; status?: "proposed" },
+    opts?: {
+      scope?: string[];
+      force?: boolean;
+      status?: "proposed";
+      maxChunks?: number;
+      d1Budget?: number;
+    },
   ): Promise<SessionFlushResult>;
   remove(
     p: Principal,
@@ -481,13 +503,162 @@ function matchExpr(q: string) {
   return parts.join(" OR ");
 }
 
+interface FlushTurn extends SessionScanTurn {
+  seq: number;
+}
+interface FlushUnit {
+  text: string;
+  start: number;
+  startSeq: number;
+  endSeq: number;
+  chunkIdx: number;
+  isPartialTurn: boolean;
+}
+
+function sliceLongTurn(t: FlushTurn, max: number): FlushUnit[] {
+  const parts: string[] = [];
+  let rest = t.text;
+  while (rest.length > max) {
+    const end = cut(rest, max);
+    const piece = rest.slice(0, end);
+    if (piece.trim()) parts.push(piece);
+    rest = rest.slice(end);
+  }
+  if (rest.trim()) parts.push(rest);
+  return parts.map((text, idx) => ({
+    text,
+    start: t.createdAt,
+    startSeq: t.seq,
+    endSeq: t.seq,
+    chunkIdx: idx,
+    isPartialTurn: idx < parts.length - 1,
+  }));
+}
+
+function buildFlushUnits(
+  turns: FlushTurn[],
+  chunking: "fixed" | "scan",
+): FlushUnit[] {
+  const out: FlushUnit[] = [];
+  if (chunking === "scan") {
+    const max = 4000,
+      gap = 30 * 60 * 1000;
+    let cur:
+        | {
+            text: string;
+            start: number;
+            end: number;
+            startSeq: number;
+            endSeq: number;
+          }
+        | undefined,
+      count = 0,
+      seen = new Set<string>();
+    const pushCur = () => {
+      if (cur?.text.trim())
+        out.push({
+          text: cur.text,
+          start: cur.start,
+          startSeq: cur.startSeq,
+          endSeq: cur.endSeq,
+          chunkIdx: 0,
+          isPartialTurn: false,
+        });
+      cur = undefined;
+      count = 0;
+      seen = new Set();
+    };
+    for (const t of turns) {
+      const body = t.text.replace(/^[a-z]+:\s*/, "");
+      const words = queryTerms(body).body.filter((w) => w.length > 1);
+      const shift =
+        t.role === "user" &&
+        (CUE.test(body.trimStart()) ||
+          (count >= 2 &&
+            words.length >= 3 &&
+            words.filter((w) => seen.has(w)).length / words.length < 0.15));
+      if (
+        cur &&
+        (shift ||
+          t.createdAt - cur.end >= gap ||
+          cur.text.length + 1 + t.text.length > max)
+      )
+        pushCur();
+      if (t.text.length > max) {
+        out.push(...sliceLongTurn(t, max));
+        continue;
+      }
+      if (!cur)
+        cur = {
+          text: t.text,
+          start: t.createdAt,
+          end: t.createdAt,
+          startSeq: t.seq,
+          endSeq: t.seq,
+        };
+      else {
+        cur.text += "\n" + t.text;
+        cur.end = t.createdAt;
+        cur.endSeq = t.seq;
+      }
+      count++;
+      for (const w of bodyTokens(body)) seen.add(w);
+    }
+    pushCur();
+    return out;
+  }
+  const max = 1200;
+  let cur:
+    | { text: string; start: number; startSeq: number; endSeq: number }
+    | undefined;
+  const pushCur = () => {
+    if (cur?.text.trim())
+      out.push({
+        text: cur.text,
+        start: cur.start,
+        startSeq: cur.startSeq,
+        endSeq: cur.endSeq,
+        chunkIdx: 0,
+        isPartialTurn: false,
+      });
+    cur = undefined;
+  };
+  for (const t of turns) {
+    if (cur && cur.text.length + 1 + t.text.length > max) pushCur();
+    if (t.text.length > max) {
+      out.push(...sliceLongTurn(t, max));
+      continue;
+    }
+    if (!cur)
+      cur = {
+        text: t.text,
+        start: t.createdAt,
+        startSeq: t.seq,
+        endSeq: t.seq,
+      };
+    else {
+      cur.text += "\n" + t.text;
+      cur.endSeq = t.seq;
+    }
+  }
+  pushCur();
+  return out;
+}
+
+const FLUSH_LEASE_MS = 30000;
+
 async function flushSession(
   d: SpiegelDeps,
   p: Principal,
   s: SessionRow,
   force = false,
+  opts: { maxChunks?: number; d1Budget?: number } = {},
+  meta?: { calls: number; worked: boolean },
 ): Promise<SessionFlushResult> {
-  const result = {
+  const maxChunks = bounded(opts.maxChunks, 16, 100);
+  const d1Budget = opts.d1Budget;
+  check(d1Budget === undefined || (Number.isInteger(d1Budget) && d1Budget > 0));
+  const result: SessionFlushResult = {
     sessionId: s.session_id,
     scope: s.scope_key,
     flushedSeq: s.flushed_seq,
@@ -497,74 +668,238 @@ async function flushSession(
   };
   if ((!s.document_enabled && !force) || s.flushed_seq >= s.last_seq)
     return result;
-  const rows = await read<TurnRow>(
-    d.db,
-    stmt(
-      "session.unflushed",
-      sql`SELECT seq,role,content,tool_calls_json,created_at FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>${s.flushed_seq} AND t.seq<=${s.last_seq} AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${now(d)}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
+  let d1Calls = 0;
+  const countedDb: SqlDriver = {
+    all: (q, b) => {
+      d1Calls++;
+      return d.db.all(q, b);
+    },
+    run: (q, b) => {
+      d1Calls++;
+      return d.db.run(q, b);
+    },
+    batch: (ss) => {
+      d1Calls++;
+      return d.db.batch(ss);
+    },
+  };
+  let cachedTerms: Promise<PrivacyTerms> | undefined;
+  const fd: SpiegelDeps = {
+    ...d,
+    db: d1Budget !== undefined ? countedDb : d.db,
+    privacy: {
+      ...d.privacy,
+      terms: () => {
+        if (!cachedTerms) {
+          if (d1Budget !== undefined) d1Calls++;
+          cachedTerms = d.privacy.terms();
+        }
+        return cachedTerms;
+      },
+    },
+  };
+  const lockKey = "session_flush:" + s.id,
+    holder = crypto.randomUUID(),
+    start = now(d);
+  const acquired = await write(
+    fd.db,
+    put(
+      "session.lock_acquire",
+      sql`INSERT INTO sp_queue_locks(name,holder,expires_at) VALUES(${lockKey},${holder},${start + FLUSH_LEASE_MS}) ON CONFLICT(name) DO UPDATE SET holder=excluded.holder,expires_at=excluded.expires_at WHERE expires_at<=${start}`,
     ),
   );
-  // Held turns and tool results are passed over too, or the session would stay due forever.
-  let upto = rows.length < FLUSH_TURNS ? s.last_seq : rows.at(-1)!.seq,
-    size = 0;
-  const turns: SessionScanTurn[] = [];
-  for (const r of rows) {
-    const text = render(r);
-    if (turns.length && size + text.length > FLUSH_CHARS) {
-      upto = r.seq - 1;
-      break;
-    }
-    size += text.length;
-    if (text) turns.push({ role: r.role, text, createdAt: r.created_at });
+  if (!acquired.changes) {
+    if (meta) meta.calls = d1Calls;
+    return result;
   }
-  const chunks =
-    s.chunking === "scan"
-      ? splitSessionScan(turns)
-      : splitSession(turns.map((t) => t.text).join("\n")).map((text) => ({
+  try {
+    const time = now(d);
+    const [reloaded, progressRes, turnsRes, settingsRes] = await fd.db.batch([
+      stmt(
+        "session.reload",
+        sql`SELECT s.*,EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=s.owner_ref AND u.state='suspended') owner_suspended FROM sp_sessions s WHERE s.id=${s.id} LIMIT 1`,
+      ),
+      stmt(
+        "session.progress",
+        sql`SELECT turn_seq,chunk_index FROM sp_session_progress WHERE session_pk=${s.id} LIMIT 1`,
+      ),
+      stmt(
+        "session.unflushed",
+        sql`SELECT seq,role,content,tool_calls_json,created_at FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND t.seq<=(SELECT last_seq FROM sp_sessions WHERE id=${s.id}) AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
+      ),
+      settingsStatement(),
+    ]);
+    const fresh = reloaded.rows[0] as
+      (SessionRow & { owner_suspended: number }) | undefined;
+    if (
+      !fresh ||
+      fresh.owner_suspended ||
+      (!fresh.document_enabled && !force) ||
+      fresh.flushed_seq >= fresh.last_seq
+    )
+      return result;
+    result.flushedSeq = fresh.flushed_seq;
+    const progress = progressRes.rows[0] as
+      { turn_seq: number; chunk_index: number } | undefined;
+    const rows = turnsRes.rows as TurnRow[];
+    // Held turns and tool results are passed over too, or the session would stay due forever.
+    let upto = rows.length < FLUSH_TURNS ? fresh.last_seq : rows.at(-1)!.seq,
+      size = 0;
+    const turns: FlushTurn[] = [];
+    for (const r of rows) {
+      const text = render(r);
+      if (turns.length && size + text.length > FLUSH_CHARS) {
+        upto = r.seq - 1;
+        break;
+      }
+      size += text.length;
+      if (text)
+        turns.push({
+          seq: r.seq,
+          role: r.role,
           text,
-          start: turns[0].createdAt,
-        }));
-  const extractFacts = chunks.length
-    ? (await settings(d)).config.extract?.enabled
-    : undefined;
-  const memories = store(d);
-  for (const [i, c] of chunks.entries())
-    if (c.text.trim())
-      result.retained += (
-        await memories.retain(p, {
-          scope: s.scope_key,
-          body: c.text,
+          createdAt: r.created_at,
+        });
+    }
+    const allUnits = buildFlushUnits(turns, fresh.chunking);
+    const activeProgress =
+      progress && progress.turn_seq > fresh.flushed_seq ? progress : undefined;
+    const units = activeProgress
+      ? allUnits.filter(
+          (u) =>
+            !(
+              u.endSeq < activeProgress.turn_seq ||
+              (u.startSeq === activeProgress.turn_seq &&
+                u.endSeq === activeProgress.turn_seq &&
+                u.chunkIdx < activeProgress.chunk_index)
+            ),
+        )
+      : allUnits;
+    const extractFacts = units.length
+      ? unpack(settingsRes.rows[0] as SettingsRow, fd).config.extract?.enabled
+      : undefined;
+    const memories = store(fd);
+    const nextBatch = fresh.flush_batch + 1;
+    let curFlushedSeq = fresh.flushed_seq;
+    let chunksDone = 0;
+    const seqBase = activeProgress ? activeProgress.chunk_index : 0;
+    if (!units.length) {
+      const batchStmts = [
+        put(
+          "session.flushed",
+          sql`UPDATE sp_sessions SET flushed_seq=${upto},pending_turn_ends=iif(${upto}<last_seq,pending_turn_ends,0),flush_batch=${nextBatch} WHERE id=${fresh.id} AND flushed_seq=${curFlushedSeq}`,
+        ),
+        put(
+          "session.progress_clear",
+          sql`DELETE FROM sp_session_progress WHERE session_pk=${fresh.id}`,
+        ),
+        ...(fresh.drop_saved_turns
+          ? [
+              put(
+                "session.drop",
+                sql`DELETE FROM sp_session_turns WHERE session_pk=${fresh.id} AND seq<=min(${upto},(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id})) RETURNING id`,
+              ),
+            ]
+          : []),
+      ];
+      const res = await fd.db.batch(batchStmts);
+      const dropped = fresh.drop_saved_turns ? res[2] : undefined;
+      result.flushedSeq = upto;
+      result.droppedTurns += dropped?.rows.length ?? 0;
+      if (meta) meta.worked = true;
+      return result;
+    }
+    for (let idx = 0; idx < units.length; idx++) {
+      if (chunksDone >= maxChunks) break;
+      if (d1Budget !== undefined && d1Budget - d1Calls < 6) break;
+      const u = units[idx];
+      const isLastOfBatch = idx === units.length - 1;
+      const idempotencyKey =
+        "session:" +
+        fresh.scope_key +
+        ":" +
+        fresh.session_id +
+        ":" +
+        u.startSeq +
+        ":" +
+        u.endSeq +
+        ":" +
+        u.chunkIdx;
+      const retained = await memories.retain(
+        p,
+        {
+          scope: fresh.scope_key,
+          body: u.text,
           chunk: "none",
           source: {
             type: "session",
-            ref: "session:" + s.session_id,
-            seq: s.flush_batch * 1000 + i,
+            ref: "session:" + fresh.session_id,
+            seq: fresh.flush_batch * 1000 + seqBase + chunksDone,
           },
-          mentionedAt: c.start,
+          idempotencyKey,
+          mentionedAt: u.start,
           status: "proposed",
           extractFacts,
-        })
-      ).created;
-  const [, dropped] = await d.db.batch([
-    put(
-      "session.flushed",
-      sql`UPDATE sp_sessions SET flushed_seq=${upto},pending_turn_ends=iif(${upto}<last_seq,pending_turn_ends,0),flush_batch=flush_batch+1 WHERE id=${s.id} AND flushed_seq=${s.flushed_seq}`,
-    ),
-    ...(s.drop_saved_turns
-      ? [
+        },
+        {
+          forceInternal: !!fresh.is_internal,
+          forceOwnerRef: fresh.owner_ref,
+          requireScopeMatch: true,
+          actorIndependentKey: true,
+        },
+      );
+      result.retained += retained.created;
+      chunksDone++;
+      result.chunks = chunksDone;
+      if (u.isPartialTurn) {
+        await fd.db.batch([
           put(
-            "session.drop",
-            sql`DELETE FROM sp_session_turns WHERE session_pk=${s.id} AND seq<=min(${upto},(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id})) RETURNING id`,
+            "session.progress_set",
+            sql`INSERT INTO sp_session_progress(session_pk,turn_seq,chunk_index) VALUES(${fresh.id},${u.startSeq},${u.chunkIdx + 1}) ON CONFLICT(session_pk) DO UPDATE SET turn_seq=excluded.turn_seq,chunk_index=excluded.chunk_index`,
           ),
-        ]
-      : []),
-  ]);
-  return {
-    ...result,
-    flushedSeq: upto,
-    chunks: chunks.length,
-    droppedTurns: dropped?.rows.length ?? 0,
-  };
+        ]);
+      } else {
+        const nextFlushedSeq = isLastOfBatch ? upto : u.endSeq;
+        const persistStmts = [
+          put(
+            "session.flushed",
+            sql`UPDATE sp_sessions SET flushed_seq=${nextFlushedSeq},pending_turn_ends=iif(${nextFlushedSeq}<last_seq,pending_turn_ends,0),flush_batch=${nextBatch} WHERE id=${fresh.id} AND flushed_seq=${curFlushedSeq}`,
+          ),
+          put(
+            "session.progress_clear",
+            sql`DELETE FROM sp_session_progress WHERE session_pk=${fresh.id}`,
+          ),
+          ...(fresh.drop_saved_turns
+            ? [
+                put(
+                  "session.drop",
+                  sql`DELETE FROM sp_session_turns WHERE session_pk=${fresh.id} AND seq<=min(${nextFlushedSeq},(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id})) RETURNING id`,
+                ),
+              ]
+            : []),
+        ];
+        const res = await fd.db.batch(persistStmts);
+        const dropped = fresh.drop_saved_turns ? res[2] : undefined;
+        curFlushedSeq = nextFlushedSeq;
+        result.flushedSeq = curFlushedSeq;
+        result.droppedTurns += dropped?.rows.length ?? 0;
+      }
+      if (meta) meta.worked = true;
+    }
+    return result;
+  } finally {
+    try {
+      await write(
+        fd.db,
+        put(
+          "session.lock_release",
+          sql`DELETE FROM sp_queue_locks WHERE name=${lockKey} AND holder=${holder}`,
+        ),
+      );
+    } finally {
+      if (meta) meta.calls = d1Calls;
+    }
+  }
 }
 
 /** Learns from sessions that went quiet. Who appended is not recorded, so the result is only ever proposed. */
@@ -578,7 +913,12 @@ export async function flushDueSessions(
   } = {},
 ) {
   const idle = opts.idleMs ?? 600000;
-  check(Number.isSafeInteger(idle) && idle >= 0);
+  check(
+    Number.isSafeInteger(idle) &&
+      idle >= 0 &&
+      (opts.d1Budget === undefined ||
+        (Number.isInteger(opts.d1Budget) && opts.d1Budget > 0)),
+  );
   const due = await read<SessionRow>(
     d.db,
     stmt(
@@ -587,20 +927,35 @@ export async function flushDueSessions(
     ),
   );
   const out = { sessions: 0, chunks: 0, retained: 0, failed: 0 };
-  for (const s of due)
+  let remaining = opts.d1Budget !== undefined ? opts.d1Budget - 1 : undefined;
+  for (const s of due) {
+    if (remaining !== undefined && remaining < 6) break;
     try {
       const p: Principal = {
         ref: "system",
         kind: "owner",
         scopeKeys: [s.scope_key],
       };
-      const r = await flushSession(d, p, s, false);
-      out.sessions++;
-      out.chunks += r.chunks;
-      out.retained += r.retained;
+      const meta = { calls: 0, worked: false };
+      const r = await flushSession(
+        d,
+        p,
+        s,
+        false,
+        { maxChunks: opts.maxChunks, d1Budget: remaining },
+        meta,
+      );
+      if (remaining !== undefined)
+        remaining = Math.max(0, remaining - meta.calls);
+      if (meta.worked) {
+        out.sessions++;
+        out.chunks += r.chunks;
+        out.retained += r.retained;
+      }
     } catch {
       out.failed++;
     }
+  }
   return out;
 }
 
@@ -608,21 +963,41 @@ export async function sweepExpiredSessionTurns(
   d: SpiegelDeps,
   opts: { limit?: number } = {},
 ) {
+  const lim = bounded(opts.limit, 200, 500),
+    time = now(d);
   // D1 counts trigger and cascade changes too, so deleted rows are counted from RETURNING.
-  const rows = await read(
-    d.db,
+  const [turns] = await d.db.batch([
     stmt(
       "session.sweep",
-      sql`DELETE FROM sp_session_turns WHERE id IN (SELECT id FROM sp_session_turns WHERE expires_at IS NOT NULL AND expires_at<=${now(d)} ORDER BY expires_at LIMIT ${bounded(opts.limit, 200, 500)}) RETURNING id`,
+      sql`DELETE FROM sp_session_turns WHERE id IN (SELECT id FROM sp_session_turns WHERE expires_at IS NOT NULL AND expires_at<=${time} ORDER BY expires_at LIMIT ${lim}) RETURNING id`,
     ),
+    stmt(
+      "session.sweep_seen",
+      sql`DELETE FROM sp_session_seen WHERE rowid IN (SELECT rowid FROM sp_session_seen WHERE expires_at IS NOT NULL AND expires_at<=${time} ORDER BY expires_at LIMIT ${lim})`,
+    ),
+  ]);
+  return { deleted: turns.rows.length };
+}
+
+async function checkSessionId(
+  d: SpiegelDeps,
+  sessionId: string,
+  preloaded?: PrivacyTerms | null,
+) {
+  check(validId(sessionId));
+  const terms =
+    preloaded !== undefined ? preloaded : await safeTerms(d.privacy);
+  check(
+    !!terms && redactSourceRef("session:" + sessionId, terms).state === "clean",
+    "PRIVACY_HOLD",
   );
-  return { deleted: rows.length };
+  return terms;
 }
 
 export function sessions(d: SpiegelDeps): SessionsApi {
   const db = d.db;
   async function find(p: Principal, sessionId: string, scope?: string[]) {
-    check(validId(sessionId));
+    await checkSessionId(d, sessionId);
     const rows = await read<SessionRow>(
       db,
       stmt(
@@ -662,18 +1037,29 @@ export function sessions(d: SpiegelDeps): SessionsApi {
     });
     check(decision.allowed, "FORBIDDEN");
     const key = decision.forceScope ?? req.scope,
-      terms = await safeTerms(d.privacy);
-    check(
-      !!terms &&
-        redactSourceRef("session:" + req.sessionId, terms).state === "clean",
-      "PRIVACY_HOLD",
-    );
+      terms = await checkSessionId(d, req.sessionId);
+    for (const m of req.messages) {
+      check(redactSourceRef(m.id, terms).state === "clean", "PRIVACY_HOLD");
+      if (m.toolCallId !== undefined)
+        check(
+          redactSourceRef(m.toolCallId, terms).state === "clean",
+          "PRIVACY_HOLD",
+        );
+      for (const c of m.toolCalls ?? [])
+        if (c.id !== undefined)
+          check(redactSourceRef(c.id, terms).state === "clean", "PRIVACY_HOLD");
+    }
     const scrubbed = (s: string) =>
       s ? scrub(d.privacy, terms, s) : { text: "", state: "clean" as const };
     const scrubMetaValue = (v: unknown): { value: unknown; held: boolean } => {
       if (typeof v === "string") {
         const r = scrubbed(v);
         return { value: r.text, held: r.state === "held" };
+      }
+      if (typeof v === "number") {
+        const r = scrubbed(String(v));
+        if (r.state === "held") return { value: null, held: true };
+        return { value: r.state === "redacted" ? r.text : v, held: false };
       }
       if (Array.isArray(v)) {
         const out: unknown[] = [];
@@ -758,7 +1144,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         ),
         stmt(
           "session.seen",
-          sql`SELECT t.client_msg_id id FROM sp_sessions s CROSS JOIN sp_session_turns t ON t.session_pk=s.id WHERE ${at} AND t.client_msg_id IN ${ids(input.map((m) => m.id))}`,
+          sql`SELECT t.client_msg_id id FROM sp_sessions s CROSS JOIN sp_session_turns t ON t.session_pk=s.id WHERE ${at} AND t.client_msg_id IN ${ids(input.map((m) => m.id))} UNION SELECT k.client_msg_id id FROM sp_sessions s CROSS JOIN sp_session_seen k ON k.session_pk=s.id WHERE ${at} AND k.client_msg_id IN ${ids(input.map((m) => m.id))}`,
           "visible",
         ),
       ]);
@@ -796,6 +1182,10 @@ export function sessions(d: SpiegelDeps): SessionsApi {
             "session.turn",
             sql`INSERT INTO sp_session_turns(session_pk,scope_key,seq,client_msg_id,role,content,tool_calls_json,tool_call_id,tool_name,tool_output,privacy_state,turn_end,created_at,expires_at)
  SELECT s.id,s.scope_key,s.last_seq-${back},${m.id},${m.role},${m.content.text},${m.state === "held" ? "[]" : m.calls.text},${m.callId},${m.toolName},${m.output.text},${m.state},${+(!!req.turnEnd && !back)},${created},iif(s.retention_days>0,${created}+s.retention_days*86400000,NULL) FROM sp_sessions s WHERE s.id=${s.id}`,
+          ),
+          put(
+            "session.seen_insert",
+            sql`INSERT INTO sp_session_seen(session_pk,client_msg_id,expires_at) SELECT s.id,${m.id},iif(s.retention_days>0,${created}+s.retention_days*86400000,NULL) FROM sp_sessions s WHERE s.id=${s.id}`,
           ),
         );
         if (m.state === "held") continue;
@@ -905,7 +1295,10 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         scope = scopeOf(req.scope);
       const empty = { hits: [], totalReturned: 0 };
       if (p.kind === "link") return empty;
-      const q = scrub(d.privacy, await safeTerms(d.privacy), req.query);
+      const terms = await safeTerms(d.privacy);
+      if (req.sessionId !== undefined)
+        await checkSessionId(d, req.sessionId, terms);
+      const q = scrub(d.privacy, terms, req.query);
       const expr = q.state === "held" ? "" : matchExpr(q.text);
       if (!expr) return empty;
       const time = now(d);
@@ -967,11 +1360,16 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       writer(p);
       check(
         (opts.force === undefined || typeof opts.force === "boolean") &&
-          (opts.status === undefined || opts.status === "proposed"),
+          (opts.status === undefined || opts.status === "proposed") &&
+          (opts.d1Budget === undefined ||
+            (Number.isInteger(opts.d1Budget) && opts.d1Budget > 0)),
       );
       const s = await find(p, sessionId, opts.scope);
       check(s, "FORBIDDEN");
-      return flushSession(d, p, s, opts.force);
+      return flushSession(d, p, s, opts.force, {
+        maxChunks: opts.maxChunks,
+        d1Budget: opts.d1Budget,
+      });
     },
     async remove(p, sessionId, opts = {}) {
       writer(p);

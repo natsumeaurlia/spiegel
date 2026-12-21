@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { test, expect, afterAll } from "bun:test";
 import { appendFileSync } from "node:fs";
+import { createSpiegel } from "../src";
 import { sqlite } from "../src/drivers/sqlite";
 import { ensureSchema } from "../src/schema";
 import { defaultPrivacy, keysetPolicy } from "../src/policy";
@@ -958,4 +959,317 @@ test("sessions reject dot IDs and PII sessionIds, keep flushes proposed, scrub m
   expect(flushedExp.source_ref).toBe("session:expiring");
   expect(flushedExp.body).toContain("Fresh marigoldcontext");
   expect(flushedExp.body).not.toContain("Old marigoldcontext");
+});
+
+test("P1 S1: idle and manual flush inherit session owner_ref and is_internal and reject scope conflicts", async () => {
+  const { api, d, db, clock } = await fixture();
+  const spiegel = createSpiegel(d);
+  const personalUser = member("user:p", ["user:p"]);
+  const otherOwner: Principal = {
+    kind: "owner",
+    ref: "owner:2",
+    scopeKeys: ["user:p", "space"],
+  };
+
+  // Personal scope created by user:p and flushed by idle cron inherits owner_ref='user:p' (never 'system').
+  await api.append(personalUser, {
+    scope: "user:p",
+    sessionId: "personal.cron",
+    messages: [say("u1", "user", "Personal ledger note for quartzcheck")],
+  });
+  clock.now += 11 * MIN;
+  expect((await flushDueSessions(d)).sessions).toBe(1);
+  const [scopeRow] = await db.all<{ owner_ref: string | null }>(
+    "SELECT owner_ref FROM sp_scopes WHERE scope_key='user:p'",
+  );
+  const [memRow] = await db.all<{
+    id: number;
+    owner_ref: string | null;
+    is_internal: number;
+    status: string;
+  }>(
+    "SELECT id,owner_ref,is_internal,status FROM sp_memories WHERE scope_key='user:p'",
+  );
+  expect(scopeRow.owner_ref).toBe("user:p");
+  expect(memRow).toMatchObject({
+    owner_ref: "user:p",
+    is_internal: 0,
+    status: "proposed",
+  });
+
+  // Approve and then suspend user:p: another owner with user:p scope cannot read either the session or the memory.
+  await spiegel.decide(otherOwner, memRow.id, "approve");
+  expect(await spiegel.get(otherOwner, memRow.id)).not.toBeNull();
+  await db.run(
+    "INSERT INTO sp_principals(ref,kind,state) VALUES('user:p','member','suspended')",
+  );
+  expect(await api.get(otherOwner, "personal.cron")).toBeNull();
+  expect(await spiegel.get(otherOwner, memRow.id)).toBeNull();
+
+  // Session with is_internal=1 on a scope whose sp_scopes row does not exist yet creates an internal memory hidden from agents.
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "internal.fresh",
+    messages: [say("if1", "user", "Internal fresh space secret")],
+  });
+  await db.run(
+    "UPDATE sp_sessions SET is_internal=1 WHERE session_id='internal.fresh'",
+  );
+  await api.flush(owner, "internal.fresh");
+  const [intMem] = await db.all<{ id: number; is_internal: number }>(
+    "SELECT id,is_internal FROM sp_memories WHERE source_ref='session:internal.fresh'",
+  );
+  expect(intMem.is_internal).toBe(1);
+  await spiegel.decide(owner, intMem.id, "approve");
+  expect(await spiegel.get(agent, intMem.id)).toBeNull();
+  expect(await spiegel.get(owner, intMem.id)).not.toBeNull();
+
+  // When an existing sp_scopes row has is_internal=0, a conflicting is_internal=1 session stops memory creation.
+  await db.run("UPDATE sp_scopes SET is_internal=0 WHERE scope_key='space'");
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "internal.conflict",
+    messages: [say("ic1", "user", "Conflicting internal session content")],
+  });
+  await db.run(
+    "UPDATE sp_sessions SET is_internal=1 WHERE session_id='internal.conflict'",
+  );
+  await expect(api.flush(owner, "internal.conflict")).rejects.toThrow(
+    "FORBIDDEN",
+  );
+  clock.now += 11 * MIN;
+  expect((await flushDueSessions(d)).failed).toBe(1);
+  expect(
+    await db.all(
+      "SELECT id FROM sp_memories WHERE source_ref='session:internal.conflict'",
+    ),
+  ).toEqual([]);
+});
+
+test("P1 F1: incremental per-chunk cursor, sp_session_progress and d1Budget make monotonic progress on 60-turn scan and 20k-char turn", async () => {
+  const { api, d, db, clock, memories } = await fixture();
+
+  // 60-turn scan session where every turn opens a new task.
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "scan.sixty",
+    session: { chunking: "scan" },
+    messages: Array.from({ length: 60 }, (_, i) =>
+      say("s" + i, "user", `Next task number ${i} with unique payload ${i}`),
+    ),
+  });
+  clock.now += 11 * MIN;
+
+  // Enforce a strict 30-call D1 budget per tick and verify every tick stays within budget and makes monotonic progress.
+  let prevFlushed = 0;
+  let ticks = 0;
+  while (prevFlushed < 60 && ticks < 20) {
+    let calls = 0;
+    const boundedDeps: SpiegelDeps = {
+      ...d,
+      db: {
+        all: (s, b) => {
+          calls++;
+          return db.all(s, b);
+        },
+        run: (s, b) => {
+          calls++;
+          return db.run(s, b);
+        },
+        batch: (ss) => {
+          calls++;
+          return db.batch(ss);
+        },
+      },
+      privacy: {
+        ...d.privacy,
+        terms: () => {
+          calls++;
+          return d.privacy.terms();
+        },
+      },
+    };
+    const r = await flushDueSessions(boundedDeps, {
+      limit: 1,
+      d1Budget: 30,
+    });
+    expect(calls).toBeLessThanOrEqual(30);
+    expect(r.failed).toBe(0);
+    const cur = (await api.get(owner, "scan.sixty"))!.session.flushedSeq;
+    expect(cur).toBeGreaterThan(prevFlushed);
+    prevFlushed = cur;
+    ticks++;
+  }
+  expect(prevFlushed).toBe(60);
+  const scanMems = (await memories()).filter(
+    (m) => m.source_ref === "session:scan.sixty",
+  );
+  expect(scanMems).toHaveLength(60);
+
+  // Single 20,000-char turn (scan > 4,000 chars) persists sp_session_progress and resumes cleanly across tight budgets.
+  const huge = Array.from(
+    { length: 400 },
+    (_, i) => `segment_${String(i).padStart(3, "0")} ` + "x".repeat(36),
+  ).join("\n");
+  expect(huge.length).toBeGreaterThan(19000);
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "long.turn",
+    session: { chunking: "scan" },
+    messages: [say("big1", "user", huge)],
+  });
+  const firstStep = await api.flush(owner, "long.turn", {
+    maxChunks: 2,
+    d1Budget: 12,
+  });
+  expect(firstStep.chunks).toBe(2);
+  expect(firstStep.flushedSeq).toBe(0);
+  const prog = await db.all<{ turn_seq: number; chunk_index: number }>(
+    "SELECT turn_seq,chunk_index FROM sp_session_progress",
+  );
+  expect(prog).toEqual([{ turn_seq: 1, chunk_index: 2 }]);
+
+  let longTicks = 1;
+  while ((await api.get(owner, "long.turn"))!.session.flushedSeq < 1) {
+    await api.flush(owner, "long.turn", { maxChunks: 2, d1Budget: 12 });
+    longTicks++;
+    expect(longTicks).toBeLessThan(10);
+  }
+  expect(await db.all("SELECT * FROM sp_session_progress")).toEqual([]);
+  const longMems = (await memories()).filter(
+    (m) => m.source_ref === "session:long.turn",
+  );
+  expect(longMems.length).toBeGreaterThanOrEqual(5);
+  expect(longMems.map((m) => m.body).join("\n")).toBe("user: " + huge);
+});
+
+test("P2 S2 & S3: numeric metadata scrubbed, non-clean dedupe IDs rejected, and sessionId PII checked on all methods", async () => {
+  const { api, db } = await fixture();
+  await db.run(
+    "INSERT INTO sp_private_terms(term,kind) VALUES('safeword','private')",
+  );
+
+  // Numeric metadata with phone/personal-number digits is held (never stored raw); clean numbers remain numbers.
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "num.held",
+    session: { metadata: { nested: { phone: 12345678901 }, ok: 42 } },
+    messages: [say("nh1", "user", "Check numeric metadata hold")],
+  });
+  expect((await api.get(owner, "num.held"))!.session.metadata).toEqual({});
+
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "num.mynum",
+    session: { metadata: { mynum: 123456789012 } },
+    messages: [say("nm1", "user", "Check 12-digit numeric metadata hold")],
+  });
+  expect((await api.get(owner, "num.mynum"))!.session.metadata).toEqual({});
+
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "num.clean",
+    session: { metadata: { count: 42, year: 2026 } },
+    messages: [say("nc1", "user", "Check clean numeric metadata")],
+  });
+  expect((await api.get(owner, "num.clean"))!.session.metadata).toEqual({
+    count: 42,
+    year: 2026,
+  });
+
+  // Non-clean dedupe IDs (id, toolCallId, toolCalls[].id) are rejected with PRIVACY_HOLD before storing.
+  for (const msg of [
+    say("b@example.com", "user", "hello"),
+    say("ok1", "tool", "ok", { toolCallId: "c@example.com" }),
+    say("ok2", "assistant", "calling", {
+      toolCalls: [{ id: "d@example.com", name: "lookup" }],
+    }),
+    say("safeword-1", "user", "hello"),
+  ]) {
+    await expect(
+      api.append(owner, {
+        scope: "space",
+        sessionId: "dedupe.reject",
+        messages: [msg],
+      }),
+    ).rejects.toThrow("PRIVACY_HOLD");
+  }
+  expect(await api.get(owner, "dedupe.reject")).toBeNull();
+
+  // Consistent PRIVACY_HOLD for PII sessionIds across get, flush, remove, and search.
+  for (const pii of [
+    "taro@example.com",
+    "test-090-1234-5678",
+    "test_090-1234-5678",
+    "safeword",
+  ]) {
+    await expect(api.get(owner, pii)).rejects.toThrow("PRIVACY_HOLD");
+    await expect(api.flush(owner, pii)).rejects.toThrow("PRIVACY_HOLD");
+    await expect(api.remove(owner, pii)).rejects.toThrow("PRIVACY_HOLD");
+    await expect(
+      api.search(owner, { query: "hello", sessionId: pii }),
+    ).rejects.toThrow("PRIVACY_HOLD");
+  }
+});
+
+test("P2 S4: flush lease + actor-independent key prevent concurrent duplicates and sp_session_seen preserves dropSavedTurns idempotency", async () => {
+  const { api, d, db, clock, memories } = await fixture();
+
+  // Concurrent manual flush and idle cron flush never produce duplicate memories.
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "race.flush",
+    messages: [say("r1", "user", "Concurrent flush deduplication test")],
+  });
+  await Promise.all([
+    api.flush(owner, "race.flush"),
+    flushDueSessions(d, { idleMs: 0 }),
+  ]);
+  const raceMems = (await memories()).filter(
+    (m) => m.source_ref === "session:race.flush",
+  );
+  expect(raceMems).toHaveLength(1);
+  // Lease is released after flush completes.
+  expect(
+    await db.all(
+      "SELECT name FROM sp_queue_locks WHERE name LIKE 'session_flush:%'",
+    ),
+  ).toEqual([]);
+
+  // With dropSavedTurns: true, retrying an already-flushed client_msg_id skips via sp_session_seen.
+  const dropReq = {
+    scope: "space",
+    sessionId: "drop.dedupe",
+    session: { dropSavedTurns: true, retentionDays: 1 },
+    messages: [say("dd1", "user", "Keep idempotent after dropping turns")],
+  };
+  expect(await api.append(owner, dropReq)).toMatchObject({
+    inserted: 1,
+    skipped: 0,
+  });
+  expect(await api.flush(owner, "drop.dedupe")).toMatchObject({
+    retained: 1,
+    droppedTurns: 1,
+  });
+  expect(await api.append(owner, dropReq)).toMatchObject({
+    inserted: 0,
+    skipped: 1,
+  });
+  expect(await api.flush(owner, "drop.dedupe")).toMatchObject({
+    chunks: 0,
+    retained: 0,
+  });
+  expect(
+    (await memories()).filter((m) => m.source_ref === "session:drop.dedupe"),
+  ).toHaveLength(1);
+
+  // Sweeping expired turns also sweeps expired sp_session_seen rows (keeping non-expired ones).
+  clock.now += 2 * DAY;
+  await sweepExpiredSessionTurns(d);
+  expect(await db.all("SELECT client_msg_id FROM sp_session_seen")).toEqual([
+    { client_msg_id: "r1" },
+  ]);
+  clock.now += 6 * DAY;
+  await sweepExpiredSessionTurns(d);
+  expect(await db.all("SELECT client_msg_id FROM sp_session_seen")).toEqual([]);
 });
