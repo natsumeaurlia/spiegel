@@ -14,6 +14,7 @@ import {
   sessionWindowSchema,
   sessionBoundariesSchema,
   sessionReviewBoundariesSchema,
+  containmentSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -79,6 +80,10 @@ try {
     sessionReviewBoundariesSchema.join("").replace(/\s/g, ""),
     file("0012_session_review_boundaries.sql"),
   );
+  assert.equal(
+    containmentSchema.join("").replace(/\s/g, ""),
+    file("0013_containment.sql"),
+  );
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
   for (const s of [
     ...hardeningSchema,
@@ -92,6 +97,7 @@ try {
     ...sessionWindowSchema,
     ...sessionBoundariesSchema,
     ...sessionReviewBoundariesSchema,
+    ...containmentSchema,
   ])
     await db.run(s);
   const migrations = await db.all(
@@ -112,6 +118,7 @@ try {
       "0010_session_window",
       "0011_session_boundaries",
       "0012_session_review_boundaries",
+      "0013_containment",
     ],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));
@@ -294,6 +301,12 @@ try {
       if (
         name === "session.sweep_boundaries" &&
         /^SCAN (?:exp|sess|bounds|g)\b/.test(detail)
+      )
+        return true;
+      // One-time migration 0013 backfills of pre-containment agent, session and derived AI rows.
+      if (
+        /^schema\.0013\.[678]$/.test(name) &&
+        /^SCAN sp_memories\b/.test(detail)
       )
         return true;
       if (isConstantFalse(sql)) return true;

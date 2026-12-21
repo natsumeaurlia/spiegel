@@ -13,7 +13,14 @@ import type {
 } from "./types";
 import { sql, raw, stmt, read, write, check } from "./driver";
 import { now, store } from "./store";
-import { visible, columns, safeTerms, scrub, type Row } from "./policy";
+import {
+  visible,
+  columns,
+  safeTerms,
+  scrub,
+  unconfirmedBy,
+  type Row,
+} from "./policy";
 import { detectInstructionInjection } from "./poisoning";
 import { settings, reserve, timed } from "./settings";
 import { normTag } from "./text";
@@ -306,7 +313,7 @@ type Pin = {
   scope_key: string;
 };
 const pinned = (pin: Pin, alias = "m") =>
-  sql`${raw(alias)}.id=${pin.id} AND ${raw(alias)}.version=${pin.version} AND ${raw(alias)}.scope_generation=${pin.scope_generation} AND ${raw(alias)}.scope_key=${pin.scope_key} AND ${raw(alias)}.status='approved' AND ${raw(alias)}.privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=${raw(alias)}.owner_ref AND u.state='suspended')`;
+  sql`${raw(alias)}.id=${pin.id} AND ${raw(alias)}.version=${pin.version} AND ${raw(alias)}.scope_generation=${pin.scope_generation} AND ${raw(alias)}.scope_key=${pin.scope_key} AND ${raw(alias)}.status='approved' AND ${raw(alias)}.privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref IN (${raw(alias)}.owner_ref,${unconfirmedBy(alias)}) AND u.state='suspended')`;
 async function live(
   d: SpiegelDeps,
   s: Settings,
@@ -400,7 +407,7 @@ async function embed(
     const [done] = await d.db.batch([
       stmt(
         "media.vector",
-        sql`UPDATE sp_memories SET vector_id=${id},sync_state='synced' WHERE id=${pin.id} AND version=${pin.version} AND scope_generation=${pin.scope_generation} AND scope_key=${pin.scope_key} AND status='approved' AND privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=sp_memories.owner_ref AND state='suspended') AND ${consented(s, "vector")}`,
+        sql`UPDATE sp_memories SET vector_id=${id},sync_state='synced' WHERE id=${pin.id} AND version=${pin.version} AND scope_generation=${pin.scope_generation} AND scope_key=${pin.scope_key} AND status='approved' AND privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref IN (sp_memories.owner_ref,iif(sp_memories.authority='observed',sp_memories.proposed_by,NULL)) AND state='suspended') AND ${consented(s, "vector")}`,
       ),
       release(id, pin.id),
     ]);

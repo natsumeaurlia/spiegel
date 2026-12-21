@@ -7,7 +7,7 @@ import type {
 } from "./types";
 import { sql, raw, stmt, hash, bounded, check, day, ms } from "./driver";
 import { type Row, boundary, quote, safeTerms, scrub } from "./policy";
-import { now, indexStatements, enqueue } from "./store";
+import { AUTO_KINDS, now, indexStatements, enqueue } from "./store";
 import { reserve } from "./settings";
 import { detectInstructionInjection } from "./poisoning";
 import { language, normTag } from "./text";
@@ -138,7 +138,7 @@ export function shouldExtractFacts(
 const extractedStmt = (m: Row, markTime: number) =>
   stmt(
     "fact.extracted",
-    sql`INSERT INTO sp_memory_state(memory_id,extracted_version) SELECT id,version FROM sp_memories WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} AND status='approved' AND privacy_state IN ('clean','redacted') AND lifecycle='current' AND (valid_until IS NULL OR valid_until>${markTime}) AND (expires_at IS NULL OR expires_at>${markTime}) AND NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=sp_memories.owner_ref AND sp.state='suspended') ON CONFLICT(memory_id) DO UPDATE SET extracted_version=excluded.extracted_version`,
+    sql`INSERT INTO sp_memory_state(memory_id,extracted_version) SELECT id,version FROM sp_memories WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} AND status='approved' AND privacy_state IN ('clean','redacted') AND lifecycle='current' AND (valid_until IS NULL OR valid_until>${markTime}) AND (expires_at IS NULL OR expires_at>${markTime}) AND NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref IN (sp_memories.owner_ref,iif(sp_memories.authority='observed',sp_memories.proposed_by,NULL)) AND sp.state='suspended') ON CONFLICT(memory_id) DO UPDATE SET extracted_version=excluded.extracted_version`,
   );
 export const extractAtomicFacts = (d: SpiegelDeps, m: Row, s: Settings) =>
   extractAtomicFactsBatch(d, [m], s);
@@ -243,6 +243,8 @@ export async function extractAtomicFactsBatch(
             m.scope_key,
             m.is_internal,
             m.owner_ref ?? null,
+            // One writer's text must not decide what is filed under another's.
+            m.authority === "observed" ? m.proposed_by : null,
             visMap.get(m.id) ?? "[]",
           ])
         : "single";
@@ -342,11 +344,14 @@ export async function extractAtomicFactsBatch(
           occurred_end:
             start !== null && end !== null && end < start ? null : end,
         };
-        const status = detectInstructionInjection(
-          [title, clean, name, ...kept].join("\n"),
-        )
-          ? "proposed"
-          : "approved";
+        // A rule read out of something no person confirmed waits for one, like a rule an agent writes itself.
+        const status =
+          detectInstructionInjection(
+            [title, clean, name, ...kept].join("\n"),
+          ) ||
+          (m.authority === "observed" && !AUTO_KINDS.has(fields.kind))
+            ? "proposed"
+            : "approved";
         const fp = await hash(
           "fact:" +
             m.id +
@@ -366,8 +371,8 @@ export async function extractAtomicFactsBatch(
           insertStmt: put(
             "fact.insert",
             sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,lifecycle,mentioned_at,valid_from,valid_until,expires_at,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(names.join(","))})
- SELECT ${marker},p.scope_key,p.is_internal,p.owner_ref,'ai',${status === "approved" ? m.authority : "candidate"},${status},${await hash(JSON.stringify([fields, kept]))},${fp},p.source_ref,p.source_seq,p.lifecycle,p.mentioned_at,p.valid_from,p.valid_until,p.expires_at,'system',${status === "approved" ? m.approved_by : null},${status === "approved" ? time : null},${time},${time},${raw(names.map(() => "?").join(","), ...Object.values(fields))}
- FROM sp_memories p WHERE p.id=${m.id} AND p.version=${m.version} AND p.scope_generation=${m.scope_generation} AND p.status='approved' AND p.privacy_state IN ('clean','redacted') AND p.lifecycle='current' AND (p.valid_until IS NULL OR p.valid_until>${time}) AND (p.expires_at IS NULL OR p.expires_at>${time}) AND NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=p.owner_ref AND sp.state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id`,
+ SELECT ${marker},p.scope_key,p.is_internal,p.owner_ref,'ai',${status === "approved" ? m.authority : "candidate"},${status},${await hash(JSON.stringify([fields, kept]))},${fp},p.source_ref,p.source_seq,p.lifecycle,p.mentioned_at,p.valid_from,p.valid_until,p.expires_at,${m.authority === "observed" ? m.proposed_by : "system"},${status === "approved" ? m.approved_by : null},${status === "approved" ? time : null},${time},${time},${raw(names.map(() => "?").join(","), ...Object.values(fields))}
+ FROM sp_memories p WHERE p.id=${m.id} AND p.version=${m.version} AND p.scope_generation=${m.scope_generation} AND p.status='approved' AND p.privacy_state IN ('clean','redacted') AND p.lifecycle='current' AND (p.valid_until IS NULL OR p.valid_until>${time}) AND (p.expires_at IS NULL OR p.expires_at>${time}) AND NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref IN (p.owner_ref,iif(p.authority='observed',p.proposed_by,NULL)) AND sp.state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id`,
           ),
           rest: [
             put(

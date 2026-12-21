@@ -201,7 +201,10 @@ export async function brief(
     append(
       k,
       records.filter(
-        (x) => x.kind === k && (x.approved_at ?? 0) <= s.brief_epoch_at,
+        (x) =>
+          x.kind === k &&
+          x.authority !== "observed" &&
+          (x.approved_at ?? 0) <= s.brief_epoch_at,
       ),
       true,
     );
@@ -209,7 +212,9 @@ export async function brief(
     "append",
     records.filter(
       (x) =>
-        ordered.includes(x.kind) && (x.approved_at ?? 0) > s.brief_epoch_at,
+        ordered.includes(x.kind) &&
+        x.authority !== "observed" &&
+        (x.approved_at ?? 0) > s.brief_epoch_at,
     ),
     true,
   );
@@ -220,7 +225,7 @@ export async function brief(
   };
   append(
     "exception",
-    records.filter((x) => x.kind === "exception"),
+    records.filter((x) => x.kind === "exception" && x.authority !== "observed"),
   );
   append(
     "index",

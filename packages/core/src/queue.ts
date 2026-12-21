@@ -59,7 +59,7 @@ async function remove(d: SpiegelDeps, r: Removal) {
  */
 const covered = sql`EXISTS(SELECT 1 FROM sp_memory_state x WHERE x.memory_id=p.id AND x.extracted_version=p.version) AND NOT EXISTS(SELECT 1 FROM sp_media_assets a WHERE a.memory_id=p.id) AND EXISTS(SELECT 1 FROM sp_edges e CROSS JOIN sp_memories f ON f.id=e.src_id WHERE e.dst_id=p.id AND e.dst_version=p.version AND e.relation='derived_from' AND f.status='approved' AND f.vector_id IS NOT NULL)`;
 const validAiParents = (memoryId: number, time: number) =>
-  sql`(EXISTS(SELECT 1 FROM sp_digest_members dm WHERE dm.digest_id=${memoryId}) AND NOT EXISTS(SELECT 1 FROM sp_digest_members dm LEFT JOIN sp_memories pm ON pm.id=dm.memory_id WHERE dm.digest_id=${memoryId} AND ((pm.id IS NULL OR pm.status<>'approved' OR pm.privacy_state NOT IN ('clean','redacted') OR pm.lifecycle<>'current') OR (pm.version<>dm.memory_version OR pm.expires_at<=${time} OR pm.valid_until<=${time} OR EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=pm.owner_ref AND sp.state='suspended')))))`;
+  sql`(EXISTS(SELECT 1 FROM sp_digest_members dm WHERE dm.digest_id=${memoryId}) AND NOT EXISTS(SELECT 1 FROM sp_digest_members dm LEFT JOIN sp_memories pm ON pm.id=dm.memory_id WHERE dm.digest_id=${memoryId} AND ((pm.id IS NULL OR pm.status<>'approved' OR pm.privacy_state NOT IN ('clean','redacted') OR pm.lifecycle<>'current') OR (pm.version<>dm.memory_version OR pm.expires_at<=${time} OR pm.valid_until<=${time} OR EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref IN (pm.owner_ref,iif(pm.authority='observed',pm.proposed_by,NULL)) AND sp.state='suspended')))))`;
 export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
   const target = await d.privacy.outbound(m, s);
   const startTime = now(d);
@@ -537,6 +537,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
                   m.scope_key,
                   m.is_internal,
                   m.owner_ref ?? null,
+                  m.authority === "observed" ? m.proposed_by : null,
                   m.source_ref,
                   m.source_keys,
                 ]),

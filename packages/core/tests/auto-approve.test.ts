@@ -69,7 +69,7 @@ const distillGen: Generator = {
       } as T;
     return {
       keep: true,
-      kind: "decision",
+      kind: "fact",
       title: "Release schedule",
       memory: "Cobalt lantern deployment runs on Tuesdays at 10:00 JST.",
       evidence: "Cobalt lantern deployment runs on Tuesdays",

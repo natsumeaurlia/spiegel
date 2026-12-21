@@ -25,7 +25,7 @@ bun packages/cli/src/index.ts deploy --name my-spiegel --free
 
 1. creates or reuses the D1 database named after the deployment,
 2. creates the optional resources given with `--with` (`vectorize`, `r2`, `agent-memory`); `--free` always adds Vectorize,
-3. applies the D1 migrations (`0001_init.sql` to `0012_session_review_boundaries.sql`),
+3. applies the D1 migrations (`0001_init.sql` to `0013_containment.sql`),
 4. stores a fresh random `SETUP_TOKEN` secret and prints it once,
 5. deploys the Worker and checks `/api/status`.
 
@@ -43,6 +43,7 @@ v3 adds eight migrations and no required binding:
 - `0010_session_window.sql`: `sp_session_window` (legacy single-boundary table pinning the ending turn `seq` of an in-progress flush page).
 - `0011_session_boundaries.sql`: `sp_session_boundaries` (backfilling live `sp_session_window` rows, clearing `sp_session_window`, and storing ordered turn-`seq` boundaries for both active page ends and inspected review ceilings so neither bounded resumes nor later appends cross inspected chunk boundaries).
 - `0012_session_review_boundaries.sql`: one-time backfill of legacy pre-0012 `sp_session_review` interval ends (`seq > 0`, `flushed_seq < seq <= last_seq`, no reviewed `seq + 1 <= last_seq`) into `sp_session_boundaries`, gated by `sp_migrations` so re-applying it never turns new per-turn `append({ status: "proposed" })` marks into boundaries.
+- `0013_containment.sql`: adds `sp_session_authors` (per-run turn writer tracking for session flushes), `idx_sp_memories_notes`, `idx_sp_memories_unconfirmed`, triggers `sp_writer_suspending`, `sp_writer_suspended` and `sp_writer_resumed` (hiding and clearing copies of `authority='observed'` rows when a writer is suspended and re-queuing sync on resume), and one-time `sp_migrations`-gated backfills marking prior self-approved agent rows, `system`-flushed session rows and their derived AI facts as `observed` (preserving rows whose current revision was edited by another principal).
 
 All eight are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker checks `sp_migrations` in a single query on cold start and applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
 

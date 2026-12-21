@@ -1228,7 +1228,9 @@ export async function recall(
       evidence: x.rule ? ruleEvidence[x.rule] : "context",
       match_legs: x.legs.map((l) => l.leg),
       conflicts,
-      denied_by: conflicts.filter((id) => rows.get(id)?.kind === "denial"),
+      denied_by: companions
+        .filter((m) => m.kind === "denial" && m.authority !== "observed")
+        .map((m) => m.id),
       supporting: [],
     };
     sources.set(source, item);

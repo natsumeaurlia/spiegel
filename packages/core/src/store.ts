@@ -390,7 +390,15 @@ function successor(
     ),
   ];
 }
+/** Kinds that may take effect without a person: they describe what occurred and direct nobody. */
+export const AUTO_KINDS: ReadonlySet<string> = new Set([
+  "observation",
+  "fact",
+  "handoff",
+]);
 export interface RetainInternal {
+  /** Who wrote the text, when a system job stores it on their behalf. */
+  author?: string | null;
   origin?: MemoryOrigin;
   fingerprint?: string;
   members?: Row[];
@@ -516,12 +524,22 @@ export function store(d: SpiegelDeps) {
       i.status !== "proposed" &&
       status === "proposed" &&
       decision.autoApproveEligible === true &&
+      AUTO_KINDS.has(f.kind) &&
       (await settings(d)).auto_approve_agent_writes
     ) {
       status = "approved";
       autoApproved = true;
     }
+    // A job storing on an agent's behalf is held to the same kinds as the agent itself.
+    if (
+      derived?.requireAutoApprove &&
+      status === "approved" &&
+      !AUTO_KINDS.has(f.kind)
+    )
+      status = "proposed";
     const needsAutoApprove = autoApproved || !!derived?.requireAutoApprove;
+    const observed = needsAutoApprove && status === "approved";
+    const author = derived?.author === undefined ? p.ref : derived.author;
     const content = await hash(JSON.stringify([f, tags]));
     const fp =
       derived?.fingerprint ??
@@ -585,7 +603,7 @@ export function store(d: SpiegelDeps) {
         ? sql` AND (EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND coalesce(json_extract(config_json,'$.autoApproveAgentWrites'),${+!!d.config?.autoApproveAgentWrites})=1))`
         : raw("");
     const insert = sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(fields.join(","))})
- SELECT ${marker},${key},${+isInternal},coalesce((SELECT owner_ref FROM sp_scopes WHERE scope_key=${key}),${owner}),${origin},${status === "proposed" ? "candidate" : "stated"},${status},${content},${fp},${source?.ref ?? null},${source?.seq ?? null},${p.ref},${status === "approved" ? p.ref : null},${status === "approved" ? time : null},${time},${time},${raw(fields.map(() => "?").join(","), ...values)}
+ SELECT ${marker},${key},${+isInternal},coalesce((SELECT owner_ref FROM sp_scopes WHERE scope_key=${key}),${owner}),${origin},${status === "proposed" ? "candidate" : observed ? "observed" : "stated"},${status},${content},${fp},${source?.ref ?? null},${source?.seq ?? null},${author ?? p.ref},${status === "approved" ? p.ref : null},${status === "approved" ? time : null},${time},${time},${raw(fields.map(() => "?").join(","), ...values)}
  WHERE ${pinned}${scopeGuard}${extraGuard}${autoApproveGuard} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
     const fresh = and(where, sql`m.sync_error=${marker}`);
     const ss = [
@@ -770,7 +788,7 @@ export function store(d: SpiegelDeps) {
             .map((k) => k + "=?")
             .join(","),
           ...Object.values(f),
-        )},content_hash=${content},status=${status},version=version+1,updated_at=${time},expires_at=${patch.expiresAt === undefined ? old.expires_at : ms(patch.expiresAt)},pinned=${Number(patch.pinned ?? old.pinned)},${reset} WHERE ${guard} RETURNING id`,
+        )},content_hash=${content},status=${status},version=version+1,updated_at=${time},expires_at=${patch.expiresAt === undefined ? old.expires_at : ms(patch.expiresAt)},pinned=${Number(patch.pinned ?? old.pinned)},authority=iif(m.authority='observed','stated',m.authority),approved_by=iif(m.authority='observed',${p.ref},m.approved_by),${reset} WHERE ${guard} RETURNING id`,
       ),
       put(
         "revision.close",
@@ -823,13 +841,17 @@ export function store(d: SpiegelDeps) {
     const ss = [
       put(
         "memory.decide",
-        sql`UPDATE sp_memories AS m SET status=${status},approved_by=${status === "approved" ? p.ref : null},approved_at=${status === "approved" ? time : null},injection_approved_hash=${opts.confirmInjection ? m.content_hash : m.injection_approved_hash},updated_at=${time},${reset} WHERE ${where} AND m.status=${m.status} RETURNING id`,
+        sql`UPDATE sp_memories AS m SET status=${status},approved_by=${status === "approved" ? p.ref : null},approved_at=${status === "approved" ? time : null},authority=${status === "approved" ? "stated" : m.authority},injection_approved_hash=${opts.confirmInjection ? m.content_hash : m.injection_approved_hash},updated_at=${time},${reset} WHERE ${where} AND m.status=${m.status} RETURNING id`,
       ),
     ];
     if (status === "approved")
       ss.push(
         ...indexStatements(d, await safeTerms(d.privacy), where, m, v.tags),
         ...successor(d, p, where, opts.supersedes ?? [], time),
+        put(
+          "fact.confirm",
+          sql`UPDATE sp_memories SET authority='stated' WHERE origin='ai' AND authority='observed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id=${id} AND memory_version=${m.version}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where} AND m.status='approved')`,
+        ),
         enqueue(where),
         ...(!["digest", "dream", "ai"].includes(m.origin)
           ? enqueueExtract(d, where)

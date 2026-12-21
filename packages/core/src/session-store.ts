@@ -807,6 +807,7 @@ async function flushSession(
       turnsRes,
       maxSeqRes,
       settingsRes,
+      authorsRes,
     ] = await fd.db.batch([
       stmt(
         "session.reload",
@@ -833,6 +834,10 @@ async function flushSession(
         sql`SELECT max(m.source_seq) seq,max(CASE WHEN m.source_seq>=9007199254740991 OR m.source_seq<-9007199254740991 THEN 1 ELSE 0 END) unsafe FROM sp_memories m WHERE m.scope_key=${s.scope_key} AND m.source_ref=${"session:" + s.session_id} AND m.source_ref IS NOT NULL AND EXISTS(SELECT 1 FROM sp_memory_sources ms WHERE ms.memory_id=m.id AND ms.source_type='session' AND ms.source_ref=${"session:" + s.session_id})`,
       ),
       settingsStatement(),
+      stmt(
+        "session.authors",
+        sql`SELECT seq_from,ref FROM sp_session_authors WHERE session_pk=${s.id} ORDER BY seq_from`,
+      ),
     ]);
     const fresh = reloaded.rows[0] as
       | (SessionRow & { owner_suspended: number; caller_suspended: number })
@@ -859,7 +864,26 @@ async function flushSession(
     const turns = firstBatch.turns;
     const consumedRows = firstBatch.used;
     const upto = batchUpto(rows, consumedRows, readEnd);
-    const allUnits = buildFlushUnits(turns, fresh.chunking);
+    const authors = authorsRes.rows as { seq_from: number; ref: string }[];
+    const authorOf = (seq: number) =>
+      authors.findLast((a) => a.seq_from <= seq)?.ref ?? null;
+    // A chunk never mixes writers, or stopping one of them would hide or keep the words of the other.
+    const unitsOf = (all: FlushTurn[]) => {
+      const runs: { author: string | null; turns: FlushTurn[] }[] = [];
+      for (const t of all) {
+        const author = authorOf(t.seq),
+          last = runs.at(-1);
+        if (last && last.author === author) last.turns.push(t);
+        else runs.push({ author, turns: [t] });
+      }
+      return runs.flatMap((r) =>
+        buildFlushUnits(r.turns, fresh.chunking).map((u) => ({
+          ...u,
+          author: r.author,
+        })),
+      );
+    };
+    const allUnits = unitsOf(turns);
     const activeProgress =
       progress && progress.turn_seq > fresh.flushed_seq ? progress : undefined;
     const units = activeProgress
@@ -1079,7 +1103,7 @@ async function flushSession(
           const page = pendingRows.slice(0, Math.min(avail, FLUSH_TURNS));
           const batch = sliceFlushBatch(page, ceiling);
           pendingRows = pendingRows.slice(batch.used);
-          const batchUnits = buildFlushUnits(batch.turns, fresh.chunking);
+          const batchUnits = unitsOf(batch.turns);
           if (batchUnits.length > 0) {
             const batchSeqStart = allocateSeqRange(
               simMaxSeq,
@@ -1201,6 +1225,7 @@ async function flushSession(
           forceOwnerRef: fresh.owner_ref,
           requireScopeMatch: true,
           requireAutoApprove: unitStatus === undefined,
+          author: u.author,
           actorIndependentKey: true,
           extraGuard,
           afterReceipt: (_fresh, existing) =>
@@ -1612,6 +1637,13 @@ export function sessions(d: SpiegelDeps): SessionsApi {
           sql`UPDATE sp_sessions SET last_seq=last_seq+${fresh.length},last_activity_at=${time},pending_turn_ends=pending_turn_ends+${+!!req.turnEnd} WHERE id=${s.id} AND last_seq=${prevSeq} AND EXISTS(SELECT 1 FROM sp_sessions s WHERE s.id=${s.id} AND ${access(d, p)}) AND ${callerActive} RETURNING *`,
         ),
       ];
+      // One row per change of writer, so a flush by the cron still knows who wrote each turn.
+      ss.push(
+        put(
+          "session.author",
+          sql`INSERT OR IGNORE INTO sp_session_authors(session_pk,seq_from,ref) SELECT s.id,s.last_seq-${fresh.length - 1},${p.ref} FROM sp_sessions s WHERE ${turnGuard} AND ${p.ref} IS NOT (SELECT a.ref FROM sp_session_authors a WHERE a.session_pk=s.id ORDER BY a.seq_from DESC LIMIT 1)`,
+        ),
+      );
       for (const [i, m] of fresh.entries()) {
         const back = fresh.length - 1 - i,
           created = m.createdAt ?? time;

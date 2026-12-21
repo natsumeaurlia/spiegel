@@ -144,6 +144,9 @@ export function scrub(
   }
   return { text: "", state: "held", findings: [] };
 }
+/** The writer of a row no person has confirmed. A row a person approved no longer depends on who wrote it. */
+export const unconfirmedBy = (alias: string) =>
+  raw(`iif(${alias}.authority='observed',${alias}.proposed_by,NULL)`);
 export function visible(
   d: SpiegelDeps,
   p: Principal,
@@ -176,7 +179,9 @@ export function visible(
     p.kind === "agent" ? sql`${m}.is_internal=0` : raw("1"),
     sources,
     digest,
-    sql`NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref IN (${p.ref},${m}.owner_ref) AND u.state='suspended')`,
+    sql`NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref IN (${p.ref},${m}.owner_ref,${unconfirmedBy(alias)}) AND u.state='suspended')`,
+    // Digests and dreams quote their members, so they go with an unconfirmed member's writer. Facts carry the writer themselves.
+    sql`NOT EXISTS(SELECT 1 FROM sp_digest_members g CROSS JOIN sp_memories y ON y.id=g.memory_id CROSS JOIN sp_principals w ON w.ref=y.proposed_by WHERE g.digest_id=iif(${m}.origin IN ('digest','dream'),${m}.id,NULL) AND y.authority='observed' AND w.state='suspended')`,
   );
 }
 export type Row = MemoryRow & {
@@ -189,7 +194,7 @@ export const columns =
   raw(`m.*, (SELECT c.context_header FROM sp_memory_context c WHERE c.memory_id=m.id) context_header,
  (SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json,
  (SELECT json_group_array(json_object('type',source_type,'ref',source_ref,'version',source_version,'cited',json(iif(cited,'true','false')))) FROM sp_memory_sources s WHERE s.memory_id=m.id) sources_json,
- EXISTS(SELECT 1 FROM sp_principals p WHERE p.ref=m.owner_ref AND p.state='suspended') owner_suspended`);
+ EXISTS(SELECT 1 FROM sp_principals p WHERE p.ref IN (m.owner_ref,iif(m.authority='observed',m.proposed_by,NULL)) AND p.state='suspended') owner_suspended`);
 export function view(m: Row): MemoryView & { injection_warning: boolean } {
   const {
     id,
