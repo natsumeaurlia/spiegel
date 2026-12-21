@@ -425,6 +425,9 @@ if __name__ == "__main__":
                 ]
                 scorer = PrecisionMemBenchDataset()
                 results[str(size)].extend(run(list(c) + extra, qs, docs, scorer))
+                results[f"{size} structured"].extend(
+                    run(list(c) + extra, qs, docs, scorer, True)
+                )
                 save()
         for i, ds in dev.items():
             if args.scale:
