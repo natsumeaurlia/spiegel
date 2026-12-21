@@ -38,25 +38,55 @@ export function detectImageMime(b: Uint8Array): MediaMimeType | null {
     return "image/webp";
   return null;
 }
+const THUMB_BYTES = 32768;
+const native = Uint8Array as unknown as {
+  fromBase64?: (s: string) => Uint8Array;
+};
+// Native codecs: a JavaScript loop over a 5 MB image would take most of a Free plan request.
+const unbase64 = (s: string) =>
+  native.fromBase64
+    ? native.fromBase64(s)
+    : globalThis.Buffer
+      ? new Uint8Array(Buffer.from(s, "base64"))
+      : Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const base64 = (b: Uint8Array) =>
+  (b as { toBase64?: () => string }).toBase64?.() ??
+  (globalThis.Buffer
+    ? Buffer.from(b.buffer, b.byteOffset, b.length).toString("base64")
+    : btoa(Array.from(b, (c) => String.fromCharCode(c)).join("")));
+/** Inline base64 only: a URL is never fetched. A data URI must name a raster type, and `mime` when given. */
+function inline(data: unknown, max: number, mime?: string) {
+  check(typeof data === "string");
+  const head = /^data:([a-z/]+);base64,/.exec(data);
+  check(
+    !data.startsWith("data:") ||
+      (head && MIMES.includes(head[1]) && (!mime || head[1] === mime)),
+  );
+  const body = head ? data.slice(head[0].length) : data;
+  check(
+    body.length <= Math.ceil(max / 3) * 4 &&
+      body.length % 4 === 0 &&
+      /^[A-Za-z0-9+/]*={0,2}$/.test(body),
+  );
+  return body;
+}
+function thumbnail(m: MediaAttachmentInput) {
+  const data =
+    m.thumbnailBytes ??
+    (m.thumbnailBase64 === undefined
+      ? null
+      : unbase64(inline(m.thumbnailBase64, THUMB_BYTES)));
+  if (!data) return null;
+  const mime = data instanceof Uint8Array ? detectImageMime(data) : null;
+  check(mime && data.length <= THUMB_BYTES);
+  return { data, mime };
+}
 type Image = Awaited<ReturnType<typeof decode>>;
-/** Inline base64 only: a URL is never fetched. */
 async function decode(m: MediaAttachmentInput) {
   check(m && typeof m === "object" && MIMES.includes(m.mimeType));
-  let data = m.dataBase64;
-  check(typeof data === "string");
-  const prefix = "data:" + m.mimeType + ";base64,";
-  if (data.startsWith("data:")) {
-    check(data.startsWith(prefix));
-    data = data.slice(prefix.length);
-  }
-  check(
-    data.length <= Math.ceil(MAX_BYTES / 3) * 4 &&
-      data.length % 4 === 0 &&
-      /^[A-Za-z0-9+/]*={0,2}$/.test(data),
-  );
-  const text = atob(data),
-    bytes = new Uint8Array(text.length);
-  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+  check(m.bytes === undefined || m.bytes instanceof Uint8Array);
+  const bytes =
+    m.bytes ?? unbase64(inline(m.dataBase64, MAX_BYTES, m.mimeType));
   check(
     bytes.length > 0 &&
       bytes.length <= MAX_BYTES &&
@@ -66,10 +96,11 @@ async function decode(m: MediaAttachmentInput) {
     check(n === undefined || (Number.isSafeInteger(n) && n > 0 && n <= 1e5));
     return n ?? null;
   };
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const digest = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
   return {
     bytes,
-    data,
+    data: base64(bytes),
+    thumb: thumbnail(m),
     mime: m.mimeType,
     sha256: Array.from(new Uint8Array(digest), (x) =>
       x.toString(16).padStart(2, "0"),
@@ -115,8 +146,8 @@ const cancel = (target: string, ref: string) =>
     "media.cancel",
     sql`UPDATE sp_external_deletes SET run_after=0 WHERE target=${target} AND ref=${ref}`,
   );
-const consented = (s: Settings, flag: "blob" | "vector") =>
-  sql`EXISTS(SELECT 1 FROM sp_settings WHERE enabled=1 AND consent_generation=${s.consent_generation} AND consent_at IS NOT NULL AND ${flag === "blob" ? sql`blob_enabled=1` : sql`vector_enabled=1`})`;
+const consented = (s: Settings, flag?: "blob" | "vector") =>
+  sql`EXISTS(SELECT 1 FROM sp_settings WHERE enabled=1 AND consent_generation=${s.consent_generation} AND consent_at IS NOT NULL AND ${flag === "blob" ? sql`blob_enabled=1` : flag ? sql`vector_enabled=1` : sql`1`})`;
 async function upload(
   d: SpiegelDeps,
   s: Settings,
@@ -234,13 +265,28 @@ export function media(d: SpiegelDeps): MediaApi {
       const a = await getAsset(p, assetId),
         o = a && (await d.blobs?.getBytes?.(a.r2_key));
       if (
-        !a ||
-        !o ||
-        o.data.length !== a.byte_size ||
-        detectImageMime(o.data) !== a.mime_type
+        a &&
+        o &&
+        o.data.length === a.byte_size &&
+        detectImageMime(o.data) === a.mime_type
       )
-        return null;
-      return { data: o.data, mimeType: a.mime_type };
+        return { data: o.data, mimeType: a.mime_type };
+      // Without the R2 copy the stored thumbnail stands in, behind the same visibility rule.
+      const [t] = await read<{
+        mime_type: MediaMimeType;
+        data: ArrayLike<number>;
+      }>(
+        d.db,
+        stmt(
+          "media.thumb",
+          sql`SELECT t.mime_type,t.data FROM sp_media_thumbs t CROSS JOIN sp_media_assets a ON a.id=t.asset_id CROSS JOIN sp_memories m ON m.id=a.memory_id WHERE t.asset_id=${assetId} AND a.status<>'deleted' AND m.scope_key=a.scope_key AND ${visible(d, p)} LIMIT 1`,
+          "visible",
+        ),
+      );
+      const data = t && new Uint8Array(t.data);
+      return data && detectImageMime(data) === t.mime_type
+        ? { data, mimeType: t.mime_type }
+        : null;
     },
     async retainWithMedia(p, input) {
       check(
@@ -382,6 +428,21 @@ export function media(d: SpiegelDeps): MediaApi {
       if (open && s.blob_enabled && d.blobs?.putBytes)
         for (const [i, a] of assets.entries())
           a.status = await upload(d, s, a, images[i]);
+      if (open)
+        await d.db.batch(
+          assets.flatMap((a, i) => {
+            const t = images[i].thumb;
+            return t
+              ? [
+                  stmt(
+                    "media.thumbnail",
+                    sql`INSERT OR IGNORE INTO sp_media_thumbs(asset_id,mime_type,data) SELECT a.id,${t.mime},${t.data} FROM sp_media_assets a CROSS JOIN sp_memories m ON m.id=a.memory_id WHERE a.id=${a.id} AND m.scope_key=a.scope_key AND m.status='approved' AND m.privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=m.owner_ref AND u.state='suspended') AND ${consented(s)}`,
+                    "write",
+                  ),
+                ]
+              : [];
+          }),
+        );
       if (open && s.ai_enabled && s.vector_enabled && d.embedder && d.vectors)
         result.degraded_embed = !(
           !!d.embedder.embedMultimodal && (await embed(d, s, m, images[0]))

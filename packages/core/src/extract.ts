@@ -1,16 +1,5 @@
 import type { SpiegelDeps, Settings, SqlFragment, MemoryKind } from "./types";
-import {
-  sql,
-  raw,
-  stmt,
-  read,
-  write,
-  hash,
-  bounded,
-  check,
-  day,
-  ms,
-} from "./driver";
+import { sql, raw, stmt, read, hash, bounded, check, day, ms } from "./driver";
 import { type Row, boundary, quote, safeTerms, scrub } from "./policy";
 import { now, indexStatements, enqueue } from "./store";
 import { reserve } from "./settings";
@@ -24,6 +13,7 @@ type Fact = {
   occurred_end: string;
   tags: string[];
   canonical_name: string;
+  chunk_index?: number;
 };
 const kinds = [
   "fact",
@@ -37,8 +27,10 @@ const kinds = [
 const prompt =
   boundary +
   "\nSplit the quoted record into self-contained atomic facts of 15 to 40 words each. Replace pronouns (he, she, I, they, it) with the concrete names the record states. Resolve relative dates against the mention date into ISO dates (YYYY-MM-DD) in occurred_start and occurred_end, or an empty string when unknown. Keep negative, retracted and contradictory statements as separate facts; never merge or drop them. Give at most 8 short lowercase tags and the canonical_name of the main subject, or an empty string.";
+const packed =
+  "\nThe records are consecutive chunks of one source, each headed by its number. Set chunk_index to the number of the chunk that states the fact and resolve its dates against that chunk's mention date.";
 const text = { type: "string" };
-const schema = (max: number) => ({
+const schema = (max: number, chunked: boolean) => ({
   type: "object",
   properties: {
     facts: {
@@ -47,6 +39,7 @@ const schema = (max: number) => ({
       items: {
         type: "object",
         properties: {
+          ...(chunked ? { chunk_index: { type: "integer" } } : {}),
           title: text,
           body: text,
           kind: { type: "string", enum: kinds },
@@ -56,6 +49,7 @@ const schema = (max: number) => ({
           canonical_name: text,
         },
         required: [
+          ...(chunked ? ["chunk_index"] : []),
           "title",
           "body",
           "kind",
@@ -81,66 +75,120 @@ function date(x: unknown) {
   }
 }
 const put = (name: string, s: SqlFragment) => stmt(name, s, "write");
-/**
- * Facts copy every source row of the parent and pin its version, so a source change, an edit, a revocation or a
- * deletion of the parent reaches them in the same statement.
- */
-export async function extractAtomicFacts(
-  d: SpiegelDeps,
-  m: Row,
-  s: Settings,
-): Promise<{ created: number; skipped_held: number; degraded: boolean }> {
-  const out = { created: 0, skipped_held: 0, degraded: false };
-  if (
-    !d.generator ||
-    !s.enabled ||
-    !s.ai_enabled ||
-    !s.consent_at ||
-    m.status !== "approved" ||
-    m.owner_suspended ||
-    ["digest", "dream", "ai"].includes(m.origin) ||
-    !["clean", "redacted"].includes(m.privacy_state)
-  )
-    return out;
-  const done = await read(
-    d.db,
-    stmt(
-      "fact.done",
-      sql`SELECT 1 FROM sp_memory_state WHERE memory_id=${m.id} AND extracted_version>=${m.version} LIMIT 1`,
-    ),
+const pronoun =
+  /\b(he|she|they|him|her|them|his|their|it|this|that|those|these)\b|彼|それ|これ|あれ|他们|这个|那个/i;
+const relative =
+  /\b(yesterday|today|tomorrow|last|next|ago|this week|this month)\b|昨日|今日|明日|先週|来週|先月|来月|昨天|明天|上周|下周/i;
+/** A short single statement without a pronoun or a relative date is already an atomic fact; a model would copy it. */
+export function shouldExtractFacts(body: string, title = "") {
+  const all = title + "\n" + body;
+  return (
+    body.length >= 140 ||
+    /[.!?。！？;；\n]\s*\S/.test(body.trim()) ||
+    pronoun.test(all) ||
+    relative.test(all)
   );
-  if (done.length) return out;
-  const target = await d.privacy.outbound(m, s);
-  if (!target) return { ...out, skipped_held: 1 };
+}
+export const extractAtomicFacts = (d: SpiegelDeps, m: Row, s: Settings) =>
+  extractAtomicFactsBatch(d, [m], s);
+/**
+ * Facts copy every source row of their parent and pin its version, so a source change, an edit, a revocation or a
+ * deletion of the parent reaches them in the same statement. Chunks of one source share one model call.
+ */
+export async function extractAtomicFactsBatch(
+  d: SpiegelDeps,
+  items: Row[],
+  s: Settings,
+): Promise<{
+  created: number;
+  skipped_held: number;
+  degraded: boolean;
+  /** The background budget of the day is spent. */
+  budget?: true;
+}> {
+  const out = { created: 0, skipped_held: 0, degraded: false };
+  if (!d.generator || !s.enabled || !s.ai_enabled || !s.consent_at) return out;
+  const open = items.filter(
+    (m) =>
+      m.status === "approved" &&
+      !m.owner_suspended &&
+      !["digest", "dream", "ai"].includes(m.origin) &&
+      ["clean", "redacted"].includes(m.privacy_state),
+  );
+  if (!open.length) return out;
+  const done = new Set(
+    (
+      await read<{ id: number }>(
+        d.db,
+        stmt(
+          "fact.done",
+          sql`SELECT x.memory_id id FROM json_each(${JSON.stringify(open.map((m) => [m.id, m.version]))}) j CROSS JOIN sp_memory_state x ON x.memory_id=j.value->>0 WHERE x.extracted_version>=j.value->>1`,
+        ),
+      )
+    ).map((x) => x.id),
+  );
   const terms = await safeTerms(d.privacy),
-    header = m.context_header
+    marked: Row[] = [],
+    chunks: { m: Row; text: string }[] = [];
+  for (const m of open.filter((x) => !done.has(x.id))) {
+    if (!shouldExtractFacts(m.body, m.title)) {
+      marked.push(m);
+      continue;
+    }
+    const target = await d.privacy.outbound(m, s);
+    if (!target) {
+      out.skipped_held++;
+      continue;
+    }
+    const header = m.context_header
       ? scrub(d.privacy, terms, m.context_header)
-      : null,
-    input =
-      "Mentioned: " +
-      (m.mentioned_at == null ? "null" : day(m.mentioned_at)) +
-      "\n" +
-      (header && header.state !== "held" ? quote(header.text) + "\n" : "") +
-      quote(target.title + "\n" + target.body),
-    max = bounded(s.config.extract?.maxFacts, 12, 24);
-  if (!(await reserve(d.db, s, now(d), false, input.length)))
-    return { ...out, degraded: true };
-  let facts: Fact[];
-  try {
-    facts = (
-      await d.generator.json<{ facts: Fact[] }>(prompt, input, {
-        schema: schema(max),
-        // A 40-word fact with its title, dates, tags and keys runs to about 150 tokens, more in Japanese.
-        maxTokens: 192 * max,
-        temperature: 0,
-        timeoutMs: 25000,
-      })
-    ).facts;
-    check(Array.isArray(facts));
-  } catch {
-    return { ...out, degraded: true };
+      : null;
+    marked.push(m);
+    chunks.push({
+      m,
+      text:
+        "Mentioned: " +
+        (m.mentioned_at == null ? "null" : day(m.mentioned_at)) +
+        "\n" +
+        (header && header.state !== "held" ? quote(header.text) + "\n" : "") +
+        quote(target.title + "\n" + target.body),
+    });
   }
-  for (const [idx, f] of facts.slice(0, max).entries()) {
+  const many = chunks.length > 1,
+    max = bounded(s.config.extract?.maxFacts, 12, 24);
+  let facts: Fact[] = [];
+  if (chunks.length) {
+    const input = many
+      ? chunks.map((x, i) => "Chunk " + i + "\n" + x.text).join("\n\n")
+      : chunks[0].text;
+    if (!(await reserve(d.db, s, now(d), false, input.length)))
+      return { ...out, degraded: true, budget: true };
+    try {
+      facts = (
+        await d.generator.json<{ facts: Fact[] }>(
+          many ? prompt + packed : prompt,
+          input,
+          {
+            schema: schema(max * chunks.length, many),
+            // A 40-word fact with its title, dates, tags and keys runs to about 150 tokens, more in Japanese.
+            maxTokens: 192 * max * chunks.length,
+            temperature: 0,
+            timeoutMs: 25000,
+          },
+        )
+      ).facts;
+      check(Array.isArray(facts));
+    } catch {
+      return { ...out, degraded: true };
+    }
+  }
+  const counts = chunks.map(() => 0);
+  for (const f of facts) {
+    const at = many ? f?.chunk_index : 0;
+    if (!Number.isInteger(at) || at! < 0 || at! >= chunks.length) continue;
+    const idx = counts[at!]++,
+      m = chunks[at!].m;
+    if (idx >= max) continue;
     const body = str(f?.body, 1000);
     if (!body) continue;
     const tags = (Array.isArray(f.tags) ? f.tags : [])
@@ -230,12 +278,14 @@ export async function extractAtomicFacts(
     ]);
     out.created += results[0].rows.length;
   }
-  await write(
-    d.db,
-    stmt(
-      "fact.extracted",
-      sql`INSERT INTO sp_memory_state(memory_id,extracted_version) SELECT id,version FROM sp_memories WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} ON CONFLICT(memory_id) DO UPDATE SET extracted_version=excluded.extracted_version`,
-    ),
-  );
+  if (marked.length)
+    await d.db.batch(
+      marked.map((m) =>
+        stmt(
+          "fact.extracted",
+          sql`INSERT INTO sp_memory_state(memory_id,extracted_version) SELECT id,version FROM sp_memories WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} ON CONFLICT(memory_id) DO UPDATE SET extracted_version=excluded.extracted_version`,
+        ),
+      ),
+    );
   return out;
 }

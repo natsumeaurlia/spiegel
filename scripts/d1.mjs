@@ -8,6 +8,7 @@ import {
   profileSchema,
   v3Schema,
   sessionsSchema,
+  efficiencySchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -48,6 +49,10 @@ try {
     sessionsSchema.join("").replace(/\s/g, ""),
     file("0006_sessions.sql"),
   );
+  assert.equal(
+    efficiencySchema.join("").replace(/\s/g, ""),
+    file("0007_efficiency.sql"),
+  );
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
   for (const s of [
     ...hardeningSchema,
@@ -55,6 +60,7 @@ try {
     ...profileSchema,
     ...v3Schema,
     ...sessionsSchema,
+    ...efficiencySchema,
   ])
     await db.run(s);
   const migrations = await db.all(
@@ -69,6 +75,7 @@ try {
       "0004_profile",
       "0005_v3",
       "0006_sessions",
+      "0007_efficiency",
     ],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));
@@ -129,6 +136,13 @@ try {
       "session.flush_due": "SEARCH s USING INDEX idx_sp_sessions_flush",
       "session.sweep":
         "SEARCH sp_session_turns USING COVERING INDEX idx_sp_session_turns_expires",
+      "recall.profile_df": "SEARCH m USING INTEGER PRIMARY KEY",
+      "recall.imprint": "SEARCH m USING INTEGER PRIMARY KEY",
+      "recall.vector_scopes":
+        "SEARCH m EXISTS USING INDEX idx_sp_memories_vector_scope",
+      "vector.purge": "SEARCH m USING INDEX idx_sp_memories_vector_inactive",
+      "media.thumb": "SEARCH t USING INTEGER PRIMARY KEY",
+      "queue.target": "SEARCH m USING INTEGER PRIMARY KEY",
     };
     const checked = new Set();
     for (const [sql, { name }] of JSON.parse(

@@ -25,7 +25,10 @@ export const keys = (p: Principal) =>
       );
 export const can = (p: Principal, g: string) =>
   p.kind !== "link" && (p.kind === "owner" || !!p.grants?.includes(g));
-export function keysetPolicy(): ScopePolicy {
+/** `coarse` puts every scope in one public and one internal partition; reads still check each scope in D1. */
+export function keysetPolicy(
+  opts: { partitionMode?: "scope" | "coarse" } = {},
+): ScopePolicy {
   const readable: ScopePolicy["readable"] = (p, a) =>
     sql`${raw(a)}.scope_key IN ${ids(keys(p))}`;
   return {
@@ -58,7 +61,8 @@ export function keysetPolicy(): ScopePolicy {
         ownerRef: /^(user:|agent:|personal-|bot-)/.test(scope) ? p.ref : null,
       };
     },
-    partitionOf: (k) => k,
+    partitionOf: (k) =>
+      opts.partitionMode !== "coarse" ? k : internal(k) ? "internal" : "public",
   };
 }
 export const boundary =

@@ -13,14 +13,25 @@ export async function deploy(
 ) {
   if (
     !/^[a-z][a-z0-9-]{1,46}$/.test(name) ||
-    options.some((x) => !["vectorize", "r2", "agent-memory"].includes(x))
+    options.some(
+      (x) => !["vectorize", "r2", "agent-memory", "free"].includes(x),
+    )
   )
     throw Error("Invalid deployment name or binding");
-  const features = [...new Set(options)];
+  // The Free plan gets a 256-dimension index of its own and the free preset; R2 only when asked for.
+  const free = options.includes("free"),
+    dims = free ? 256 : 768;
+  const features = [
+    ...new Set([
+      ...options.filter((x) => x !== "free"),
+      ...(free ? ["vectorize"] : []),
+    ]),
+  ];
   const plan = [
     "wrangler whoami",
     "d1 create or reuse " + name,
     ...features.map((k) => "provision " + k),
+    ...(free ? ["set SPIEGEL_TIER=free SPIEGEL_EMBEDDING_DIMS=256"] : []),
     "d1 migrations apply DB --remote",
     "secret put SETUP_TOKEN",
     "deploy",
@@ -33,7 +44,8 @@ export async function deploy(
   const optionals = new Map(
     features.map((f) => [f, read("deploy/cloudflare/optional/" + f + ".json")]),
   );
-  if (dryRun) return show({ name, features, plan });
+  if (dryRun)
+    return show({ name, tier: free ? "free" : "paid", features, plan });
   function wrangler(args: string[], input?: string) {
     return execFileSync("wrangler", args, {
       input,
@@ -75,7 +87,7 @@ export async function deploy(
   for (const f of features) {
     const binding = optionals.get(f)!;
     if (f === "vectorize") {
-      const index = name + "-memories";
+      const index = name + (free ? "-memories-256" : "-memories");
       binding.vectorize[0].index_name = index;
       if (
         !JSON.parse(wrangler(["vectorize", "list", "--json"])).some(
@@ -86,7 +98,7 @@ export async function deploy(
           "vectorize",
           "create",
           index,
-          "--dimensions=768",
+          "--dimensions=" + dims,
           "--metric=cosine",
         ]);
     }
@@ -107,6 +119,12 @@ export async function deploy(
     }
     Object.assign(config, binding);
   }
+  if (free)
+    config.vars = {
+      ...config.vars,
+      SPIEGEL_TIER: "free",
+      SPIEGEL_EMBEDDING_DIMS: String(dims),
+    };
   const dir = mkdtempSync(join(root, ".wrangler-config-"));
   try {
     const file = join(dir, "wrangler.json");

@@ -228,7 +228,7 @@ test("the reranker gate needs a declared scale and reserves only what it sends",
 });
 
 test("dense search names the scopes it left out and puts requested ones first", async () => {
-  const { api, deps } = await base();
+  const { api, db, deps } = await base();
   const asked: string[] = [];
   deps.embedder = {
     model: "local",
@@ -244,7 +244,10 @@ test("dense search names the scopes it left out and puts requested ones first", 
     },
   };
   await api.admin.updateSettings(owner, { ...budget, rerank_mode: "off" });
-  await api.retain(owner, { scope: "e", body: "Harbor crane schedule" });
+  // Only a scope that holds a vector is worth a partition.
+  for (const scope of owner.scopeKeys!)
+    await api.retain(owner, { scope, body: "Harbor crane schedule" });
+  await db.run("UPDATE sp_memories SET vector_id='v'||id");
   const all = await api.recall(owner, { query: "crane schedule" });
   expect(all.degraded.dense_partitions).toBe(true);
   expect(all.skipped_partitions).toBe(3);

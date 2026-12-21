@@ -2,10 +2,10 @@ import type { SpiegelDeps, JobsApi, Settings, Statement } from "./types";
 import { sql, stmt, raw, read, write, day, bounded, check } from "./driver";
 import { columns, type Row, safeTerms, scrub } from "./policy";
 import { now, indexStatements } from "./store";
-import { settings, reserve, timed } from "./settings";
+import { settings, reserve, timed, defaults } from "./settings";
 import { extractLabels } from "./text";
 import { settleAccepting, nightly } from "./dreaming";
-import { extractAtomicFacts } from "./extract";
+import { extractAtomicFactsBatch, shouldExtractFacts } from "./extract";
 import { flushDueSessions, sweepExpiredSessionTurns } from "./session-store";
 type Target = "vector" | "blob" | "agent_memory";
 type Pending = {
@@ -32,13 +32,19 @@ async function remove(d: SpiegelDeps, r: Removal) {
     await d.blobs.delete(r.ref);
   } else {
     check(d.agentMemory);
-    await d.agentMemory.delete([r.ref], r.part);
+    // Triggers stage a scope key; a coarse policy maps it to its shared partition.
+    await d.agentMemory.delete([r.ref], d.scope.partitionOf(r.part));
   }
   await d.db.batch([
     stmt("delete.done", sql`DELETE FROM sp_external_deletes WHERE id=${r.id}`),
     stmt("blob.done", sql`DELETE FROM sp_blob_intents WHERE blob_key=${r.ref}`),
   ]);
 }
+/**
+ * Memory `p` is fully extracted, has no image to keep a multimodal vector for, and an approved fact of this version
+ * already holds a vector of its own.
+ */
+const covered = sql`EXISTS(SELECT 1 FROM sp_memory_state x WHERE x.memory_id=p.id AND x.extracted_version=p.version) AND NOT EXISTS(SELECT 1 FROM sp_media_assets a WHERE a.memory_id=p.id) AND EXISTS(SELECT 1 FROM sp_edges e CROSS JOIN sp_memories f ON f.id=e.src_id WHERE e.dst_id=p.id AND e.dst_version=p.version AND e.relation='derived_from' AND f.status='approved' AND f.vector_id IS NOT NULL)`;
 export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
   const target = await d.privacy.outbound(m, s);
   if (
@@ -118,7 +124,32 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
         8000,
       ),
     );
-  if (d.embedder && d.vectors && s.ai_enabled && s.vector_enabled) {
+  const v = s.config.vector,
+    drop =
+      v?.purgeInactive && ["superseded", "historical"].includes(m.lifecycle)
+        ? raw("1")
+        : v?.skipExtractedParent
+          ? covered
+          : null;
+  // A dropped vector is deleted by the trigger on `vector_id`; the row and its full-text entry stay.
+  const vectorless =
+    !!drop &&
+    (
+      await read(
+        d.db,
+        stmt(
+          "vector.skip",
+          sql`UPDATE sp_memories AS p SET vector_id=NULL WHERE p.id=${m.id} AND p.version=${m.version} AND ${drop} RETURNING id`,
+        ),
+      )
+    ).length > 0;
+  if (
+    !vectorless &&
+    d.embedder &&
+    d.vectors &&
+    s.ai_enabled &&
+    s.vector_enabled
+  ) {
     let sent: Float32Array | undefined;
     await send("vector", "vector_id", id, async () => {
       check(await reserve(d.db, s, now(d), false, body.length), "BUDGET");
@@ -142,6 +173,14 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
     });
     if (sent && s.config.knn?.enabled !== false)
       await link(d, m, id, part, sent, s).catch(() => {});
+    if (sent && m.origin === "ai" && v?.skipExtractedParent)
+      await write(
+        d.db,
+        stmt(
+          "vector.parent",
+          sql`UPDATE sp_memories AS p SET vector_id=NULL WHERE p.id IN (SELECT g.dst_id FROM sp_edges g WHERE g.src_id=${m.id} AND g.relation='derived_from') AND p.vector_id IS NOT NULL AND ${covered}`,
+        ),
+      );
   }
   if (d.agentMemory && s.agent_memory_enabled)
     await send("agent_memory", "external_memory_id", id, async () => {
@@ -266,9 +305,11 @@ export function jobs(d: SpiegelDeps): JobsApi {
         "queue",
         60000,
         async () => {
-          const time = now(d),
+          const s = await settings(d),
+            rt = { ...defaults.runtime!, ...s.config.runtime },
+            time = now(d),
             end = time + Math.min(opts.budgetMs ?? 20000, 20000),
-            limit = bounded(opts.limit, 15, 100);
+            limit = bounded(opts.limit, rt.queueLimit, 100);
           let done = 0,
             failed = 0;
           if (opts.retryExhausted)
@@ -284,7 +325,8 @@ export function jobs(d: SpiegelDeps): JobsApi {
           for (const task of [
             () => expire({ limit }),
             () => settleAccepting(d),
-            () => sweep(d, time),
+            () => sweep(d, time, rt.sweepLimit),
+            () => purge(d, s, limit),
             () => flushDueSessions(d),
             () => sweepExpiredSessionTurns(d),
           ]) {
@@ -317,7 +359,6 @@ export function jobs(d: SpiegelDeps): JobsApi {
               );
             }
           }
-          const s = await settings(d);
           const pending = await read<Pending>(
             db,
             stmt(
@@ -325,47 +366,116 @@ export function jobs(d: SpiegelDeps): JobsApi {
               sql`SELECT * FROM sp_queue WHERE state='pending' AND run_after<=${time} ORDER BY run_after,id LIMIT ${Math.max(0, limit - deletes.length)}`,
             ),
           );
-          for (const x of pending) {
-            if (now(d) >= end) break;
-            const guard = sql`id=${x.id} AND generation=${x.generation}`;
-            try {
-              const m = (
-                await read<Row>(
-                  db,
-                  stmt(
-                    "queue.target",
-                    sql`SELECT ${columns} FROM sp_memories m WHERE m.id=${x.target_id} AND m.scope_generation=${x.generation} AND m.status='approved' AND m.privacy_state IN ('clean','redacted') LIMIT 1`,
-                  ),
-                )
-              )[0];
-              if (m && !m.owner_suspended) {
-                // A spent budget or an unavailable model is retried later instead of dropping the extraction.
-                if (x.task === "extract_facts")
-                  check(
-                    !(await extractAtomicFacts(d, m, s)).degraded,
-                    "DEGRADED",
-                  );
-                else {
-                  if (x.task === "ingest") await reindex(d, m, s);
-                  await syncCopies(d, m, s);
-                }
-              }
-              await write(
-                db,
-                stmt("queue.done", sql`DELETE FROM sp_queue WHERE ${guard}`),
-              );
-              done++;
-            } catch {
-              failed++;
-              await write(
+          const targets = new Map(
+            (
+              await read<Row>(
                 db,
                 stmt(
-                  "queue.retry",
-                  sql`UPDATE sp_queue SET attempts=attempts+1,run_after=${retry(time, x.attempts)},state=iif(attempts>=9,'failed','pending') WHERE ${guard}`,
+                  "queue.target",
+                  sql`SELECT ${columns} FROM json_each(${JSON.stringify(pending.map((x) => Number(x.target_id)))}) j CROSS JOIN sp_memories m ON m.id=j.value WHERE m.status='approved' AND m.privacy_state IN ('clean','redacted') LIMIT 100`,
+                ),
+              )
+            ).map((m) => [String(m.id), m]),
+          );
+          const target = (x: Pending) => {
+            const m = targets.get(x.target_id);
+            return m &&
+              m.scope_generation === x.generation &&
+              !m.owner_suspended
+              ? m
+              : undefined;
+          };
+          // Up to four chunks of one source go to the model in one call.
+          const groups = new Map<Pending, Pending[]>(),
+            joined = new Set<Pending>(),
+            open = new Map<string, Pending[]>();
+          for (const x of pending) {
+            const m = target(x);
+            if (x.task !== "extract_facts") continue;
+            const key =
+                m?.source_ref && JSON.stringify([m.scope_key, m.source_ref]),
+              group = key ? open.get(key) : undefined;
+            if (
+              group &&
+              group.length < 4 &&
+              group.reduce((a, y) => a + target(y)!.body.length, 0) +
+                m!.body.length <=
+                6000
+            ) {
+              group.push(x);
+              joined.add(x);
+            } else {
+              groups.set(x, [x]);
+              if (key) open.set(key, groups.get(x)!);
+            }
+          }
+          let calls = 0;
+          for (const x of pending) {
+            if (now(d) >= end) break;
+            if (joined.has(x)) continue;
+            const batch = groups.get(x) ?? [x],
+              items = batch.flatMap((y) => target(y) ?? []);
+            const guard = (y: Pending) =>
+              sql`id=${y.id} AND generation=${y.generation}`;
+            try {
+              if (x.task === "extract_facts") {
+                if (items.some((m) => shouldExtractFacts(m.body, m.title))) {
+                  if (calls >= rt.extractLimit) continue;
+                  calls++;
+                }
+                const r = await extractAtomicFactsBatch(d, items, s);
+                // A spent day budget waits for the next UTC day without using up an attempt.
+                if (r.budget) {
+                  await db.batch(
+                    batch.map((y) =>
+                      stmt(
+                        "queue.defer",
+                        sql`UPDATE sp_queue SET run_after=${midnight(time)} WHERE ${guard(y)}`,
+                      ),
+                    ),
+                  );
+                  continue;
+                }
+                // An unavailable model is retried later instead of dropping the extraction.
+                check(!r.degraded, "DEGRADED");
+              } else if (items[0]) {
+                if (x.task === "ingest") await reindex(d, items[0], s);
+                await syncCopies(d, items[0], s);
+              }
+              await db.batch(
+                batch.map((y) =>
+                  stmt(
+                    "queue.done",
+                    sql`DELETE FROM sp_queue WHERE ${guard(y)}`,
+                  ),
+                ),
+              );
+              done += batch.length;
+            } catch {
+              failed += batch.length;
+              await db.batch(
+                batch.map((y) =>
+                  stmt(
+                    "queue.retry",
+                    sql`UPDATE sp_queue SET attempts=attempts+1,run_after=${retry(time, y.attempts)},state=iif(attempts>=9,'failed','pending') WHERE ${guard(y)}`,
+                  ),
                 ),
               );
             }
           }
+          // The Free plan has no time for a separate consolidation run, so the queue cron does one a day.
+          if (rt.nightlyInCron && now(d) < end)
+            try {
+              await lease(
+                d,
+                "nightly",
+                120000,
+                () => nightly(d, { scopes: rt.nightlyScopes }),
+                null,
+              );
+            } catch {
+              failed++;
+            }
           const log: Statement[] = [
             stmt(
               "queue.last",
@@ -384,12 +494,29 @@ export function jobs(d: SpiegelDeps): JobsApi {
     },
   };
 }
+const midnight = (time: number) => {
+  const t = new Date(time);
+  return (
+    Date.UTC(t.getUTCFullYear(), t.getUTCMonth(), t.getUTCDate() + 1) + 60000
+  );
+};
+/** Superseded and historical memories give up their vectors; their rows and full-text entries stay. */
+async function purge(d: SpiegelDeps, s: Settings, limit: number) {
+  if (s.config.vector?.purgeInactive)
+    await write(
+      d.db,
+      stmt(
+        "vector.purge",
+        sql`UPDATE sp_memories SET vector_id=NULL WHERE id IN (SELECT m.id FROM sp_memories m WHERE m.vector_id IS NOT NULL AND m.lifecycle IN ('superseded','historical') LIMIT ${limit})`,
+      ),
+    );
+}
 export const today = (d: SpiegelDeps) => day(now(d));
 /**
  * Walks digests and task proposals a window at a time, so each run reads a bounded number of rows. A digest whose
  * members changed is removed; a proposal is removed once none of its source memories remain.
  */
-async function sweep(d: SpiegelDeps, time: number) {
+async function sweep(d: SpiegelDeps, time: number, limit: number) {
   const [at] = await read<{
     digest: number | null;
     proposal: number | null;
@@ -412,12 +539,12 @@ async function sweep(d: SpiegelDeps, time: number) {
     ),
   );
   const statsHi = nextStats?.hi ?? 0;
-  const digests = sql`SELECT DISTINCT g.digest_id id FROM sp_digest_members g WHERE g.digest_id>${at?.digest ?? 0} ORDER BY g.digest_id LIMIT 200`,
-    proposals = sql`SELECT q.id,q.state FROM sp_proposals q WHERE q.id>${at?.proposal ?? 0} ORDER BY q.id LIMIT 200`;
+  const digests = sql`SELECT DISTINCT g.digest_id id FROM sp_digest_members g WHERE g.digest_id>${at?.digest ?? 0} ORDER BY g.digest_id LIMIT ${limit}`,
+    proposals = sql`SELECT q.id,q.state FROM sp_proposals q WHERE q.id>${at?.proposal ?? 0} ORDER BY q.id LIMIT ${limit}`;
   await d.db.batch([
     stmt(
       "sweep.next",
-      sql`UPDATE sp_consolidation_state SET health_json=json_set(health_json,'$.digest_cursor',(SELECT iif(count(*)=200,max(id),0) FROM (${digests})),'$.proposal_cursor',(SELECT iif(count(*)=200,max(id),0) FROM (${proposals})),'$.stats_cursor',${statsHi}) WHERE id=1`,
+      sql`UPDATE sp_consolidation_state SET health_json=json_set(health_json,'$.digest_cursor',(SELECT iif(count(*)=${limit},max(id),0) FROM (${digests})),'$.proposal_cursor',(SELECT iif(count(*)=${limit},max(id),0) FROM (${proposals})),'$.stats_cursor',${statsHi}) WHERE id=1`,
     ),
     ...(statsHi > statsLo
       ? [

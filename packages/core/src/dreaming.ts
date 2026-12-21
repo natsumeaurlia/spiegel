@@ -233,7 +233,13 @@ export const nightly = (async (
     )
   )[0];
   if (state.last_night_day === today) return result;
-  const limit = bounded(opts.scopes, s.config.night.scopes, 100);
+  const limit = bounded(
+    opts.scopes,
+    s.config.runtime?.preset === "free"
+      ? s.config.runtime.nightlyScopes
+      : s.config.night.scopes,
+    100,
+  );
   const scopes = await read<{ scope_key: string }>(
     db,
     stmt(
@@ -244,12 +250,13 @@ export const nightly = (async (
   let calls = 0;
   for (const { scope_key: key } of scopes) {
     const p: Principal = { ref: "system", kind: "owner", scopeKeys: [key] };
-    // Profiles may pin up to 40 members; the pairs, digest, card and task keep the 20 most recent.
+    // Profiles may pin up to 40 members; the pairs, digest, card and task keep the 20 most recent. Extracted facts
+    // repeat their parent, which stays a member.
     const recent = await read<Row>(
         db,
         stmt(
           "night.members",
-          sql`SELECT ${columns} FROM sp_memories m WHERE m.scope_key=${key} AND m.origin NOT IN ('digest','dream') AND ${visible(d, p)} AND ${clean} AND (m.valid_until IS NULL OR m.valid_until>${time}) AND (m.valid_from IS NULL OR m.valid_from<=${time}) AND m.lifecycle IN ('current','open_question') ORDER BY m.updated_at DESC LIMIT 40`,
+          sql`SELECT ${columns} FROM sp_memories m WHERE m.scope_key=${key} AND m.origin NOT IN ('digest','dream','ai') AND ${visible(d, p)} AND ${clean} AND (m.valid_until IS NULL OR m.valid_until>${time}) AND (m.valid_from IS NULL OR m.valid_from<=${time}) AND m.lifecycle IN ('current','open_question') ORDER BY m.updated_at DESC LIMIT 40`,
         ),
       ),
       members = recent.slice(0, 20);

@@ -139,3 +139,10 @@ export const sessionsSchema = [
   "CREATE VIRTUAL TABLE IF NOT EXISTS sp_session_turns_fts USING fts5(\n  content_tokens,\n  tool_tokens,\n  tokenize = 'unicode61 remove_diacritics 0'\n);",
   "CREATE TRIGGER IF NOT EXISTS sp_session_turns_cleanup AFTER DELETE ON sp_session_turns\nBEGIN\n  DELETE FROM sp_session_turns_fts WHERE rowid = OLD.id;\nEND;",
 ];
+// Generated from migrations/0007_efficiency.sql.
+export const efficiencySchema = [
+  "CREATE TABLE IF NOT EXISTS sp_media_thumbs (\n  asset_id INTEGER PRIMARY KEY REFERENCES sp_media_assets(id) ON DELETE CASCADE,\n  mime_type TEXT NOT NULL CHECK (mime_type IN ('image/png','image/jpeg','image/webp','image/gif')),\n  data BLOB NOT NULL CHECK (length(data) <= 32768)\n);",
+  "CREATE TRIGGER IF NOT EXISTS sp_media_thumbs_stale\nAFTER UPDATE OF status, privacy_state, scope_key, scope_generation ON sp_memories\nWHEN (OLD.status = 'approved' AND NEW.status <> 'approved')\n  OR NEW.privacy_state NOT IN ('clean','redacted')\n  OR NEW.scope_key <> OLD.scope_key\n  OR NEW.scope_generation <> OLD.scope_generation\nBEGIN\n  DELETE FROM sp_media_thumbs WHERE asset_id IN (SELECT id FROM sp_media_assets WHERE memory_id = NEW.id);\nEND;",
+  "CREATE INDEX IF NOT EXISTS idx_sp_memories_vector_scope ON sp_memories(scope_key, status) WHERE vector_id IS NOT NULL;",
+  "CREATE INDEX IF NOT EXISTS idx_sp_memories_vector_inactive\n  ON sp_memories(lifecycle) WHERE vector_id IS NOT NULL AND lifecycle IN ('superseded','historical');",
+];
