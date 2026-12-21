@@ -130,7 +130,8 @@ export async function extractAtomicFacts(
     facts = (
       await d.generator.json<{ facts: Fact[] }>(prompt, input, {
         schema: schema(max),
-        maxTokens: 96 * max,
+        // A 40-word fact with its title, dates, tags and keys runs to about 150 tokens, more in Japanese.
+        maxTokens: 192 * max,
         temperature: 0,
         timeoutMs: 25000,
       })
