@@ -574,7 +574,7 @@ export async function recall(
       return [{ ...x, words, m }];
     })
     .sort((a, b) => b.score - a.score);
-  // One long thread or conversation may not fill the reranker's window and the answer on its own.
+  // One long thread or chat may not fill the reranker's window and the answer on its own.
   const counts = new Map<string, number>();
   const candidates = items.filter((x) => {
     const k = x.m.source_ref ?? "#" + x.id;

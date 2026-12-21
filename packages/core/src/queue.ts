@@ -329,7 +329,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
 export const today = (d: SpiegelDeps) => day(now(d));
 /**
  * Walks digests and task proposals a window at a time, so each run reads a bounded number of rows. A digest whose
- * members changed is removed; a proposal is removed once none of the memories it was made from remain.
+ * members changed is removed; a proposal is removed once none of its source memories remain.
  */
 async function sweep(d: SpiegelDeps, time: number) {
   const [at] = await read<{ digest: number | null; proposal: number | null }>(

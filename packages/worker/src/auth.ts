@@ -46,7 +46,7 @@ export async function limit(
   );
   check(rows[0].count <= max, "RATE_LIMIT");
 }
-/** Refuses before any comparison when a bucket is already over its limit, so a correct guess cannot follow a flood. */
+/** Refuses before any comparison once a bucket has reached its limit, so a correct guess cannot follow a flood. */
 async function open(db: SqlDriver, buckets: [string, number][]) {
   const rows = await read<{ bucket: string; count: number }>(
     db,
@@ -178,7 +178,7 @@ export async function verifyToken(
 }
 const used = new Map<number, { window: number; count: number }>();
 /**
- * Counts authenticated requests in memory and adds them to D1 thirty at a time, so most requests write nothing.
+ * Counts requests with a valid token in memory and adds them to D1 thirty at a time, so most requests write nothing.
  * The limit of 120 a minute per token is shared across isolates in those steps.
  */
 async function spend(db: SqlDriver, id: number) {

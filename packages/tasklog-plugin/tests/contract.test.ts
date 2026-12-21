@@ -1,6 +1,7 @@
 import { afterEach, beforeAll, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import {
   d1,
@@ -29,8 +30,8 @@ afterEach(async () => {
   for (const mf of open.splice(0)) await mf.dispose();
 });
 /**
- * Both modes run on Miniflare D1. The SDK shares the database in process; the service binding goes through the
- * Worker's SpiegelRpc entrypoint, so the claim check and the Worker's own policy are part of the test.
+ * Both modes run on Miniflare D1. The SDK shares the database in process; RPC calls reach the Worker's
+ * SpiegelRpc entrypoint over a binding, so the claim check and the Worker's own policy are tested too.
  */
 async function setup(local: boolean, kind: "owner" | "member") {
   const mf = new Miniflare(
@@ -49,7 +50,10 @@ async function setup(local: boolean, kind: "owner" | "member") {
           name: "spiegel",
           modules: true,
           compatibilityDate: "2026-03-27",
-          script: readFileSync(root + "packages/worker/dist/index.js", "utf8"),
+          script: readFileSync(
+            join(root, "packages", "worker", "dist", "index.js"),
+            "utf8",
+          ),
           d1Databases: ["DB"],
           bindings: { SETUP_TOKEN: "s".repeat(32) },
         },

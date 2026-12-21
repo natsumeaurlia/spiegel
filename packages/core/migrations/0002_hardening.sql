@@ -14,7 +14,7 @@ BEGIN
  SELECT RAISE(ABORT,'expires_at must be milliseconds');
 END;
 
--- A forgotten memory takes its text out of the task proposals made from it.
+-- A forgotten memory removes its text from task proposals built on it.
 CREATE TRIGGER IF NOT EXISTS sp_proposal_material_deleted AFTER DELETE ON sp_memories
 WHEN EXISTS (SELECT 1 FROM sp_proposal_sources WHERE memory_id = OLD.id)
 BEGIN

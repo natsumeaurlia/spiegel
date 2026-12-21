@@ -190,7 +190,7 @@ async function route(r: Request, e: Env) {
   switch (key) {
     case "POST /api/retain": {
       const result = await api.retain(p, b);
-      // The held candidate is already saved, so the caller gets its ID to review or forget it.
+      // retain() stored the held candidate, so the caller gets its ID to review or forget it.
       if (result.privacy_state === "held" && !b.confirmPrivacy)
         return Response.json(
           {
@@ -384,7 +384,7 @@ async function route(r: Request, e: Env) {
           sql`SELECT memory_id,source_type,source_ref,source_version,visibility_key FROM sp_memory_sources WHERE memory_id IN (SELECT value FROM json_each(${JSON.stringify(page.items.map((m) => m.id))}))`,
         ),
       );
-      // A line can carry one source, and an import derives the internal flag from the scope name. Memories that
+      // A line can carry one source, and import sets is_internal by the scope name. Memories that
       // need more (held text, several sources, an internal flag set by a source change) are counted, not widened.
       const items = page.items.filter(
         (m) =>

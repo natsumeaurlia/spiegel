@@ -308,7 +308,7 @@ async function render() {
             const x = queue.items[Number(b.dataset.item)],
               action = b.textContent;
             if (x.type === "memory") {
-              // Each warning is confirmed on its own; approval sends only the confirmations that were ticked.
+              // Each warning is confirmed on its own; approval sends only the ticked boxes.
               const ticked = (k: string) =>
                 action === "approve" &&
                 !!root.querySelector<HTMLInputElement>(

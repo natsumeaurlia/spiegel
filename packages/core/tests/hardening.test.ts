@@ -96,7 +96,7 @@ test("approved held memories are listed for managers but never searched", async 
   expect(await api.get(agent, id)).toBeNull();
 });
 
-test("review names every confirmation and protection rejects unknown actions", async () => {
+test("review lists each reason to check and protection rejects unknown actions", async () => {
   const { api } = await base();
   await api.retain(owner, {
     scope: "space",

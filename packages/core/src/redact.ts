@@ -303,7 +303,7 @@ function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
   const count = (kind: string) => (found[kind] = (found[kind] ?? 0) + 1);
   const input =
     text.length > PRIVACY_MAX_INPUT ? text.slice(0, PRIVACY_MAX_INPUT) : text;
-  // Rules run on a folded copy, so full-width digits and hidden characters cannot split a number or an address.
+  // Rules run on a folded copy, so full-width digits and hidden code points cannot split a number or an address.
   let out = input.normalize("NFKC").replace(INVISIBLE, "");
   for (const [kind, pattern, replace] of RULES) {
     out = out.replace(pattern, (match: string, ...groups: unknown[]) => {

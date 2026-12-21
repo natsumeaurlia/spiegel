@@ -456,7 +456,7 @@ export interface ReviewRequest {
 export type ReviewItem =
   | {
       type: "memory";
-      /** Every confirmation the memory needs before approval; `proposed` when none. */
+      /** Each check to tick before approval; `proposed` when none. */
       reasons: ("proposed" | "privacy_hold" | "injection" | "source_missing")[];
       memory: MemoryView;
     }
@@ -724,9 +724,9 @@ export interface SpiegelConfig {
     denseSeeds: number;
     rescue: { z: number; dfMax: number; idfMin: number };
   };
-  /** `perSource` caps the candidates one source (a long thread or conversation) may put in front of the reranker. */
+  /** `perSource` caps the candidates one source (a long thread or chat) may put in front of the reranker. */
   select: { pool: number; perSource: number; partitions: number };
-  /** Scopes consolidated per nightly run; health reports how many days one pass over all scopes takes. */
+  /** Scopes consolidated per nightly run; health reports the days one pass over all scopes takes. */
   night: { scopes: number };
   mmr: { lambda: number };
   rerank: {

@@ -19,7 +19,7 @@ test("lifecycle changes only on stated status", () => {
     ["CronLoom は QueueKit に置き換えられた", "historical"],
     ["CronLoom 已弃用", "historical"],
     ["CronLoom foi substituído por QueueKit.", "historical"],
-    // Words that leave the question open.
+    // Words that leave the matter open.
     ["The team is debating QueueKit against CronLoom.", "open_question"],
     ["Retry policy for QueueKit is unresolved.", "open_question"],
     ["state: open", "open_question"],
