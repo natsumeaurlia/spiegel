@@ -259,13 +259,16 @@ export async function recall(
   const tags = plan.resolve(batch.slice(3, base.length).map((x) => x.rows));
   explain.tags = tags.info;
   const fallback = async () => {
-    if (req.filter?.narrow?.length && req.filter.fallback?.widen) {
+    if (
+      (req.filter?.narrow?.length || req.filter?.narrow_any?.length) &&
+      req.filter?.fallback?.widen
+    ) {
       const result = await recall(
         d,
         p,
         {
           ...req,
-          filter: { ...req.filter, narrow: [] },
+          filter: { ...req.filter, narrow: [], narrow_any: [] },
           abstain: "calibrated",
         },
         options,
@@ -543,7 +546,10 @@ export async function recall(
   if (!ranked.length && intent.hard && window && !options.soft)
     return recall(d, p, req, { ...options, soft: true });
   if (!ranked.length)
-    return req.filter?.narrow?.length ? fallback() : finish("no_candidates");
+    return req.filter?.narrow?.length ||
+      (req.filter?.narrow_any?.length && req.filter.fallback?.widen)
+      ? fallback()
+      : finish("no_candidates");
   const pool = ids(ranked.map((x) => x.id));
   const [detail, relations] = await db.batch([
     stmt(
@@ -839,6 +845,15 @@ export async function recall(
     for (const x of candidates)
       if (x.rule !== "R5" && x.rule !== "R6")
         x.rule = confirm(x.rule, null, false, undefined, marginOf(x));
+  // Exact tag matches (>= 0.85) drop fuzzy matches; fuzzy-only ties keep >= 0.9 * max.
+  const tagOf = (x: (typeof candidates)[number]) =>
+    x.legs.find((y) => y.leg === "tag")?.raw ?? 0;
+  const r1 = candidates.filter((x) => x.rule === "R1");
+  if (r1.length >= 2) {
+    const maxTag = Math.max(...r1.map(tagOf));
+    const floor = maxTag >= 0.85 ? 0.85 : 0.9 * maxTag;
+    for (const x of r1) if (tagOf(x) < floor) x.rule = null;
+  }
   mark("rerank");
   if (req.explain)
     explain.results = items.map(({ m: _memory, words: _words, ...x }) => x);

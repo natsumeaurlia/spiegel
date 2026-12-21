@@ -186,3 +186,88 @@ test("fill returns ungrounded candidates in context without affecting grounded s
   expect(onlyCommon.memories).toHaveLength(0);
   expect(onlyCommon.grounded).toBe(false);
 });
+
+test("R1 tie-break preserves exact canonical and alias hits while dropping fuzzy matches", async () => {
+  const db = sqlite(new Database(":memory:"));
+  await ensureSchema(db);
+  const api = createSpiegel({
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+  });
+  const canonId = (
+    await api.retain(owner, {
+      scope: "space",
+      canonicalName: "Harborrelay",
+      body: "Primary dock relay profile.",
+    })
+  ).memories[0].id;
+  const aliasId = (
+    await api.retain(owner, {
+      scope: "space",
+      canonicalName: "Docknode",
+      aliases: ["Harborrelay"],
+      body: "Backup alias relay profile.",
+    })
+  ).memories[0].id;
+  const fuzzyId = (
+    await api.retain(owner, {
+      scope: "space",
+      canonicalName: "Harborrelaz",
+      body: "Typo-adjacent vessel note.",
+    })
+  ).memories[0].id;
+  const exactPlusAlias = await api.recall(owner, {
+    scope: ["space"],
+    query: "Harborrelay",
+  });
+  expect(exactPlusAlias.memories.map((m) => m.id).sort()).toEqual(
+    [canonId, aliasId].sort(),
+  );
+  expect(exactPlusAlias.match_confidence).toBe("strong");
+
+  // Exact match (>= 0.85) drops a fuzzy match (< 0.85) when both enter via narrow_any.
+  const exactVsFuzzy = await api.recall(owner, {
+    scope: ["space"],
+    query: "dock relay",
+    filter: {
+      narrow_any: [
+        { tags: ["name:Harborrelay"], resolve: "exact" },
+        { tags: ["name:Harborrelaq"], resolve: "fuzzy" },
+      ],
+    },
+  });
+  const evIds = exactVsFuzzy.memories.map((m) => m.id);
+  expect(evIds).toContain(canonId);
+  expect(evIds).toContain(aliasId);
+  expect(evIds).not.toContain(fuzzyId);
+
+  // Opt-in narrow_any widening falls back to text recall only when requested.
+  const prodId = (
+    await api.retain(owner, {
+      scope: "space",
+      canonicalName: "BeaconHub",
+      body: "BeaconHub primary cluster runs nightly backups.",
+    })
+  ).memories[0].id;
+  const noWiden = await api.recall(owner, {
+    scope: ["space"],
+    query: "BeaconHub primary backups",
+    filter: {
+      narrow_any: [{ tags: ["name:missing-entity"], resolve: "exact" }],
+    },
+  });
+  expect(noWiden.abstained).toBe("no_tag_match");
+  expect(noWiden.memories).toHaveLength(0);
+
+  const widened = await api.recall(owner, {
+    scope: ["space"],
+    query: "BeaconHub primary backups",
+    filter: {
+      narrow_any: [{ tags: ["name:missing-entity"], resolve: "exact" }],
+      fallback: { widen: true },
+    },
+  });
+  expect(widened.memories.map((m) => m.id)).toContain(prodId);
+  expect(widened.grounded).toBe(true);
+});
