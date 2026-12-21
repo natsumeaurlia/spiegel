@@ -16,7 +16,7 @@ The SDK maps each principal once at its boundary: a principal with a `connector`
 
 ### Source visibility over MCP
 
-The MCP mode shares one token among all host users, and Spiegel checks source visibility keys against the keys of that token. Every recall and brief therefore sends the user's `audienceKeys` as `audience`; Spiegel narrows the token's keys to them and never adds any. A memory whose source has a visibility key is returned only when that key is in the user's `audienceKeys`, so the host must list the visibility keys a user may read (or accept that such memories stay hidden in this mode). The MCP mode cannot call `protectSource`, `protectPrincipal` or `forgetSource`; `changeSource` and `changePrincipal` stop before the host commits. Use the service binding when the host narrows sources or suspends users.
+The MCP mode shares one token among all host users, and Spiegel checks source visibility keys against the keys of that token. Every recall and brief therefore sends the user's `audienceKeys` as `audience`; Spiegel narrows the token's keys to them and never adds any. A memory whose source has a visibility key is returned only when that key is both on the token and in the user's `audienceKeys`. Issue the token with every visibility key it may serve, and list in `audienceKeys` the ones a user may read; other such memories stay hidden in this mode. A token cannot carry internal keys (ending in `internal`), so memories with internal sources never come back over MCP. The MCP mode cannot call `protectSource`, `protectPrincipal` or `forgetSource`; `changeSource` and `changePrincipal` stop before the host commits. Use the service binding when the host narrows sources or suspends users.
 
 ## Host interface
 

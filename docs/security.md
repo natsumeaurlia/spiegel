@@ -7,13 +7,13 @@ This page describes what Spiegel protects, how, and where the limits are. Report
 - The `SETUP_TOKEN` secret creates the owner credential once (`POST /api/setup`) and can recover it (`POST /api/recover`). The Worker refuses a secret shorter than 32 characters. Recovery revokes every token, including agent tokens and dashboard sessions, and issues a new owner token.
 - Owner and agent tokens are random values. D1 stores only their hashes. A token carries grants (`read`, `write`, `write:approved`, `admin` for the owner) and scope keys. A token's expiry must be a future time in milliseconds and its label at most 128 characters.
 - Agent tokens are limited to scopes the owner can see. Memories written by an agent are always proposals that need the owner's approval. Writes through `/mcp` are proposals even with the owner token.
-- The dashboard exchanges the pasted token for a separate session token in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie. The session lasts 12 hours, never longer than the pasted token, and signing out revokes it.
+- The dashboard exchanges the pasted token for a separate session token in an `HttpOnly`, `Secure`, `SameSite=Strict` cookie. The session lasts 12 hours, never longer than the pasted token, and signing out revokes it. Revoking the pasted token also revokes the sessions made from it.
 - Creating and revoking tokens, setup, recovery, settings, consent, decisions, forgetting, source and principal protection, export and import are written to `sp_audit_log` without memory text.
 
 ## Rate limits
 
 - Failed setup or recovery attempts: six per minute per client address and sixty per minute across all addresses. Once a bucket is full, the next attempt is refused with 429 before the secret is compared, even if it is correct, until the minute passes. During a flood from many addresses this also blocks a legitimate recovery for that minute.
-- Failed token checks: ten per minute per client address, also checked before the comparison.
+- Failed token checks: ten per minute per client address, also checked before the comparison. Across all addresses, sixty wrong tokens a minute are counted in D1; past that, wrong tokens get 429 without a write until the minute passes, and valid tokens still pass.
 - Authenticated requests: 120 per minute per token. Each Worker isolate counts in memory and adds to the shared D1 counter in steps of 30, so most requests write nothing and the shared limit is approximate across isolates.
 
 ## Requests

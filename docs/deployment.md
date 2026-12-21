@@ -55,9 +55,9 @@ curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/tokens \
 
 - `grants` is a subset of `read`, `write` and `write:approved`. Memories written with an agent token are always proposals; they reach recall after the owner approves them on the Review page.
 - `scopeKeys` must be scopes the owner can see. Each token also gets a private `agent:` scope.
-- Add `expiresAt` (a future time in milliseconds since the epoch, as an integer) to make the token expire. `label` is at most 128 characters.
+- Add `expiresAt` (a future time in milliseconds since the epoch, as an integer) to make the token expire. `label` is at most 128 characters and cannot be `dashboard`, which marks dashboard sessions.
 
-`GET /api/tokens` lists tokens and `DELETE /api/tokens/ID` revokes one. The token value is shown only in the creation response.
+`GET /api/tokens` lists tokens (dashboard sessions are not listed) and `DELETE /api/tokens/ID` revokes one, together with the dashboard sessions signed in with it. The token value is shown only in the creation response.
 
 ## Clients
 
