@@ -25,7 +25,7 @@ bun packages/cli/src/index.ts deploy --name my-spiegel --free
 
 1. creates or reuses the D1 database named after the deployment,
 2. creates the optional resources given with `--with` (`vectorize`, `r2`, `agent-memory`); `--free` always adds Vectorize,
-3. applies the D1 migrations (`0001_init.sql` to `0011_session_boundaries.sql`),
+3. applies the D1 migrations (`0001_init.sql` to `0012_session_review_boundaries.sql`),
 4. stores a fresh random `SETUP_TOKEN` secret and prints it once,
 5. deploys the Worker and checks `/api/status`.
 
@@ -33,7 +33,7 @@ The generated Wrangler configuration lives in a temporary directory and is remov
 
 ## Upgrading to v3
 
-v3 adds seven migrations and no required binding:
+v3 adds eight migrations and no required binding:
 
 - `0005_v3.sql`: `sp_memory_context` (context headers), an index on scope, source and sequence for drilldown, `sp_media_assets` for retained images, and triggers that queue deletion of an image's R2 copy when the asset is deleted or its memory is unapproved, held, moved or given a new scope generation.
 - `0006_sessions.sql`: `sp_sessions`, `sp_session_turns` and the `sp_session_turns_fts` index for agent sessions.
@@ -42,8 +42,9 @@ v3 adds seven migrations and no required binding:
 - `0009_sessions_review.sql`: `sp_session_review` (persisting explicit `status: "proposed"` per session turn and across in-progress partial flushes so subsequent or resumed flushes stay in review even when `auto_approve_agent_writes` is enabled).
 - `0010_session_window.sql`: `sp_session_window` (legacy single-boundary table pinning the ending turn `seq` of an in-progress flush page).
 - `0011_session_boundaries.sql`: `sp_session_boundaries` (backfilling live `sp_session_window` rows, clearing `sp_session_window`, and storing ordered turn-`seq` boundaries for both active page ends and inspected review ceilings so neither bounded resumes nor later appends cross inspected chunk boundaries).
+- `0012_session_review_boundaries.sql`: one-time backfill of legacy pre-0012 `sp_session_review` interval ends (`seq > 0`, `flushed_seq < seq <= last_seq`, no reviewed `seq + 1 <= last_seq`) into `sp_session_boundaries`, gated by `sp_migrations` so re-applying it never turns new per-turn `append({ status: "proposed" })` marks into boundaries.
 
-All seven are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker checks `sp_migrations` in a single query on cold start and applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
+All eight are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker checks `sp_migrations` in a single query on cold start and applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
 
 ## Free and paid plans
 

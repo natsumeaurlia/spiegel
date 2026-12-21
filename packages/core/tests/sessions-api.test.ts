@@ -16,6 +16,7 @@ import {
   sessionsReviewSchema,
   sessionWindowSchema,
   sessionBoundariesSchema,
+  sessionReviewBoundariesSchema,
 } from "../src/migration";
 import { defaultPrivacy, keysetPolicy } from "../src/policy";
 import { and, raw, registry, stmt } from "../src/driver";
@@ -3813,4 +3814,580 @@ test("Round 10: upgrading a 0001..0010 database migrates live sp_session_window 
   );
   expect(await db.all("SELECT * FROM sp_session_boundaries")).toEqual([]);
   expect(await db.all("SELECT * FROM sp_session_window")).toEqual([]);
+});
+
+test("R10-1: 0012_session_review_boundaries backfills legacy review interval ends once and ignores replay", async () => {
+  const makeLegacyDb = async () => {
+    const db = sqlite(new Database(":memory:"));
+    for (const s of initialSchema) await db.run(s);
+    await db.run(vocabSQL);
+    for (const list of [
+      hardeningSchema,
+      indexSchema,
+      profileSchema,
+      v3Schema,
+      sessionsSchema,
+      efficiencySchema,
+      sessionsHardeningSchema,
+      sessionsReviewSchema,
+      sessionWindowSchema,
+    ])
+      for (const s of list) await db.run(s);
+    for (const name of [
+      "0001_init",
+      "0002_hardening",
+      "0003_indexes",
+      "0004_profile",
+      "0005_v3",
+      "0006_sessions",
+      "0007_efficiency",
+      "0008_sessions_hardening",
+      "0009_sessions_review",
+      "0010_session_window",
+    ])
+      await db.run("INSERT OR IGNORE INTO sp_migrations(name) VALUES(?)", [
+        name,
+      ]);
+    return db;
+  };
+
+  const t0 = Date.UTC(2026, 10, 2, 9);
+  for (const mode of ["mark-only", "partial-long", "tail-500"] as const) {
+    const db = await makeLegacyDb();
+    const clock = { now: t0 };
+    const d: SpiegelDeps = {
+      db,
+      scope: keysetPolicy(),
+      privacy: defaultPrivacy(db),
+      clock: () => clock.now,
+      config: freePreset(),
+    };
+    const sid = "r10.1." + mode;
+    let lastSeq = 1;
+    let flushedSeq = 0;
+    if (mode === "partial-long") lastSeq = 2;
+    if (mode === "tail-500") {
+      lastSeq = 501;
+      flushedSeq = 150;
+    }
+    await db.run(
+      "INSERT INTO sp_sessions(scope_key,session_id,is_internal,owner_ref,last_seq,flushed_seq,last_activity_at,created_at) VALUES('space',?,0,NULL,?,?,?,?)",
+      [sid, lastSeq, flushedSeq, t0, t0],
+    );
+    const [{ id: pk }] = await db.all<{ id: number }>(
+      "SELECT id FROM sp_sessions WHERE session_id=?",
+      [sid],
+    );
+    if (mode === "mark-only") {
+      await db.run(
+        "INSERT INTO sp_session_turns(session_pk,scope_key,seq,client_msg_id,role,content,created_at,expires_at) VALUES(?,'space',1,'m1','user','Special note',?,?)",
+        [pk, t0, t0 + 7 * DAY],
+      );
+      await db.run(
+        "INSERT INTO sp_session_review(session_pk,seq) VALUES(?,1)",
+        [pk],
+      );
+    } else if (mode === "partial-long") {
+      await db.run(
+        "INSERT INTO sp_session_turns(session_pk,scope_key,seq,client_msg_id,role,content,created_at,expires_at) VALUES(?,'space',1,'p1','user',?,?,?),(?,'space',2,'p2','user','Special note',?,?)",
+        [pk, "x".repeat(2600), t0, t0 + 7 * DAY, pk, t0, t0 + 7 * DAY],
+      );
+      await db.run(
+        "INSERT INTO sp_session_progress(session_pk,turn_seq,chunk_index) VALUES(?,1,1)",
+        [pk],
+      );
+      await db.run(
+        "INSERT INTO sp_session_review(session_pk,seq) VALUES(?,0),(?,1),(?,2)",
+        [pk, pk, pk],
+      );
+    } else {
+      for (let seq = 1; seq <= 501; seq += 100) {
+        const end = Math.min(501, seq + 99);
+        const batch = [];
+        for (let s = seq; s <= end; s++) {
+          batch.push(
+            stmt(
+              "seed.r10.1.t",
+              raw(
+                "INSERT INTO sp_session_turns(session_pk,scope_key,seq,client_msg_id,role,content,created_at,expires_at) VALUES(?,'space',?,?,'user',?,?,?)",
+                pk,
+                s,
+                `t${s}`,
+                s === 501 ? "Special note" : "a",
+                t0,
+                t0 + 7 * DAY,
+              ),
+            ),
+          );
+          if (s >= 151)
+            batch.push(
+              stmt(
+                "seed.r10.1.r",
+                raw(
+                  "INSERT INTO sp_session_review(session_pk,seq) VALUES(?,?)",
+                  pk,
+                  s,
+                ),
+              ),
+            );
+        }
+        await db.batch(batch);
+      }
+      await db.run(
+        "INSERT INTO sp_session_window(session_pk,page_upto) VALUES(?,500)",
+        [pk],
+      );
+    }
+
+    await ensureSchema(db);
+    const expectedBounds =
+      mode === "mark-only"
+        ? [{ upto_seq: 1 }]
+        : mode === "partial-long"
+          ? [{ upto_seq: 2 }]
+          : [{ upto_seq: 500 }, { upto_seq: 501 }];
+    expect(
+      await db.all<{ upto_seq: number }>(
+        "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=? ORDER BY upto_seq",
+        [pk],
+      ),
+    ).toEqual(expectedBounds);
+    expect(await db.all("SELECT * FROM sp_session_window")).toEqual([]);
+
+    const spiegel = createSpiegel(d);
+    await spiegel.admin.updateSettings(owner, {
+      auto_approve_agent_writes: true,
+    });
+    await sessions(d).append(owner, {
+      scope: "space",
+      sessionId: sid,
+      messages: [say("later", "user", "Later entry")],
+    });
+    clock.now += 11 * MIN;
+    for (let i = 0; i < 6; i++) {
+      if ((await sessions(d).get(owner, sid))!.session.flushedSeq > lastSeq)
+        break;
+      await spiegel.jobs.queue();
+    }
+    const saved = await db.all<{
+      source_seq: number;
+      body: string;
+      status: string;
+    }>(
+      "SELECT source_seq,body,status FROM sp_memories WHERE source_ref=? ORDER BY source_seq",
+      ["session:" + sid],
+    );
+    expect(saved.at(-2)).toMatchObject({
+      body: "user: Special note",
+      status: "proposed",
+    });
+    expect(saved.at(-1)).toMatchObject({
+      body: "user: Later entry",
+      status: "approved",
+    });
+    expect(await db.all("SELECT * FROM sp_session_boundaries")).toEqual([]);
+    expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+  }
+
+  // Disjoint review intervals, excluded marks (0, flushed, > last_seq), and one-time replay guard.
+  const db = await makeLegacyDb();
+  await db.run(
+    "INSERT INTO sp_sessions(scope_key,session_id,is_internal,owner_ref,last_seq,flushed_seq,last_activity_at,created_at) VALUES('space','r10.1.disjoint',0,NULL,9,2,?,?)",
+    [t0, t0],
+  );
+  const [{ id: dpk }] = await db.all<{ id: number }>(
+    "SELECT id FROM sp_sessions WHERE session_id='r10.1.disjoint'",
+  );
+  await db.batch(
+    [0, 1, 2, 3, 4, 6, 7, 10].map((seq) =>
+      stmt(
+        "seed.r10.1.d",
+        raw(
+          "INSERT INTO sp_session_review(session_pk,seq) VALUES(?,?)",
+          dpk,
+          seq,
+        ),
+      ),
+    ),
+  );
+  await ensureSchema(db);
+  expect(
+    await db.all<{ upto_seq: number }>(
+      "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=? ORDER BY upto_seq",
+      [dpk],
+    ),
+  ).toEqual([{ upto_seq: 4 }, { upto_seq: 7 }]);
+
+  // Also ensure last_seq itself is backfilled even if a stale review row exists at last_seq + 1.
+  const db2 = await makeLegacyDb();
+  await db2.run(
+    "INSERT INTO sp_sessions(scope_key,session_id,is_internal,owner_ref,last_seq,flushed_seq,last_activity_at,created_at) VALUES('space','r10.1.cap',0,NULL,5,0,?,?)",
+    [t0, t0],
+  );
+  const [{ id: cpk }] = await db2.all<{ id: number }>(
+    "SELECT id FROM sp_sessions WHERE session_id='r10.1.cap'",
+  );
+  await db2.run(
+    "INSERT INTO sp_session_review(session_pk,seq) VALUES(?,5),(?,6)",
+    [cpk, cpk],
+  );
+  await ensureSchema(db2);
+  expect(
+    await db2.all<{ upto_seq: number }>(
+      "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=? ORDER BY upto_seq",
+      [cpk],
+    ),
+  ).toEqual([{ upto_seq: 5 }]);
+
+  // Post-0012 replay: new per-turn append({ status: 'proposed' }) mark must NOT become a boundary.
+  const dPost: SpiegelDeps = {
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+    clock: () => t0,
+  };
+  await sessions(dPost).append(owner, {
+    scope: "space",
+    sessionId: "r10.1.fresh",
+    status: "proposed",
+    messages: [say("f1", "user", "Fresh proposed turn after 0012")],
+  });
+  const [{ id: fpk }] = await db.all<{ id: number }>(
+    "SELECT id FROM sp_sessions WHERE session_id='r10.1.fresh'",
+  );
+  await db.batch(
+    sessionReviewBoundariesSchema.map((s, i) =>
+      stmt("rerun.0012." + i, raw(s)),
+    ),
+  );
+  await ensureSchema(db);
+  expect(
+    await db.all("SELECT * FROM sp_session_boundaries WHERE session_pk=?", [
+      fpk,
+    ]),
+  ).toEqual([]);
+});
+
+test("R10-2: pre-check counts empty 500-turn trailing invisible batches so source.seq matches flush", async () => {
+  const runCase = async (
+    sid: string,
+    toolCount: number,
+    tailKind: "held" | "expired" | "none",
+    expectReject: boolean,
+    expectedSeq: number,
+  ) => {
+    const { d, db, clock, api, memories } = await fixture();
+    const base = keysetPolicy();
+    const spiegel = createSpiegel(d);
+    await spiegel.admin.updateSettings(owner, {
+      auto_approve_agent_writes: true,
+    });
+    const bot: Principal = {
+      kind: "agent",
+      ref: "agent:seq-bot",
+      scopeKeys: ["space"],
+      grants: ["read", "write"],
+    };
+    const seenSeqs: number[] = [];
+    const deny3000 = {
+      ...base,
+      async writable(
+        p: Principal,
+        k: string,
+        input: Parameters<typeof base.writable>[2],
+      ) {
+        if (
+          p.ref === bot.ref &&
+          input.body === "user: Release letter" &&
+          input.source?.seq !== undefined
+        ) {
+          seenSeqs.push(input.source.seq);
+          if (input.source.seq === 3000)
+            return { allowed: false, status: "proposed" as const };
+        }
+        return base.writable(p, k, input);
+      },
+    };
+    const botSessions = sessions({ ...d, scope: deny3000 });
+
+    // Create initial tool-only boundary at seq=1 with d1Budget=4.
+    await api.append(owner, {
+      scope: "space",
+      sessionId: sid,
+      messages: [
+        {
+          id: "t0",
+          role: "tool",
+          toolName: "read",
+          toolOutput: "ok",
+          content: "tool output 0",
+        },
+      ],
+    });
+    await botSessions.flush(bot, sid, { status: "proposed", d1Budget: 4 });
+
+    const msgs: SessionMessageInput[] = Array.from(
+      { length: toolCount },
+      (_, i) => ({
+        id: `tool-${i + 1}`,
+        role: "tool",
+        toolName: "read",
+        toolOutput: "ok",
+        content: `tool output ${i + 1}`,
+      }),
+    );
+    if (tailKind === "held") {
+      msgs.push(
+        say("tail", "user", "Account number 9876543210 must be stored safely"),
+      );
+    } else if (tailKind === "expired") {
+      msgs.push({
+        id: "tail",
+        role: "user",
+        content: "Expired trailing note",
+        createdAt: clock.now - 8 * DAY,
+      });
+    }
+    for (let i = 0; i < msgs.length; i += 100) {
+      await api.append(owner, {
+        scope: "space",
+        sessionId: sid,
+        messages: msgs.slice(i, i + 100),
+      });
+    }
+    const tailSeq = 1 + msgs.length;
+    const setupBudget = toolCount >= 500 && tailKind !== "none" ? 6 : 5;
+    await botSessions.flush(bot, sid, {
+      status: "proposed",
+      d1Budget: setupBudget,
+    });
+
+    const boundsBefore = await db.all<{ upto_seq: number }>(
+      "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id=?) ORDER BY upto_seq",
+      [sid],
+    );
+    const reviewsBefore = await db.all<{ seq: number }>(
+      "SELECT seq FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id=?) ORDER BY seq",
+      [sid],
+    );
+    expect(boundsBefore).toEqual([{ upto_seq: 1 }, { upto_seq: tailSeq }]);
+    expect(reviewsBefore).toHaveLength(tailSeq);
+
+    await api.append(owner, {
+      scope: "space",
+      sessionId: sid,
+      messages: [say("rel", "user", "Release letter")],
+    });
+    seenSeqs.length = 0;
+    if (expectReject) {
+      await expect(
+        botSessions.flush(bot, sid, { status: "proposed", d1Budget: 100 }),
+      ).rejects.toThrow("FORBIDDEN");
+      expect(seenSeqs).toEqual([expectedSeq]);
+      expect((await api.get(owner, sid))?.session.flushedSeq).toBe(0);
+      expect(
+        await db.all<{ upto_seq: number }>(
+          "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id=?) ORDER BY upto_seq",
+          [sid],
+        ),
+      ).toEqual(boundsBefore);
+      expect(
+        await db.all<{ seq: number }>(
+          "SELECT seq FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id=?) ORDER BY seq",
+          [sid],
+        ),
+      ).toEqual(reviewsBefore);
+      expect(await memories()).toEqual([]);
+      return;
+    }
+    await botSessions.flush(bot, sid, { status: "proposed", d1Budget: 100 });
+    expect(seenSeqs).toEqual([expectedSeq]);
+    clock.now += 11 * MIN;
+    for (let i = 0; i < 6; i++) {
+      if ((await api.get(owner, sid))!.session.flushedSeq >= tailSeq + 1) break;
+      await flushDueSessions(d, { idleMs: 600_000 });
+    }
+    const saved = await db.all<{
+      source_seq: number;
+      body: string;
+      status: string;
+    }>(
+      "SELECT source_seq,body,status FROM sp_memories WHERE source_ref=? ORDER BY source_seq",
+      ["session:" + sid],
+    );
+    expect(saved).toEqual([
+      {
+        source_seq: expectedSeq,
+        body: "user: Release letter",
+        status: "proposed",
+      },
+    ]);
+  };
+
+  // Exact Astra repro (500 visible tool turns + invisible held/expired seq=502 -> source.seq=3000 rejected on first try).
+  await runCase("r10.2.500.held", 500, "held", true, 3000);
+  await runCase("r10.2.500.expired", 500, "expired", true, 3000);
+  // Controls: 499+held -> 2000, 500 visible without invisible tail -> 2000, 501+held -> 3000 rejected on first try.
+  await runCase("r10.2.499.held", 499, "held", false, 2000);
+  await runCase("r10.2.500.none", 500, "none", false, 2000);
+  await runCase("r10.2.501.held", 501, "held", true, 3000);
+});
+
+test("R10-3: sweepExpiredSessionTurns prunes boundaries accurately for 100/500, partial, middle and multi-session expiry", async () => {
+  const seed = async (
+    db: SqlDriver,
+    sid: string,
+    turns: { seq: number; expiresAt: number | null }[],
+    boundaries: number[],
+    flushedSeq = 0,
+  ) => {
+    const t0 = Date.UTC(2026, 10, 2, 9);
+    const lastSeq = turns.at(-1)?.seq ?? 0;
+    await db.run(
+      "INSERT INTO sp_sessions(scope_key,session_id,is_internal,owner_ref,last_seq,flushed_seq,last_activity_at,created_at) VALUES('space',?,0,NULL,?,?,?,?)",
+      [sid, lastSeq, flushedSeq, t0, t0],
+    );
+    const [{ id: pk }] = await db.all<{ id: number }>(
+      "SELECT id FROM sp_sessions WHERE session_id=?",
+      [sid],
+    );
+    for (let i = 0; i < turns.length; i += 100) {
+      await db.batch(
+        turns
+          .slice(i, i + 100)
+          .map((t) =>
+            stmt(
+              "seed.r10.3.t",
+              raw(
+                "INSERT INTO sp_session_turns(session_pk,scope_key,seq,client_msg_id,role,content,created_at,expires_at) VALUES(?,'space',?,?,'user','turn',?,?)",
+                pk,
+                t.seq,
+                `${sid}-${t.seq}`,
+                t0,
+                t.expiresAt,
+              ),
+            ),
+          ),
+      );
+    }
+    for (let i = 0; i < boundaries.length; i += 100) {
+      await db.batch(
+        boundaries
+          .slice(i, i + 100)
+          .map((b) =>
+            stmt(
+              "seed.r10.3.b",
+              raw(
+                "INSERT INTO sp_session_boundaries(session_pk,upto_seq) VALUES(?,?)",
+                pk,
+                b,
+              ),
+            ),
+          ),
+      );
+    }
+    return pk;
+  };
+  const leftBounds = (db: SqlDriver, pk: number) =>
+    db
+      .all<{ upto_seq: number }>(
+        "SELECT upto_seq FROM sp_session_boundaries WHERE session_pk=? ORDER BY upto_seq",
+        [pk],
+      )
+      .then((rows) => rows.map((r) => r.upto_seq));
+
+  // 100 expired turns / 100 boundaries with limit 100 -> 0 boundaries left.
+  {
+    const { d, db, clock } = await fixture();
+    const pk = await seed(
+      db,
+      "r10.3.100",
+      Array.from({ length: 100 }, (_, i) => ({
+        seq: i + 1,
+        expiresAt: clock.now,
+      })),
+      Array.from({ length: 100 }, (_, i) => i + 1),
+    );
+    expect(await sweepExpiredSessionTurns(d, { limit: 100 })).toEqual({
+      deleted: 100,
+    });
+    expect(await leftBounds(db, pk)).toEqual([]);
+  }
+
+  // 500 expired turns / 500 boundaries with limit 100 -> 400 left, then 4 more sweeps clear all.
+  {
+    const { d, db, clock } = await fixture();
+    const pk = await seed(
+      db,
+      "r10.3.500",
+      Array.from({ length: 500 }, (_, i) => ({
+        seq: i + 1,
+        expiresAt: clock.now,
+      })),
+      Array.from({ length: 500 }, (_, i) => i + 1),
+    );
+    expect(await sweepExpiredSessionTurns(d, { limit: 100 })).toEqual({
+      deleted: 100,
+    });
+    expect(await leftBounds(db, pk)).toHaveLength(400);
+    for (let i = 0; i < 4; i++)
+      expect(await sweepExpiredSessionTurns(d, { limit: 100 })).toEqual({
+        deleted: 100,
+      });
+    expect(await leftBounds(db, pk)).toEqual([]);
+  }
+
+  // Partial expiry (1..3 expired, 4..5 live), middle-only expiry (2 expired, 1 & 3 live), and multi-session isolation.
+  {
+    const { d, db, clock } = await fixture();
+    const exp = clock.now;
+    const live = clock.now + DAY;
+    const pkAll = await seed(
+      db,
+      "r10.3.all",
+      [
+        { seq: 1, expiresAt: exp },
+        { seq: 2, expiresAt: exp },
+      ],
+      [1, 2],
+    );
+    const pkPartial = await seed(
+      db,
+      "r10.3.partial",
+      [
+        { seq: 1, expiresAt: exp },
+        { seq: 2, expiresAt: exp },
+        { seq: 3, expiresAt: exp },
+        { seq: 4, expiresAt: live },
+        { seq: 5, expiresAt: live },
+      ],
+      [1, 2, 3, 4, 5],
+    );
+    const pkMid = await seed(
+      db,
+      "r10.3.mid",
+      [
+        { seq: 1, expiresAt: live },
+        { seq: 2, expiresAt: exp },
+        { seq: 3, expiresAt: live },
+      ],
+      [1, 2, 3],
+    );
+    const pkUntouched = await seed(
+      db,
+      "r10.3.live",
+      [
+        { seq: 1, expiresAt: live },
+        { seq: 2, expiresAt: live },
+      ],
+      [1, 2],
+    );
+    expect(await sweepExpiredSessionTurns(d, { limit: 100 })).toEqual({
+      deleted: 6,
+    });
+    expect(await leftBounds(db, pkAll)).toEqual([]);
+    expect(await leftBounds(db, pkPartial)).toEqual([4, 5]);
+    expect(await leftBounds(db, pkMid)).toEqual([1, 2, 3]);
+    expect(await leftBounds(db, pkUntouched)).toEqual([1, 2]);
+  }
 });

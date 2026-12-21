@@ -13,6 +13,7 @@ import {
   sessionsReviewSchema,
   sessionWindowSchema,
   sessionBoundariesSchema,
+  sessionReviewBoundariesSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -25,7 +26,8 @@ const mf = new Miniflare(
   }),
 );
 try {
-  const db = d1(await mf.getD1Database("DB"));
+  const rawD1 = await mf.getD1Database("DB");
+  const db = d1(rawD1);
   await ensureSchema(db);
   await ensureSchema(db);
   const file = (name) =>
@@ -73,6 +75,10 @@ try {
     sessionBoundariesSchema.join("").replace(/\s/g, ""),
     file("0011_session_boundaries.sql"),
   );
+  assert.equal(
+    sessionReviewBoundariesSchema.join("").replace(/\s/g, ""),
+    file("0012_session_review_boundaries.sql"),
+  );
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
   for (const s of [
     ...hardeningSchema,
@@ -85,6 +91,7 @@ try {
     ...sessionsReviewSchema,
     ...sessionWindowSchema,
     ...sessionBoundariesSchema,
+    ...sessionReviewBoundariesSchema,
   ])
     await db.run(s);
   const migrations = await db.all(
@@ -104,6 +111,7 @@ try {
       "0009_sessions_review",
       "0010_session_window",
       "0011_session_boundaries",
+      "0012_session_review_boundaries",
     ],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));
@@ -279,6 +287,15 @@ try {
         /^SCAN sp_session_window\b/.test(detail)
       )
         return true;
+      // One-time migration 0012 backfill of legacy sp_session_review interval ends.
+      if (name === "schema.0012.0" && /^SCAN sp_session_review\b/.test(detail))
+        return true;
+      // Bounded materialized CTEs (LIMIT <= 500) in session.sweep_boundaries.
+      if (
+        name === "session.sweep_boundaries" &&
+        /^SCAN (?:exp|sess|bounds|g)\b/.test(detail)
+      )
+        return true;
       if (isConstantFalse(sql)) return true;
       return false;
     };
@@ -325,6 +342,57 @@ try {
       "expected full statement registry, got " + totalShapes,
     );
     console.log("checked_shapes", totalShapes);
+    // A15: confirm session.sweep_boundaries stays O(N) on Miniflare D1 rows_read.
+    const sweepBoundariesSql = input.find(
+      ([, info]) => info.name === "session.sweep_boundaries",
+    )?.[0];
+    assert(sweepBoundariesSql, "missing session.sweep_boundaries SQL");
+    const runSweepCostProbe = async (sid, count, expectedLeft) => {
+      await db.run(
+        "INSERT INTO sp_sessions(scope_key,session_id,is_internal,owner_ref,last_seq,flushed_seq,last_activity_at,created_at) VALUES('unit',?,0,NULL,?,0,1000,1000)",
+        [sid, count],
+      );
+      const [{ id: pk }] = await db.all(
+        "SELECT id FROM sp_sessions WHERE session_id=?",
+        [sid],
+      );
+      for (let i = 1; i <= count; i += 100) {
+        const end = Math.min(count, i + 99);
+        const turnStmts = [];
+        const boundStmts = [];
+        for (let seq = i; seq <= end; seq++) {
+          turnStmts.push(
+            rawD1
+              .prepare(
+                "INSERT INTO sp_session_turns(session_pk,scope_key,seq,client_msg_id,role,content,created_at,expires_at) VALUES(?,'unit',?,?,'user','exp',1000,1000)",
+              )
+              .bind(pk, seq, `${sid}-${seq}`),
+          );
+          boundStmts.push(
+            rawD1
+              .prepare(
+                "INSERT INTO sp_session_boundaries(session_pk,upto_seq) VALUES(?,?)",
+              )
+              .bind(pk, seq),
+          );
+        }
+        await rawD1.batch([...turnStmts, ...boundStmts]);
+      }
+      const res = await rawD1.prepare(sweepBoundariesSql).bind(2000, 100).run();
+      const left = await db.all(
+        "SELECT count(*) c FROM sp_session_boundaries WHERE session_pk=?",
+        [pk],
+      );
+      assert(
+        res.meta.rows_read <= 2500,
+        `${sid} rows_read=${res.meta.rows_read} exceeded 2500`,
+      );
+      assert.equal(left[0].c, expectedLeft);
+      await db.run("DELETE FROM sp_sessions WHERE id=?", [pk]);
+    };
+    await runSweepCostProbe("a15.cost100", 100, 0);
+    await runSweepCostProbe("a15.cost500", 500, 400);
+    console.log("A15 sweep_boundaries rows_read bounded passed");
   }
   try {
     await db.all("PRAGMA optimize");

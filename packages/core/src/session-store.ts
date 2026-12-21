@@ -691,6 +691,16 @@ function sliceFlushBatch(
   return { turns, used };
 }
 
+function batchUpto(
+  page: readonly { seq: number }[],
+  used: number,
+  readEnd: number,
+) {
+  if (used < page.length) return page[used].seq - 1;
+  if (page.length < FLUSH_TURNS) return readEnd;
+  return page.at(-1)!.seq;
+}
+
 async function flushSession(
   d: SpiegelDeps,
   p: Principal,
@@ -848,12 +858,7 @@ async function flushSession(
     const firstBatch = sliceFlushBatch(rows, readEnd);
     const turns = firstBatch.turns;
     const consumedRows = firstBatch.used;
-    const upto =
-      consumedRows < rows.length
-        ? rows[consumedRows].seq - 1
-        : rows.length < FLUSH_TURNS
-          ? readEnd
-          : rows.at(-1)!.seq;
+    const upto = batchUpto(rows, consumedRows, readEnd);
     const allUnits = buildFlushUnits(turns, fresh.chunking);
     const activeProgress =
       progress && progress.turn_seq > fresh.flushed_seq ? progress : undefined;
@@ -1034,11 +1039,11 @@ async function flushSession(
       let pendingRows = rows.slice(consumedRows);
       let scanAfter = scanEnd;
       let morePages = hasMorePages;
+      let simSeq = upto;
       let simMaxSeq = units.length ? seqStart + units.length - 1 : prevMaxSeq;
       let simBatch = fresh.flush_batch + 1;
       for (const ceiling of ceilings) {
-        let segmentBatches = 0;
-        while (true) {
+        while (simSeq < ceiling) {
           let avail = 0;
           while (
             avail < pendingRows.length &&
@@ -1071,10 +1076,9 @@ async function flushSession(
             )
               avail++;
           }
-          if (avail === 0) break;
-          const batch = sliceFlushBatch(pendingRows, ceiling);
+          const page = pendingRows.slice(0, Math.min(avail, FLUSH_TURNS));
+          const batch = sliceFlushBatch(page, ceiling);
           pendingRows = pendingRows.slice(batch.used);
-          segmentBatches++;
           const batchUnits = buildFlushUnits(batch.turns, fresh.chunking);
           if (batchUnits.length > 0) {
             const batchSeqStart = allocateSeqRange(
@@ -1097,9 +1101,9 @@ async function flushSession(
             }
             simMaxSeq = batchSeqStart + batchUnits.length - 1;
           }
+          simSeq = batchUpto(page, batch.used, ceiling);
           simBatch++;
         }
-        if (segmentBatches === 0) simBatch++;
       }
       if (d1Budget !== undefined && d1Budget - d1Calls < 2)
         check(false, "CONFLICT");
@@ -1372,7 +1376,7 @@ export async function sweepExpiredSessionTurns(
     ),
     stmt(
       "session.sweep_boundaries",
-      sql`DELETE FROM sp_session_boundaries WHERE rowid IN (SELECT b.rowid FROM sp_session_turns t CROSS JOIN sp_session_boundaries b ON b.session_pk=t.session_pk AND b.upto_seq>=t.seq WHERE t.id IN (${expiredIds}) AND NOT EXISTS(SELECT 1 FROM sp_session_turns r WHERE r.session_pk=b.session_pk AND r.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=b.session_pk) AND r.seq<=b.upto_seq AND r.id NOT IN (${expiredIds})))`,
+      sql`WITH exp AS MATERIALIZED (SELECT id,session_pk,seq FROM sp_session_turns WHERE expires_at IS NOT NULL AND expires_at<=${time} ORDER BY expires_at,id LIMIT ${lim}), sess AS MATERIALIZED (SELECT session_pk,min(seq) min_seq FROM exp GROUP BY session_pk), bounds AS MATERIALIZED (SELECT g.session_pk,g.min_seq,(SELECT r.seq FROM sp_session_turns r WHERE r.session_pk=g.session_pk AND r.seq>s.flushed_seq AND r.id NOT IN (SELECT id FROM exp) ORDER BY r.seq LIMIT 1) first_live FROM sess g INNER JOIN sp_sessions s ON s.id=g.session_pk) DELETE FROM sp_session_boundaries WHERE rowid IN (SELECT b.rowid FROM bounds g CROSS JOIN sp_session_boundaries b ON b.session_pk=g.session_pk AND b.upto_seq>=g.min_seq AND b.upto_seq<=coalesce(g.first_live-1,9223372036854775807))`,
     ),
     stmt(
       "session.sweep",

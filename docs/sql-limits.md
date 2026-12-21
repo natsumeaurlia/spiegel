@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 602 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 608 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -9,7 +9,7 @@ The harness captures statement shapes exercised by the SDK, HTTP, contract and b
 A1 checks vocabulary availability, A2 checks JSON joins and membership, A12 checks cascading removal and A14 checks indexed loop order. Plans below include the actual graph statements.
 
 ```text
-A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions 0007_efficiency 0008_sessions_hardening 0009_sessions_review 0010_session_window 0011_session_boundaries
+A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions 0007_efficiency 0008_sessions_hardening 0009_sessions_review 0010_session_window 0011_session_boundaries 0012_session_review_boundaries
 A1 {"fts5vocab":true}
 A2 JOIN and IN passed
 A12 FK cascade and pruning passed
@@ -41,7 +41,8 @@ vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
-checked_shapes 602
+checked_shapes 608
+A15 sweep_boundaries rows_read bounded passed
 optimize available
 ```
 
@@ -253,6 +254,8 @@ optimize available
 | schema.0011.0                 |      1 |     1 |     0 | system  |
 | schema.0011.1                 |      1 |     5 |     0 | system  |
 | schema.0011.2                 |      1 |     1 |     0 | system  |
+| schema.0012.0                 |      1 |    16 |     0 | system  |
+| schema.0012.1                 |      1 |     1 |     0 | system  |
 | schema.1                      |      1 |     2 |     0 | system  |
 | schema.10                     |      1 |     1 |     0 | system  |
 | schema.11                     |      1 |     1 |     0 | system  |
@@ -355,6 +358,10 @@ optimize available
 | scope.restrict                |      1 |     1 |     1 | write   |
 | scope.stats                   |      1 |     3 |     1 | system  |
 | scope.suspend                 |      1 |    21 |     2 | write   |
+| seed.r10.1.d                  |      1 |     1 |     2 | system  |
+| seed.r10.1.t                  |      1 |     1 |     6 | system  |
+| seed.r10.3.b                  |      1 |     1 |     2 | system  |
+| seed.r10.3.t                  |      1 |     1 |     5 | system  |
 | session.advance               |      3 |    25 |    10 | write   |
 | session.boundaries            |      1 |     8 |     3 | system  |
 | session.boundary_clear        |      2 |    16 |    10 | write   |
@@ -392,7 +399,7 @@ optimize available
 | session.seen                  |      1 |     7 |     6 | visible |
 | session.seen_insert           |      1 |     9 |     6 | write   |
 | session.sweep                 |      1 |     7 |     2 | system  |
-| session.sweep_boundaries      |      1 |    35 |     4 | system  |
+| session.sweep_boundaries      |      1 |    17 |     2 | system  |
 | session.sweep_progress        |      1 |    13 |     2 | system  |
 | session.sweep_progress_review |      1 |    14 |     2 | system  |
 | session.sweep_review          |      1 |    13 |     2 | system  |

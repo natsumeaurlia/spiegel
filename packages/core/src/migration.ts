@@ -171,3 +171,8 @@ export const sessionBoundariesSchema = [
   "INSERT OR IGNORE INTO sp_session_boundaries (session_pk, upto_seq)\n  SELECT sp_session_window.session_pk, sp_session_window.page_upto\n  FROM sp_session_window\n  INNER JOIN sp_sessions s ON s.id = sp_session_window.session_pk\n  WHERE sp_session_window.page_upto > s.flushed_seq\n    AND sp_session_window.page_upto <= s.last_seq;",
   "DELETE FROM sp_session_window;",
 ];
+// Generated from migrations/0012_session_review_boundaries.sql.
+export const sessionReviewBoundariesSchema = [
+  "INSERT OR IGNORE INTO sp_session_boundaries (session_pk, upto_seq)\n  SELECT sp_session_review.session_pk, sp_session_review.seq\n  FROM sp_session_review\n  INNER JOIN sp_sessions s ON s.id = sp_session_review.session_pk\n  WHERE NOT EXISTS (SELECT 1 FROM sp_migrations WHERE name = '0012_session_review_boundaries')\n    AND sp_session_review.seq > 0\n    AND sp_session_review.seq > s.flushed_seq\n    AND sp_session_review.seq <= s.last_seq\n    AND NOT EXISTS (\n      SELECT 1 FROM sp_session_review n\n      WHERE n.session_pk = sp_session_review.session_pk\n        AND n.seq = sp_session_review.seq + 1\n        AND n.seq <= s.last_seq\n    );",
+  "INSERT OR IGNORE INTO sp_migrations (name) VALUES ('0012_session_review_boundaries');",
+];

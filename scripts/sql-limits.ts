@@ -64,6 +64,7 @@ try {
     "0009_sessions_review.sql",
     "0010_session_window.sql",
     "0011_session_boundaries.sql",
+    "0012_session_review_boundaries.sql",
   ]
     .map((f) => readFileSync("packages/core/migrations/" + f, "utf8"))
     .join("\n");
