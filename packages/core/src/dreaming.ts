@@ -33,6 +33,7 @@ import {
 import { store, now, scopeClause, clean } from "./store";
 import { settings, reserve } from "./settings";
 import { queryTerms } from "./text";
+import { consolidateProfiles } from "./profiles";
 const stale = (d: SpiegelDeps, p: Principal) =>
   sql`NOT EXISTS(SELECT 1 FROM sp_proposal_sources a LEFT JOIN sp_memories m ON m.id=a.memory_id WHERE a.proposal_id=q.id AND (m.id IS NULL OR m.version<>a.memory_version OR m.scope_key<>q.scope_key OR m.valid_until<=${now(d)} OR m.valid_from>${now(d)} OR NOT (${visible(d, p)}))) AND EXISTS(SELECT 1 FROM sp_proposal_sources b WHERE b.proposal_id=q.id)`;
 export async function proposals(
@@ -211,7 +212,14 @@ export const nightly = (async (
     today = day(time),
     db = d.db,
     s = await settings(d),
-    result = { edges: 0, cards: 0, digests: 0, proposals: 0 };
+    result = {
+      edges: 0,
+      cards: 0,
+      digests: 0,
+      proposals: 0,
+      profiles: 0,
+      timelines: 0,
+    };
   if (!s.enabled) return result;
   const state = (
     await read<{ night_cursor: string; last_night_day: string }>(
@@ -236,13 +244,15 @@ export const nightly = (async (
   let calls = 0;
   for (const { scope_key: key } of scopes) {
     const p: Principal = { ref: "system", kind: "owner", scopeKeys: [key] };
-    const members = await read<Row>(
-      db,
-      stmt(
-        "night.members",
-        sql`SELECT ${columns} FROM sp_memories m WHERE m.scope_key=${key} AND m.origin NOT IN ('digest','dream') AND ${visible(d, p)} AND ${clean} AND (m.valid_until IS NULL OR m.valid_until>${time}) AND (m.valid_from IS NULL OR m.valid_from<=${time}) AND m.lifecycle IN ('current','open_question') ORDER BY m.updated_at DESC LIMIT 20`,
+    // Profiles may pin up to 40 members; the pairs, digest, card and task keep the 20 most recent.
+    const recent = await read<Row>(
+        db,
+        stmt(
+          "night.members",
+          sql`SELECT ${columns} FROM sp_memories m WHERE m.scope_key=${key} AND m.origin NOT IN ('digest','dream') AND ${visible(d, p)} AND ${clean} AND (m.valid_until IS NULL OR m.valid_until>${time}) AND (m.valid_from IS NULL OR m.valid_from<=${time}) AND m.lifecycle IN ('current','open_question') ORDER BY m.updated_at DESC LIMIT 40`,
+        ),
       ),
-    );
+      members = recent.slice(0, 20);
     if (members.length < 2) continue;
     const tokens = members.map(
       (m) => new Set(queryTerms(m.title + " " + m.body).body),
@@ -413,6 +423,13 @@ export const nightly = (async (
         },
       );
       result[kind === "card" ? "cards" : "digests"] += saved.created;
+    }
+    try {
+      const made = await consolidateProfiles(d, p, key, recent, s);
+      result.profiles += made.profiles;
+      result.timelines += made.timelines;
+    } catch {
+      /* A member that changed mid-run makes retain refuse the card; the edges and task of this scope still count. */
     }
     const title =
       "Review " +
