@@ -4,6 +4,21 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Added (v3)
+
+- Retrieval: a zero-LLM IMPRINT leg that ranks memories by rare, source-specific query units without a length penalty; leg-protected candidate and reranker pools (`interleave`); within-source drilldown of the best three sources (`recall.drilldown`, opt out with `drilldown: false`); context headers stored in `sp_memory_context` and indexed and embedded with the chunk while the body stays verbatim; `maxTokens` with `spanPreserve`; `includeProfile`; and semantic neighbour edges (`related`, `origin='semantic_knn'`, version-pinned) written after each vector sync.
+- Learning: opt-in atomic fact extraction at write time (`extractFacts: true` or `extract.enabled`), storing `origin='ai'` facts that inherit their parent's sources and pin its version, with `derived_from` edges; nightly `card:profile` and `card:timeline` cards pinned to their members.
+- `reflect` (`POST /api/reflect`, MCP `spiegel_reflect`, `spiegel reflect`, a Dashboard checkbox): a two-step recall that plans follow-up queries for missing aspects and can synthesize a cited answer for grounded results.
+- Images: `POST /api/retain/media`, `GET /api/memories/:id/media`, `GET /api/media/:id`, `spiegel retain --image` and Dashboard upload. PNG, JPEG, WebP and GIF only, checked by leading bytes; captions and OCR by `SPIEGEL_VISION_MODEL`; combined image and text embeddings; bytes in R2 when it is bound and allowed.
+- Sessions in the core library (`api.sessions`): idempotent turn append, BM25 search without model calls, search-only sessions, flushes into memories after ten turn ends or ten idle minutes with tool output kept out of memory text, `fixed` or task-aware `scan` chunking, and retention. The Worker does not expose sessions yet.
+- Migrations `0005_v3.sql` and `0006_sessions.sql`.
+
+### Changed (v3)
+
+- `limit` and integer `fill` accept up to 50 (was 20), and MCP `spiegel_recall` publishes `limit` 1–50 and `maxTokens` 500–32,000.
+- With drilldown on and `dedupe: "none"`, up to 16 chunks of one source reach the reranker (`rerank.drilldown.perSource`) instead of 8 (`select.perSource`).
+- The five-minute cron also runs queued fact extraction, flushes idle sessions and deletes expired session turns.
+
 ### Fixed
 
 - MCP treats top-level null optional arguments as omitted for `spiegel_recall`, `spiegel_retain`, `spiegel_brief`, `spiegel_list_skills` and `spiegel_get_skill`. Both `spiegel_get_memory` and `spiegel_get_skill` reject null, boolean, array, whitespace-padded, leading-zero and exponent IDs, accepting only positive integers or decimal digit strings. Required fields on all tools, including `spiegel_report_use`, remain required.

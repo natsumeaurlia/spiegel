@@ -73,9 +73,44 @@ Measured on the development corpora (chunks held now, before the round 3 rules i
 
 Text that tries to steer an assistant (override instructions, reveal prompts, impersonate system roles, send secrets elsewhere, run destructive shell commands) is detected by a fixed rule set. A match never changes the text; it turns the write into a proposal for review. Recall and briefing mark stored content as data inside an explicit trust boundary.
 
+A context header passes the same redactor and rule set as the body. A held or matching header is dropped rather than stored, and the body itself is never rewritten.
+
+## Images
+
+- Images arrive only as inline base64 or form parts. Spiegel never fetches a URL, so a retained image cannot make the Worker request another host.
+- Only PNG, JPEG, WebP and GIF are accepted; SVG, HTML and every other format are refused. The Worker route checks the declared type and size of each form part, and the CLI and the core library check that the leading bytes match the declared type. Each image is at most 5 MB, a request carries one to four, and the `/api/retain/media` body is limited to 8 MiB. The route reads the upload only after the token and grant checks, and every image is checked before anything is written or sent to a model.
+- The vision prompt marks text in an image as data to transcribe. The caption, OCR text, entities and tags it returns are capped in length, scrubbed by the redactor and checked against the poisoning rules. A match turns the write into a proposal. If any of them is held, the memory is held (a proposal unless the caller confirmed the privacy prompt); a held caption or OCR text is also left out of both the memory body and the asset. Only clean words become `entity:` and `image:` tags.
+- A held image memory is never uploaded to R2 or embedded. Uploads and embeddings also require the memory to be approved, its owner active, and the consent generation and the matching copy setting to be unchanged at commit time.
+- Before an upload, the R2 key (or vector ID) is staged for deletion five minutes ahead in `sp_external_deletes`. The commit that publishes the copy releases the deletion only if those conditions still hold; otherwise the copy is removed.
+- Triggers from `0005_v3.sql` queue deletion of an image's R2 copy when its asset row is deleted (including when the memory is deleted) or when its memory stops being approved, becomes held, moves scope or gets a new scope generation. Withdrawing consent, changing a processing setting, editing a memory or changing its status, source protection and resuming a principal all advance the scope generation.
+- `GET /api/media/:id` rechecks D1 on every request: the asset must be synced with an allowed type, its memory must pass the caller's visibility predicate in the asset's scope, external processing must still be allowed, and the stored bytes must match the recorded size and type. Anything else is a 404. Responses carry `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.
+
+## Extracted facts
+
+- Facts are extracted only from approved, clean or redacted memories of active owners, with Workers AI enabled and consent. The model reads the scrubbed text inside the trust boundary. Each fact is scrubbed again: one with a held part is dropped and one that matches the poisoning rules is stored as a proposal.
+- A fact copies every `sp_memory_sources` row of its parent, with the same `visibility_key`, so it reaches exactly the parent's audience. The visibility predicate refuses a fact without a source row, and source protection (changed, restricted, deleted) reaches facts through the copied rows.
+- A fact pins its parent's version in `sp_digest_members`. When the parent is revised, changes status, scope or internal flag, or is deleted, a trigger turns its facts into proposals and clears their copies in the same statement, and the five-minute sweep deletes them. Facts fail closed: they never outlive the parent version they came from.
+
+## Sessions
+
+The sessions API is part of the core library; the Worker does not expose it yet. Its rules:
+
+- Message content, tool calls, tool output, titles and metadata are scrubbed before they are stored. A message with any held part is stored as held with its tool calls removed. Held turns are never indexed and are left out of `get`, `search`, search context and flushes; they stay in D1 until their retention ends or the session is removed.
+- A tool's output never becomes memory text. A flushed tool call is one line naming the tool and a target of at most 120 characters, and the chunk passes through the same redactor and poisoning rules as any other write. With `indexToolOutput`, tool output is searchable within sessions.
+- A session is visible only through the principal's scope keys and the host's read policy. Agent principals never see sessions in internal scopes, and a suspended principal or session owner hides the session. `link` principals get no sessions and cannot write. Appending, flushing and removing need the `write` grant, and removing also needs `write:approved` (not as an agent) or ownership of the session.
+- An append that triggers a flush writes as the appending principal, so an agent's turns become proposals. The idle flush from the cron does not know who appended, so its memories are always proposals.
+- Search questions are scrubbed first, and a held question returns no hits.
+
+## Reflect
+
+- The question is scrubbed before recall and before any model call; a held question, a principal without a key in the requested scopes, or disabled AI or consent means no planner or synthesis call.
+- Records sent to the planner and the synthesizer are scrubbed again, quoted inside the trust boundary and cut to 300 or 1,200 characters. Held and injection-flagged records are left out.
+- Every follow-up query runs as the same principal with the same scopes, filter, audience and options, so it can never widen access, and each pass goes through the full visibility predicate.
+- A synthesis is produced only for a grounded result and must cite only records that were sent. An abstention is never turned into an answer.
+
 ## Known limits
 
-- The redactor is rule based. It will miss private data written in unexpected forms and will sometimes hold technical text.
+- The redactor is rule based. It will miss private data written in unexpected forms and will sometimes hold technical text. Image captions and OCR text are model output and are checked by the same rules, so private content in a picture can pass if the model describes it in words the rules do not catch.
 - The owner token and the setup secret are bearer credentials. Anyone who holds them has full access.
 - The member-name and private-term dictionary starts empty. The owner fills it from the dashboard or `PUT /api/settings/terms`; it applies to new writes, not to memories already stored.
 - Workers AI, Vectorize, R2 and Agent Memory are Cloudflare services. Enable external processing only if that fits your data policy.

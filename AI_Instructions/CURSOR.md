@@ -31,6 +31,8 @@ At the start of a task:
 Before a decision, a design choice or a repeated question:
 
 - Call `spiegel_recall` with a short natural-language `query`. Add `scope` when you know it. An empty result is a valid answer: it means no stored memory matched well enough.
+- `limit` is 1 to 50 (default 8). Pass `fill: true` to also get weaker matches in `context`; they are background, not evidence. `maxTokens` (500 to 32000) caps the size of the result.
+- For a question that needs several records, such as how a decision changed, the exceptions to a rule or a comparison, call `spiegel_reflect` instead. It searches again for the aspects the first results miss and lists what is still missing in `missing_aspects`. Pass `synthesize: true` only when you want a short answer that cites `[m<id>]` records; it is never written when nothing was found.
 - After you rely on returned memories, call `spiegel_report_use` with their ids and `event: "used"`.
 
 When something worth keeping happens:

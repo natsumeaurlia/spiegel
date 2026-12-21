@@ -11,7 +11,7 @@ claude mcp add --transport http spiegel https://YOUR-WORKER.example.workers.dev/
   --header "Authorization: Bearer $SPIEGEL_TOKEN"
 ```
 
-Run `claude mcp list` to confirm that `spiegel` is connected. If your Claude Code version uses different flags for remote servers, follow its MCP documentation; the endpoint and the bearer header stay the same. The server exposes `spiegel_recall`, `spiegel_retain`, `spiegel_brief`, `spiegel_get_memory`, `spiegel_report_use`, `spiegel_list_skills` and `spiegel_get_skill`.
+Run `claude mcp list` to confirm that `spiegel` is connected. If your Claude Code version uses different flags for remote servers, follow its MCP documentation; the endpoint and the bearer header stay the same. The server exposes `spiegel_recall`, `spiegel_reflect`, `spiegel_brief`, `spiegel_get_memory`, `spiegel_report_use`, `spiegel_list_skills`, `spiegel_get_skill` and `spiegel_audit_trajectory`, plus `spiegel_retain` and `spiegel_distill` for tokens with the `write` grant. Images cannot be retained over MCP; use `spiegel retain --image` or the dashboard.
 
 ## Memory instructions
 
@@ -25,6 +25,8 @@ At the start of a task:
 Before a decision, a design choice or a repeated question:
 
 - Call `spiegel_recall` with a short natural-language `query`. Add `scope` when you know it. An empty result is a valid answer: it means no stored memory matched well enough.
+- `limit` is 1 to 50 (default 8). Pass `fill: true` to also get weaker matches in `context`; they are background, not evidence. `maxTokens` (500 to 32000) caps the size of the result.
+- For a question that needs several records, such as how a decision changed, the exceptions to a rule or a comparison, call `spiegel_reflect` instead. It searches again for the aspects the first results miss and lists what is still missing in `missing_aspects`. Pass `synthesize: true` only when you want a short answer that cites `[m<id>]` records; it is never written when nothing was found.
 - After you rely on returned memories, call `spiegel_report_use` with their ids and `event: "used"`.
 
 When something worth keeping happens:
