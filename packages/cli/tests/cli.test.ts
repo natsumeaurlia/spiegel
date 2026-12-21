@@ -3,7 +3,7 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../src";
-import { deploy } from "../src/deploy";
+import { deploy, parseConfig } from "../src/deploy";
 
 test("retain sends identifier source references as written and replaces an address", async () => {
   const sent: { source?: { ref: string } }[] = [];
@@ -37,6 +37,12 @@ test("retain sends identifier source references as written and replaces an addre
     "issue:1234567",
     "mail:[メール]",
   ]);
+});
+
+test("malformed JSONC is refused, comments and trailing commas are read", () => {
+  for (const raw of ["{ , }", "[1/**/2]"])
+    expect(() => parseConfig(raw)).toThrow(SyntaxError);
+  expect(parseConfig('// c\n{"a": [1, 2,], /* b */}')).toEqual({ a: [1, 2] });
 });
 
 test("deploy dry-run parses wrangler.jsonc and optional binding configs", async () => {

@@ -3,17 +3,8 @@ import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { createInterface } from "node:readline/promises";
-function parseJsonc(raw: string) {
-  const stripped = raw.replace(
-    /"(?:\\.|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\//g,
-    (m) => (m[0] === '"' ? m : ""),
-  );
-  return JSON.parse(
-    stripped.replace(/"(?:\\.|[^"\\])*"|,\s*(?=[}\]])/g, (m) =>
-      m[0] === '"' ? m : "",
-    ),
-  );
-}
+/** Wrangler configs are JSONC. A malformed one throws SyntaxError before any command runs. */
+export const parseConfig = (raw: string): any => Bun.JSONC.parse(raw);
 export async function deploy(
   name: string,
   options: string[],
@@ -37,7 +28,7 @@ export async function deploy(
   ];
   const root = resolve(import.meta.dir, "../../..");
   const read = (file: string) =>
-    parseJsonc(readFileSync(join(root, file), "utf8"));
+    parseConfig(readFileSync(join(root, file), "utf8"));
   const config = read("wrangler.jsonc");
   const optionals = new Map(
     features.map((f) => [f, read("deploy/cloudflare/optional/" + f + ".json")]),
