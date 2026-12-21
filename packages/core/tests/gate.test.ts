@@ -467,24 +467,39 @@ test("confirm keeps margin candidates at near or above absent dense leg (V2-1)",
     await api2.retain(owner, {
       scope: "space",
       status: "approved",
-      body: "棚時計の点検手順。 Refresh inventory quantities after closing.",
+      body: "Quarry lantern inspection guide.",
     })
   ).memories[0].id;
-  for (let i = 0; i < 20; i++)
+  for (const body of [
+    "Lantern brass mount notes.",
+    "Lantern brass hinge chart.",
+  ])
+    await api2.retain(owner, { scope: "space", status: "approved", body });
+  for (let i = 0; i < 18; i++)
     await api2.retain(owner, {
       scope: "space",
       status: "approved",
-      body: `別件の記録 ${i}。 Unrelated record note ${i}.`,
+      body: `Brass fitting catalog item ${i}.`,
     });
-  for (const body of ["点検記録の表紙。", "点検記録の補足。"])
-    await api2.retain(owner, { scope: "space", status: "approved", body });
+  for (let i = 0; i < 40; i++)
+    await api2.retain(owner, {
+      scope: "space",
+      status: "approved",
+      body: `Unrelated shelf note ${i}.`,
+    });
   const kept = await api2.recall(owner, {
     scope: ["space"],
-    query: "棚時計 点検",
+    query: "quarry lantern brass",
     rerank: "on",
+    explain: true,
   });
   expect(kept.degraded.rerank).toBe(false);
-  expect(kept.memories.map((m) => m.id)).toContain(target);
+  const hit = kept.memories.find((m) => m.id === target);
+  expect(hit?.evidence).toBe("joint");
+  const detail = kept.explain?.results.find((x) => x.id === target);
+  expect(detail?.rule).toBe("R4");
+  expect(detail?.ln_e).toBeGreaterThan(-6);
+  expect(detail?.ln_e).toBeLessThanOrEqual(-1.5);
 });
 
 test("R1 tie-break scopes to narrow_any and re-evaluates demoted candidates via non-tag rules (V2-3)", async () => {

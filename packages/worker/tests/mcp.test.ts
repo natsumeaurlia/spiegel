@@ -63,6 +63,13 @@ test("MCP schemas omit unconstrained object flags and implementation limits", as
     type: "integer",
     minimum: 1,
   });
+  expect(props("spiegel_get_skill").version).toEqual({
+    type: "integer",
+    minimum: 1,
+  });
+  expect(props("spiegel_retain").source.properties.version).toEqual({
+    type: "string",
+  });
   const recallTool = result.tools.find(
     (t: { name: string }) => t.name === "spiegel_recall",
   );
@@ -89,6 +96,21 @@ test("MCP accepts boolean fill, strict integer IDs and omits null options", asyn
     await expect(call("get_memory", { id: bad })).rejects.toThrow(
       "INVALID_INPUT",
     );
+  const okRetain = await call("retain", {
+    scope: "s",
+    body: "note",
+    source: { ref: "s", version: "r7" },
+  });
+  expect((await okRetain.json()).result.content[0].text).toContain(
+    '"version":"r7"',
+  );
+  await expect(
+    call("retain", {
+      scope: "s",
+      body: "note",
+      source: { ref: "s", version: 1 },
+    }),
+  ).rejects.toThrow("INVALID_INPUT");
 });
 test("MCP accepts frame and frameTokens and omits null options", async () => {
   const res = await call("recall", {

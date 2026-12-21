@@ -153,7 +153,7 @@ const listed = Object.entries(tools).map(([name, t]) => {
         delete schema.anyOf;
         schema.type = "boolean";
       }
-      if (["id", "version"].includes(String(path.at(-1)))) {
+      if (schema.anyOf && ["id", "version"].includes(String(path.at(-1)))) {
         delete schema.anyOf;
         schema.type = "integer";
         schema.minimum = 1;
