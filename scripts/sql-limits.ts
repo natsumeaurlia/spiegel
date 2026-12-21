@@ -32,6 +32,8 @@ try {
     "packages/core/tests",
     "packages/tasklog-plugin/tests",
     "packages/worker/tests/api.test.ts",
+    "packages/worker/tests/media.test.ts",
+    "packages/worker/tests/sessions.test.ts",
     "benchmarks/jp",
   ]);
   for (const line of readFileSync(capture, "utf8").trim().split("\n"))

@@ -21,13 +21,69 @@ CREATE TRIGGER IF NOT EXISTS sp_fact_vector_dropped
 AFTER UPDATE OF vector_id ON sp_memories
 WHEN NEW.origin = 'ai' AND OLD.vector_id IS NOT NULL AND NEW.vector_id IS NULL
 BEGIN
-  INSERT INTO sp_queue (task, target_type, target_id, generation)
-    SELECT 'sync', 'memory', p.id, p.scope_generation
+  INSERT INTO sp_queue (task, target_type, target_id, generation, run_after)
+    SELECT 'sync', 'memory', p.id, p.scope_generation, CAST(strftime('%s','now') AS INTEGER) * 1000 + 1000
     FROM sp_edges g CROSS JOIN sp_memories p ON p.id = g.dst_id
     WHERE g.src_id = NEW.id AND g.relation = 'derived_from' AND p.vector_id IS NULL
       AND p.status = 'approved' AND p.privacy_state IN ('clean','redacted')
+      AND p.lifecycle NOT IN ('superseded','historical')
+      AND EXISTS (SELECT 1 FROM sp_settings WHERE enabled = 1 AND consent_at IS NOT NULL AND vector_enabled = 1)
+      AND NOT EXISTS (SELECT 1 FROM sp_principals WHERE ref = p.owner_ref AND state = 'suspended')
+      AND NOT EXISTS (
+        SELECT 1 FROM sp_edges e CROSS JOIN sp_memories f ON f.id = e.src_id
+        WHERE e.dst_id = p.id AND e.dst_version = p.version AND e.relation = 'derived_from'
+          AND f.id <> NEW.id AND f.status = 'approved' AND f.vector_id IS NOT NULL
+      )
   ON CONFLICT (task, target_type, target_id) DO UPDATE
-    SET state = 'pending', generation = excluded.generation, attempts = 0, run_after = 0;
+    SET state = 'pending', generation = excluded.generation, attempts = 0, run_after = excluded.run_after;
+END;
+
+-- Deleting a vectored AI fact runs before sp_edges cascades so the parent can reclaim its own vector.
+CREATE TRIGGER IF NOT EXISTS sp_fact_vector_deleted
+BEFORE DELETE ON sp_memories
+WHEN OLD.origin = 'ai' AND OLD.vector_id IS NOT NULL
+BEGIN
+  INSERT INTO sp_queue (task, target_type, target_id, generation, run_after)
+    SELECT 'sync', 'memory', p.id, p.scope_generation, CAST(strftime('%s','now') AS INTEGER) * 1000 + 1000
+    FROM sp_edges g CROSS JOIN sp_memories p ON p.id = g.dst_id
+    WHERE g.src_id = OLD.id AND g.relation = 'derived_from' AND p.vector_id IS NULL
+      AND p.status = 'approved' AND p.privacy_state IN ('clean','redacted')
+      AND p.lifecycle NOT IN ('superseded','historical')
+      AND EXISTS (SELECT 1 FROM sp_settings WHERE enabled = 1 AND consent_at IS NOT NULL AND vector_enabled = 1)
+      AND NOT EXISTS (SELECT 1 FROM sp_principals WHERE ref = p.owner_ref AND state = 'suspended')
+      AND NOT EXISTS (
+        SELECT 1 FROM sp_edges e CROSS JOIN sp_memories f ON f.id = e.src_id
+        WHERE e.dst_id = p.id AND e.dst_version = p.version AND e.relation = 'derived_from'
+          AND f.id <> OLD.id AND f.status = 'approved' AND f.vector_id IS NOT NULL
+      )
+  ON CONFLICT (task, target_type, target_id) DO UPDATE
+    SET state = 'pending', generation = excluded.generation, attempts = 0, run_after = excluded.run_after;
+END;
+
+-- Derived facts, digests and cards leave approved status when a pinned member is held, superseded or rescheduled.
+CREATE TRIGGER IF NOT EXISTS sp_digest_member_lifecycle
+AFTER UPDATE OF privacy_state, lifecycle, valid_until, expires_at ON sp_memories
+WHEN (NEW.privacy_state NOT IN ('clean','redacted')
+  OR NEW.lifecycle = 'superseded'
+  OR NEW.valid_until IS NOT OLD.valid_until
+  OR NEW.expires_at IS NOT OLD.expires_at)
+  AND EXISTS (SELECT 1 FROM sp_digest_members WHERE memory_id = NEW.id)
+BEGIN
+  UPDATE sp_memories
+    SET status = 'proposed', approved_by = NULL, approved_at = NULL,
+        vector_id = NULL, blob_key = NULL, external_memory_id = NULL, sync_state = 'local_only'
+    WHERE id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id = NEW.id)
+      AND status IN ('approved', 'proposed');
+END;
+
+-- Suspending a principal bumps scope_generation on owned memories so media assets and thumbnails purge too.
+CREATE TRIGGER IF NOT EXISTS sp_principal_suspended_media
+AFTER UPDATE OF state ON sp_principals
+WHEN OLD.state = 'active' AND NEW.state <> 'active'
+BEGIN
+  UPDATE sp_memories
+    SET scope_generation = scope_generation + 1
+    WHERE owner_ref = NEW.ref;
 END;
 
 -- Recall skips the embedding when no scope it reads holds a vector.

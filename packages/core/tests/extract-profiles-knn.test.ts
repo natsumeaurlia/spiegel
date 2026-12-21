@@ -19,6 +19,7 @@ import { columns, type Row } from "../src/policy";
 import { settings } from "../src/settings";
 import { extractAtomicFacts } from "../src/extract";
 import { consolidateProfiles } from "../src/profiles";
+import { chunkHeaders, extractContextHeader } from "../src/sessions";
 afterAll(() => {
   if (process.env.SQL_CAPTURE)
     appendFileSync(
@@ -693,4 +694,146 @@ test("new statements reach memories and edges through indexes", async () => {
       expect(`${name}: ${detail}`).not.toMatch(/: SCAN (?!j\b)/);
   }
   expect([...seen].sort()).toEqual([...names].sort());
+});
+
+test("derived AI facts fail closed on parent supersession and deletion and cannot be resurrected", async () => {
+  const { generator } = model(reply);
+  const { db, deps, api } = await base(generator);
+  const s = await settings(deps);
+  const p1 = (await api.retain(owner, parentInput)).memories[0].id;
+  await extractAtomicFacts(deps, await row(db, p1), s);
+  const [f1] = await facts(db, p1);
+  expect(await api.get(owner, f1.id)).toBeTruthy();
+  // Superseding the parent immediately demotes and hides derived facts before sweep() runs.
+  await api.retain(owner, {
+    scope: "team",
+    body: "Alice moved back to Munich.",
+    supersedes: [p1],
+  });
+  expect((await row(db, f1.id)).status).toBe("proposed");
+  expect((await row(db, f1.id)).vector_id).toBeNull();
+  expect(await api.get(owner, f1.id)).toBeNull();
+  expect(await api.get(reader, f1.id)).toBeNull();
+  expect(
+    (await api.review(owner, {})).items.some(
+      (x) => x.type === "memory" && x.memory.id === f1.id,
+    ),
+  ).toBe(false);
+  await expect(api.decide(owner, f1.id, "approve")).rejects.toThrow(
+    "FORBIDDEN",
+  );
+  // Deleting a parent also blocks review and resurrection of its derived facts.
+  const p2 = (await api.retain(owner, { ...parentInput, title: "Second sync" }))
+    .memories[0].id;
+  await extractAtomicFacts(deps, await row(db, p2), s);
+  const [f2] = await facts(db, p2);
+  await api.forget(owner, { id: p2 });
+  expect((await row(db, f2.id)).status).toBe("proposed");
+  expect(
+    (await api.review(owner, {})).items.some(
+      (x) => x.type === "memory" && x.memory.id === f2.id,
+    ),
+  ).toBe(false);
+  await expect(api.decide(owner, f2.id, "approve")).rejects.toThrow(
+    "FORBIDDEN",
+  );
+});
+
+test("fact extraction resets on revoke, prunes stale proposed children, and enqueues on approve and revise", async () => {
+  const { generator } = model(reply);
+  const { db, deps, api } = await base(generator);
+  deps.config = { extract: { enabled: true, maxFacts: 12 } };
+  const p = (await api.retain(owner, parentInput)).memories[0].id;
+  expect((await api.jobs.queue()).failed).toBe(0);
+  expect(await facts(db, p)).toHaveLength(4);
+  expect(
+    await db.all<{ extracted_version: number }>(
+      "SELECT extracted_version FROM sp_memory_state WHERE memory_id=?",
+      [p],
+    ),
+  ).toEqual([{ extracted_version: 1 }]);
+  // Revoking resets extracted_version and prunes stale proposed AI children immediately.
+  await api.decide(owner, p, "revoke");
+  expect(
+    await db.all<{ extracted_version: number }>(
+      "SELECT extracted_version FROM sp_memory_state WHERE memory_id=?",
+      [p],
+    ),
+  ).toEqual([{ extracted_version: 0 }]);
+  expect(await facts(db, p)).toEqual([]);
+  // Re-approving at the same version enqueues extract_facts and re-extracts with fresh scope_generation fingerprint.
+  await api.decide(owner, p, "approve");
+  expect(
+    await db.all(
+      "SELECT target_id FROM sp_queue WHERE task='extract_facts' AND target_id=?",
+      [String(p)],
+    ),
+  ).toHaveLength(1);
+  expect((await api.jobs.queue()).failed).toBe(0);
+  expect(await facts(db, p)).toHaveLength(4);
+  // Revising enqueues extract_facts for the new version.
+  await api.revise(owner, p, {
+    body: "Alice moved to Tokyo last week. She left Berlin behind.",
+  });
+  expect(
+    await db.all(
+      "SELECT target_id FROM sp_queue WHERE task='extract_facts' AND target_id=?",
+      [String(p)],
+    ),
+  ).toHaveLength(1);
+  expect((await api.jobs.queue()).failed).toBe(0);
+  expect(
+    (await facts(db, p)).filter((x) => x.status === "approved").length,
+  ).toBe(3);
+});
+
+test("consolidateProfiles fallback caps long titles and 20000-char body safely without dropping cards", async () => {
+  const { db, deps, api } = await base();
+  deps.config = { profiles: { enabled: true, maxMembers: 40 } };
+  const ids: number[] = [];
+  const longTitle = "T".repeat(119) + "😀" + "X".repeat(700);
+  const longBody = "B".repeat(179) + "😀" + "Y".repeat(300);
+  for (let i = 0; i < 40; i++)
+    ids.push(
+      (
+        await api.retain(owner, {
+          scope: "team",
+          kind: "fact",
+          title: longTitle,
+          body: `${i} ${longBody}`,
+          mentionedAt: `2025-01-${String((i % 28) + 1).padStart(2, "0")}`,
+        })
+      ).memories[0].id,
+    );
+  const s = await settings(deps),
+    rows = await Promise.all(ids.map((x) => row(db, x)));
+  expect(await consolidateProfiles(deps, system, "team", rows, s)).toEqual({
+    profiles: 1,
+    timelines: 1,
+  });
+  for (const kind of ["profile", "timeline"]) {
+    const c = await card(db, kind);
+    expect(c.body.length).toBeLessThanOrEqual(20000);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(c.body)).toBe(false);
+    expect(c.body).not.toContain("X".repeat(20));
+  }
+});
+
+test("chunkHeaders avoids duplicate opening headings and headerOf stays surrogate-safe", async () => {
+  const doc =
+    "## Section 1\nFirst paragraph.\n\n## Section 2\nSecond paragraph.";
+  const header = extractContextHeader(doc, "Doc");
+  expect(header).toBe("Doc | Section 1");
+  expect(
+    chunkHeaders(["## Section 1\nFirst", "Still section 1"], header),
+  ).toEqual(["Doc | Section 1", "Doc | Section 1"]);
+  const { api } = await base();
+  const r = await api.retain(owner, {
+    scope: "team",
+    body: "Surrogate header check.",
+    contextHeader: "a".repeat(319) + "😀",
+  });
+  const got = await api.get(owner, r.memories[0].id);
+  expect(got?.context_header?.length).toBe(319);
+  expect(/[\uD800-\uDBFF]$/.test(got?.context_header ?? "")).toBe(false);
 });

@@ -209,6 +209,8 @@ export const nightly = (async (
   opts: { scopes?: number; budgetMs?: number } = {},
 ) => {
   const time = now(d),
+    end = opts.budgetMs != null ? time + Math.max(0, opts.budgetMs) : Infinity,
+    outOfTime = () => now(d) >= end,
     today = day(time),
     db = d.db,
     s = await settings(d),
@@ -220,7 +222,7 @@ export const nightly = (async (
       profiles: 0,
       timelines: 0,
     };
-  if (!s.enabled) return result;
+  if (!s.enabled || outOfTime()) return result;
   const state = (
     await read<{ night_cursor: string; last_night_day: string }>(
       db,
@@ -247,8 +249,14 @@ export const nightly = (async (
       sql`SELECT scope_key FROM sp_scopes WHERE scope_key>${state.night_cursor} AND approved_count>=2 ORDER BY scope_key LIMIT ${limit}`,
     ),
   );
-  let calls = 0;
+  let calls = 0,
+    lastScope = state.night_cursor,
+    finishedAllScopes = true;
   for (const { scope_key: key } of scopes) {
+    if (outOfTime()) {
+      finishedAllScopes = false;
+      break;
+    }
     const p: Principal = { ref: "system", kind: "owner", scopeKeys: [key] };
     // Profiles may pin up to 40 members; the pairs, digest, card and task keep the 20 most recent. Extracted facts
     // repeat their parent, which stays a member.
@@ -303,7 +311,7 @@ export const nightly = (async (
         let outcome = "ok";
         let confidence: number | null = null;
         let note: string | null = null;
-        if (judge && s.ai_enabled && calls < 4) {
+        if (judge && s.ai_enabled && calls < 4 && !outOfTime()) {
           const both = await Promise.all(
             [a, b].map((x) => d.privacy.outbound(x, s)),
           );
@@ -399,7 +407,12 @@ export const nightly = (async (
     const body = members
       .map((x) => `[m${x.id} v${x.version}] ${x.title} ${x.body.slice(0, 180)}`)
       .join("\n");
+    let scopeDone = true;
     for (const kind of ["digest", "card"] as const) {
+      if (outOfTime()) {
+        scopeDone = false;
+        break;
+      }
       if (kind === "digest" && members.length < 4) continue;
       const fp = (kind === "digest" ? "digest:" : "dream:card:") + fingerprint;
       if (
@@ -431,12 +444,20 @@ export const nightly = (async (
       );
       result[kind === "card" ? "cards" : "digests"] += saved.created;
     }
+    if (!scopeDone || outOfTime()) {
+      finishedAllScopes = false;
+      break;
+    }
     try {
       const made = await consolidateProfiles(d, p, key, recent, s);
       result.profiles += made.profiles;
       result.timelines += made.timelines;
     } catch {
       /* A member that changed mid-run makes retain refuse the card; the edges and task of this scope still count. */
+    }
+    if (outOfTime()) {
+      finishedAllScopes = false;
+      break;
     }
     const title =
       "Review " +
@@ -454,35 +475,53 @@ export const nightly = (async (
       ),
     ]);
     result.proposals += task.changes;
+    lastScope = key;
   }
-  const counts = await read<{
+  let counts: {
     stale: number;
     conflicted: number;
     approved: number;
     night_cycle_days: number;
-  }>(
-    db,
-    stmt(
-      "health.count",
-      sql`SELECT (SELECT (count(*)+${limit}-1)/${limit} FROM sp_scopes WHERE approved_count>=2) night_cycle_days,count(*) approved,coalesce(sum(EXISTS(SELECT 1 FROM sp_memory_sources a CROSS JOIN sp_memory_sources b ON b.source_type=a.source_type AND b.source_ref=a.source_ref WHERE a.memory_id=m.id AND b.created_at>a.created_at AND b.source_version IS NOT a.source_version)),0) stale,coalesce(sum(EXISTS(SELECT 1 FROM sp_edges e WHERE (e.src_id=m.id OR e.dst_id=m.id) AND e.state='accepted' AND e.relation='contradicts')),0) conflicted FROM sp_memories m WHERE status='approved'`,
-    ),
-  );
-  const report = JSON.stringify({
-    ...counts[0],
-    counted_at: time,
-    nightly: time,
-    ...result,
-  });
-  await db.batch([
-    stmt(
-      "night.done",
-      sql`UPDATE sp_consolidation_state SET health_json=json_patch(health_json,${report}),last_night_day=${today},last_dream_day=${today},night_cursor=${scopes.length === limit ? scopes.at(-1)!.scope_key : ""} WHERE id=1`,
-    ),
-    stmt(
-      "brief.epoch",
-      sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND (SELECT count(*) FROM sp_memories WHERE status='approved' AND kind IN ('rule','decision','denial') AND (approved_at>brief_epoch_at OR lifecycle='superseded'))>=20`,
-    ),
-  ]);
+  } | null = null;
+  if (!outOfTime()) {
+    counts = (
+      await read<{
+        stale: number;
+        conflicted: number;
+        approved: number;
+        night_cycle_days: number;
+      }>(
+        db,
+        stmt(
+          "health.count",
+          sql`SELECT (SELECT (count(*)+${limit}-1)/${limit} FROM sp_scopes WHERE approved_count>=2) night_cycle_days,count(*) approved,coalesce(sum(EXISTS(SELECT 1 FROM sp_memory_sources a CROSS JOIN sp_memory_sources b ON b.source_type=a.source_type AND b.source_ref=a.source_ref WHERE a.memory_id=m.id AND b.created_at>a.created_at AND b.source_version IS NOT a.source_version)),0) stale,coalesce(sum(EXISTS(SELECT 1 FROM sp_edges e WHERE (e.src_id=m.id OR e.dst_id=m.id) AND e.state='accepted' AND e.relation='contradicts')),0) conflicted FROM sp_memories m WHERE status='approved'`,
+        ),
+      )
+    )[0];
+  }
+  if (finishedAllScopes || lastScope !== state.night_cursor) {
+    const report = JSON.stringify({
+      ...(counts ? { ...counts, counted_at: time } : {}),
+      nightly: time,
+      ...result,
+    });
+    const nextDay = finishedAllScopes ? today : state.last_night_day;
+    const nextCursor = finishedAllScopes
+      ? scopes.length === limit
+        ? scopes.at(-1)!.scope_key
+        : ""
+      : lastScope;
+    await db.batch([
+      stmt(
+        "night.done",
+        sql`UPDATE sp_consolidation_state SET health_json=json_patch(health_json,${report}),last_night_day=${nextDay},last_dream_day=${nextDay},night_cursor=${nextCursor} WHERE id=1`,
+      ),
+      stmt(
+        "brief.epoch",
+        sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND (SELECT count(*) FROM sp_memories WHERE status='approved' AND kind IN ('rule','decision','denial') AND (approved_at>brief_epoch_at OR lifecycle='superseded'))>=20`,
+      ),
+    ]);
+  }
   return result;
 }) satisfies (
   d: SpiegelDeps,

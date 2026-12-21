@@ -58,12 +58,14 @@ const heading = (line: string) =>
   useful(/^#{1,6}\s+(.+?)[\s#]*$/.exec(line.trim())?.[1]);
 function compact(parts: (string | null | undefined)[]) {
   const seen = new Set<string>();
-  const kept = parts.flatMap((p) => {
-    const s = p?.replace(/\s+/g, " ").trim();
-    if (!s || seen.has(s.toLowerCase())) return [];
-    seen.add(s.toLowerCase());
-    return [s];
-  });
+  const kept = parts.flatMap((p) =>
+    (p ?? "").split(" | ").flatMap((part) => {
+      const s = part.replace(/\s+/g, " ").trim();
+      if (!s || seen.has(s.toLowerCase())) return [];
+      seen.add(s.toLowerCase());
+      return [s];
+    }),
+  );
   return (
     kept
       .join(" | ")
