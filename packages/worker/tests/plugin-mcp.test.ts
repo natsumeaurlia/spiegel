@@ -1,0 +1,165 @@
+import { Database } from "bun:sqlite";
+import { test, expect, mock } from "bun:test";
+import type { SqlValue } from "@natsumeaurlia/spiegel-core";
+import { sqlite } from "../../core/src/drivers/sqlite";
+import { createTasklogRemote } from "../../tasklog-plugin/src/index";
+import type { Env } from "../src/ports";
+
+mock.module("cloudflare:workers", () => ({ WorkerEntrypoint: class {} }));
+const { default: worker } = await import("../src/index");
+
+/** The plugin talks to a deployed Worker over HTTPS; here its fetch reaches the same app in process. */
+async function setup() {
+  const raw = new Database(":memory:"),
+    db = sqlite(raw);
+  const meta = (changes = 0, last_row_id = 0) => ({ changes, last_row_id });
+  const prepare = (sql: string, binds: SqlValue[] = []) => ({
+    sql,
+    binds,
+    bind: (...v: SqlValue[]) => prepare(sql, v),
+    all: async () => ({ results: await db.all(sql, binds), meta: meta() }),
+    run: async () => {
+      const r = await db.run(sql, binds);
+      return { results: [], meta: meta(r.changes, r.lastRowId) };
+    },
+  });
+  const env = {
+    DB: {
+      prepare,
+      async batch(list: ReturnType<typeof prepare>[]) {
+        return (await db.batch(list.map((x) => ({ name: "", ...x })))).map(
+          (r) => ({ results: r.rows, meta: meta(r.changes, r.lastRowId) }),
+        );
+      },
+    } as unknown as Env["DB"],
+    ASSETS: { fetch: async () => new Response("asset") },
+    SETUP_TOKEN: "s".repeat(32),
+  } as Env;
+  const url = "https://spiegel.example.invalid";
+  const send = async (path: string, token = "", json?: unknown, method = "") =>
+    worker.fetch(
+      new Request(url + path, {
+        method: method || (json === undefined ? "GET" : "POST"),
+        headers: {
+          Authorization: "Bearer " + token,
+          ...(json === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: json === undefined ? undefined : JSON.stringify(json),
+      }),
+      env,
+    );
+  const body = async (r: Response) => (await r.json()) as any;
+  const owner = (
+    await body(await send("/api/setup", "", { setup_token: env.SETUP_TOKEN }))
+  ).token as string;
+  const agent = (
+    await body(
+      await send("/api/tokens", owner, {
+        grants: ["read", "write"],
+        scopeKeys: ["space"],
+      }),
+    )
+  ).token as string;
+  const answers: string[] = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = (async (input: any, init: any) => {
+    const r = await worker.fetch(new Request(input, init), env);
+    answers.push(await r.clone().text());
+    return r;
+  }) as typeof fetch;
+  return {
+    raw,
+    owner,
+    agent,
+    send,
+    body,
+    answers,
+    remote: createTasklogRemote({ url, token: agent }),
+    done: () => void (globalThis.fetch = real),
+  };
+}
+const member = {
+  ref: "user:1",
+  kind: "member",
+  scopeKeys: ["space"],
+  grants: ["read", "write"],
+} as any;
+
+test("the plugin's MCP mode keeps its contract with /mcp", async () => {
+  const s = await setup();
+  try {
+    await s.send(
+      "/api/settings",
+      s.owner,
+      { auto_approve_agent_writes: true },
+      "PATCH",
+    );
+    const old = await s.body(
+      await s.send("/api/retain", s.owner, {
+        scope: "space",
+        body: "The amber beacon listens on port 9443.",
+        kind: "decision",
+      }),
+    );
+    const id = old.memories[0].id as number;
+    // P1: a write via the plugin waits for a person, whatever the instance setting says.
+    const saved = await s.remote.retain(member, {
+      scope: "space",
+      body: "The amber beacon listens on port 9555.",
+      kind: "decision",
+      supersedes: [id],
+    } as any);
+    expect(saved.memories[0].status).toBe("proposed");
+    // P2: a field /mcp does not publish is dropped without an error and closes nothing.
+    expect(saved.superseded).toBe(0);
+    expect(
+      s.raw.query("SELECT lifecycle FROM sp_memories WHERE id=?").get(id),
+    ).toEqual({ lifecycle: "current" });
+    expect(
+      s.raw.query("SELECT count(*) n FROM sp_edges").get() as object,
+    ).toEqual({ n: 0 });
+    // P3: ungrounded candidates are not mixed in unless the caller asks for them.
+    const hit = await s.remote.recall(member, { query: "amber beacon port" });
+    expect(hit.memories.map((m) => m.id)).toEqual([id]);
+    expect(hit.context ?? []).toEqual([]);
+    // P4: the answer is JSON between <memory> tags and nothing follows the closing tag.
+    for (const text of s.answers.map(
+      (x) => JSON.parse(x).result.content[0].text as string,
+    )) {
+      expect(text.endsWith("</memory>")).toBe(true);
+      expect(text.indexOf("<memory>")).toBe(text.lastIndexOf("<memory>"));
+    }
+    expect((await s.remote.brief(member, {})).text).toContain("9443");
+    // P5: a refused call reaches the host as FORBIDDEN, however the server words the refusal.
+    await expect(
+      s.remote.recall(member, { query: "x", limit: 500 } as any),
+    ).rejects.toThrow("FORBIDDEN");
+  } finally {
+    s.done();
+  }
+});
+
+test("tool names and fields of /mcp stay as published", async () => {
+  const s = await setup();
+  try {
+    const { result } = await s.body(
+      await s.send("/mcp", s.agent, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+      }),
+    );
+    const fields = Object.fromEntries(
+      result.tools.map((t: any) => [
+        t.name.replace("spiegel_", ""),
+        [
+          Object.keys(t.inputSchema.properties).join(","),
+          t.inputSchema.required.join(","),
+        ],
+      ]),
+    );
+    expect(fields).toMatchSnapshot();
+  } finally {
+    s.done();
+  }
+});

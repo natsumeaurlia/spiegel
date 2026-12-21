@@ -50,7 +50,7 @@ interface TasklogHost {
 
 ## Contract tests
 
-`packages/tasklog-plugin/tests/contract.test.ts` runs the shared scope contract on Miniflare D1, once in process through the SDK and once through the Spiegel Worker's `SpiegelRpc` entrypoint over a service binding. Each mode runs with an owner and with a member principal. The MCP mode is not part of the contract run.
+`packages/tasklog-plugin/tests/contract.test.ts` runs the shared scope contract on Miniflare D1, once in process via the SDK and once via the Spiegel Worker's `SpiegelRpc` entrypoint over a service binding. Each mode runs with an owner and with a member principal. The MCP mode is also covered by `packages/worker/tests/plugin-mcp.test.ts`, which locks the remote MCP mode contract against `/mcp` (14 tool names and fields, proposal-only writes regardless of `auto_approve_agent_writes`, ignored `supersedes`, default non-fill recall, `</memory>` termination, and `FORBIDDEN` propagation).
 
 | Check | Property                                                                                                                                         |
 | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------ |

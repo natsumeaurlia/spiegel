@@ -1,0 +1,62 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`tool names and fields of /mcp stay as published 1`] = `
+{
+  "append_session": [
+    "scope,sessionId,messages,turnEnd,session",
+    "scope,sessionId,messages",
+  ],
+  "audit_trajectory": [
+    "query,memoryIds,trajectory,recordUse",
+    "query,memoryIds,trajectory",
+  ],
+  "brief": [
+    "scope,topic,tokens,audience",
+    "",
+  ],
+  "distill": [
+    "scope,transcript,maxWindows,propose,source",
+    "scope,transcript",
+  ],
+  "get_memory": [
+    "id",
+    "id",
+  ],
+  "get_session": [
+    "sessionId,scope,afterSeq,limit",
+    "sessionId",
+  ],
+  "get_skill": [
+    "id,version",
+    "id",
+  ],
+  "list_sessions": [
+    "scope,limit,cursor",
+    "",
+  ],
+  "list_skills": [
+    "scope",
+    "",
+  ],
+  "recall": [
+    "query,referenceTime,timeZone,scope,filter,limit,fill,frame,frameTokens,maxTokens,includeProfile,drilldown,spanPreserve,explain,focus,audience",
+    "query",
+  ],
+  "reflect": [
+    "query,scope,referenceTime,timeZone,filter,limit,maxTokens,maxSubqueries,synthesize,includeProfile,audience,explain",
+    "query",
+  ],
+  "report_use": [
+    "ids,event",
+    "ids,event",
+  ],
+  "retain": [
+    "scope,body,title,kind,tags,canonicalName,aliases,source",
+    "scope,body",
+  ],
+  "search_sessions": [
+    "query,scope,sessionId,role,after,before,limit,contextTurns",
+    "query",
+  ],
+}
+`;
