@@ -16,6 +16,8 @@ The bipartite graph joins memories to entities. Indexed lookups fetch mentions a
 
 The ranking stage combines reciprocal rank fusion and normalized scores. The evidence gate checks identity, lexical coverage, dense outliers, combined evidence, graph paths and calibrated reranker scores. An empty result is valid. Recall can return the scores, cutoffs and selected windows for inspection.
 
+When the reranker runs, each candidate's score becomes `(1 - w) * fused / max(fused) + w * P`, with `w = rerank.weight` (0.7). `P` is the calibrated probability `1 / (1 + exp((shift - logit) / temp))` from the model's calibration; a candidate the reranker did not read gets the median probability. The gate uses the calibrated logits (accept, floor, margin for dense, joint and graph admissions, and the near-tie band around an admitted answer) only when a calibration exists for the model and the reranker declares whether it returns logits or probabilities. Otherwise the reranker only reorders, with the logit's rank standing in for `P`.
+
 ## Query time
 
 A reference time anchors relative dates. A record can separately describe the date of an event, the time it was mentioned and its validity interval. Historical questions can include earlier decisions. An explicit as-of query tests the validity interval.

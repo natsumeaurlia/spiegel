@@ -9,6 +9,22 @@ test("lifecycle changes only on stated status", () => {
     ["Status: superseded", "historical"],
     ["Undecided: invoices via QueueKit or CronLoom.", "open_question"],
     ["移行先は未定", "open_question"],
+    // Words that describe a current decision keep it current.
+    ["Previously we used CronLoom; billing runs on QueueKit.", "current"],
+    ["We replaced CronLoom last spring.", "current"],
+    // Words that say the record itself is no longer the guidance.
+    ["Historical record: invoices went through CronLoom.", "historical"],
+    ["CronLoom is no longer in use.", "historical"],
+    ["The CronLoom adapter is deprecated.", "historical"],
+    ["CronLoom は QueueKit に置き換えられた", "historical"],
+    ["CronLoom 已弃用", "historical"],
+    ["CronLoom foi substituído por QueueKit.", "historical"],
+    // Words that leave the question open.
+    ["The team is debating QueueKit against CronLoom.", "open_question"],
+    ["Retry policy for QueueKit is unresolved.", "open_question"],
+    ["state: open", "open_question"],
+    ["Owner TBD", "open_question"],
+    ["A escolha da fila está em aberto.", "open_question"],
   ] as const)
     expect(lifecycleOf(text)).toBe(state);
 });

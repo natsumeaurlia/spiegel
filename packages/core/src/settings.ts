@@ -53,7 +53,8 @@ export const defaults: SpiegelConfig = {
     qe: 0.5,
     idfMin: 0.7,
     dfExpandMax: 200,
-    denseSeeds: 3,
+    // Only dense hits that stand out seed the graph walk; fixed seeds pulled noise in at scale (benchmarks/TUNING.md).
+    denseSeeds: 0,
     rescue: { z: 2.5, dfMax: 20, idfMin: Math.log(8) },
   },
   select: { pool: 60, perSource: 8, partitions: 4 },
