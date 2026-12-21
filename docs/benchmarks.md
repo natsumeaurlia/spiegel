@@ -73,37 +73,34 @@ Round 3 final, commit `80308c3`, `--rerank on` with a local `bge-reranker-base` 
 
 ## Comparison with other memory systems
 
-Spiegel currently evaluates retrieval alone on development splits, with no write-time LLM, no answering LLM, and no LLM judge. Hindsight, Supermemory, Honcho, and Mem0 primarily publish end-to-end QA accuracy evaluated with different extraction, answering, and judge models, context budgets, and full datasets. Retrieval-only benchmarks and end-to-end QA benchmarks are kept in separate tables below.
+| Benchmark                 | Metric        |   Spiegel | Hindsight | Supermemory | Honcho |  Mem0 |
+| ------------------------- | ------------- | --------: | --------: | ----------: | -----: | ----: |
+| LongMemEval S             | QA (`*` R@10) | 96.3% `*` |     94.6% |       94.0% |  90.4% | 94.4% |
+| LoCoMo                    | QA (`*` R@10) | 87.7% `*` |     92.0% |       93.0% |  89.9% | 92.5% |
+| PersonaMem 32K            | QA            |         - |     86.6% |           - |      - |     - |
+| LifeBench EN              | QA            |         - |     71.5% |           - |      - |     - |
+| BEAM 100K                 | QA            |         - |     73.4% |       75.3% |  63.0% |     - |
+| BEAM 500K                 | QA            |         - |     71.1% |       70.8% |  64.6% |     - |
+| BEAM 1M                   | QA            |         - |     73.9% |       70.6% |  61.8% | 64.1% |
+| BEAM 10M                  | QA            |         - |     64.1% |       70.5% |  40.9% | 48.6% |
+| DolphinBench              | acc           |         - |     69.5% |       83.0% |  68.5% | 70.7% |
+| PrecisionMemBench         | exact / 77    |     68.8% |     85.7% |       27.3% |      - | 11.7% |
+| recall-eval: funes-memory | found@8       | 65.3% `*` |     80.0% |           - |      - |     - |
+| recall-eval: swe-chat-zh  | found@8       | 83.3% `*` |     89.0% |           - |      - |     - |
+| recall-eval: swe-chat-pt  | found@8       |         - |     97.2% |           - |      - |     - |
+| ATM-Bench (retrieval)     | R@10          |         - |     93.1% |           - |      - |     - |
+| ATM-Bench (QA)            | QA            |         - |         - |       76.8% |      - | 43.5% |
+| LegalBench-RAG mini       | R@5           |         - |     95.0% |           - |      - |     - |
+| ViDoRe V3 (PDF)           | NDCG@10       |         - |     68.0% |           - |      - |     - |
+| ViDoRe V3 (text)          | NDCG@10       |         - |     66.2% |           - |      - |     - |
+| SupportBench              | QA            |         - |     85.1% |           - |      - |     - |
+| SDE-Bench (Claude)        | 1st-try       |         - |     80.3% |           - |      - |     - |
 
-### Same-metric retrieval benchmarks (no answer LLM)
-
-| Metric                                    | Spiegel (main, dev)                                         | Hindsight                                                             | Supermemory          | Honcho                      | Mem0                 | Tenure (ref)                  |
-| ----------------------------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------- | -------------------- | --------------------------- | -------------------- | ----------------------------- |
-| PMB setup                                 | Zero-LLM text / struct (local `bge-reranker-base`)          | 0.10.0 extraction LLM + `tag_groups` (AMB); paper baseline without it | Default (PMB paper)  | Not published               | Default (PMB paper)  | Structured belief-store proxy |
-| PMB correct / 77                          | 53/77 (68.8%) text; 53/77 (68.8%) struct                    | 66/77 (85.7%) AMB; 9/77 (11.7%) paper                                 | 21/77 (27.3%)        | n/a                         | 9/77 (11.7%)         | 77/77 (100.0%)                |
-| PMB mean P / R                            | text empty err 0.48 (8/77, 0.88 at 25k); struct 0.04        | 0.85 / 1.00 (AMB); 0.06 / 1.00 (paper)                                | 0.22 / 0.71          | n/a                         | 0.06 / 0.99          | 1.00 / 1.00                   |
-| `recall-eval`: `funes-memory` (`found@8`) | 0.653 at `80308c3` (0.625, 45/72 after redaction; dev bank) | 0.800 (192/240, full)                                                 | n/a                  | n/a                         | n/a                  | n/a                           |
-| `recall-eval`: `swe-chat-zh` (`found@8`)  | 0.833 (25/30; dev bank)                                     | 0.890 (89/100, full)                                                  | n/a                  | n/a                         | n/a                  | n/a                           |
-| `recall-eval`: `swe-chat-pt` (`found@8`)  | Not run (held-out)                                          | 0.972 (35/36, full)                                                   | n/a                  | n/a                         | n/a                  | n/a                           |
-| Sources                                   | This repo (`80308c3`, dev)                                  | AMB outputs; `arXiv:2605.11325v4`                                     | `arXiv:2605.11325v4` | `https://honcho.dev/evals/` | `arXiv:2605.11325v4` | `arXiv:2605.11325v4`          |
-
-Spiegel's `recall-eval` numbers use the dev cited-session bank (zero-LLM), whereas Hindsight's (`hindsight-knowledge`) use the full AMB splits.
-
-### Published end-to-end QA benchmarks and architecture (reference only)
-
-End-to-end QA scores are not directly comparable to Spiegel's retrieval-only `Recall@K` and are listed for positioning only.
-
-| Item                      | Spiegel (main, dev)                                                      | Hindsight                                                              | Supermemory                                                        | Honcho                                                                                  | Mem0                                                                         |
-| ------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Runtime and storage       | Cloudflare Workers + D1 + Workers AI (optional Vectorize/R2); MIT        | OSS (MIT) / Cloud; PostgreSQL + pgvector + graph                       | Managed Cloud API + connectors (profiles, graph, RAG)              | OSS / Cloud memory agent (deriver + dreamer + dialectic)                                | OSS SDK / Managed Cloud (vector + graph)                                     |
-| Write-time LLM            | Optional (off in benchmarks)                                             | Yes (fact/entity/label extraction)                                     | Yes                                                                | Yes (`gemini-2.5-flash-lite` + `claude-haiku-4.5`)                                      | Yes (single-pass ADD-only extraction)                                        |
-| LoCoMo (published)        | Retrieval only (dev): R@5 0.838, R@10 0.877, MRR 0.803 (multi-hop 0.598) | QA 92.0% (AMB, Gemini 3.1 Pro, ~36.2K tok); 89.6% (`arXiv:2512.12818`) | QA 93.0% (Claude Sonnet 5.5, ~4.8K tok, Nov 2026)                  | QA 89.9% (Claude Haiku 4.5, ~9.6K tok, Dec 2025)                                        | QA 92.5% (Apr 2026 managed, ~7.0K tok); 66.9% / 68.4% graph (Apr 2025 paper) |
-| LongMemEval-S (published) | Retrieval only (dev): R@5 0.953, R@10 0.963, MRR 0.963                   | QA 94.6% (AMB, Gemini 3.1 Pro, ~43.6K tok); 91.4% (`arXiv:2512.12818`) | QA 94.0% (~5.0K tok; earlier 81.6% / 85.2%)                        | QA 90.4% (Haiku 4.5; 92.6% w/ Gemini 3 Pro)                                             | QA 94.4% (Apr 2026 managed, ~6.8K tok); 67.6% earlier                        |
-| BEAM 10M (published)      | Not run                                                                  | QA 0.641 (AMB, Gemini 3.1 Pro, ~27.3K tok)                             | QA 0.705 (Claude Sonnet 5.5, ~13.9K tok, Dec 2026, audited rubric) | QA 0.406 to 0.409 (Claude Haiku 4.5)                                                    | QA 0.486 (Apr 2026 managed, ~6.9K tok, GPT-5)                                |
-| Primary sources           | This repo (dev split only)                                               | `https://benchmarks.hindsight.ai`, `https://arxiv.org/abs/2512.12818`  | `https://supermemory.ai/research`                                  | `https://honcho.dev/evals/`, `https://blog.plasticlabs.ai/research/Benchmarking-Honcho` | `https://mem0.ai/research`, `https://github.com/mem0ai/mem0`                 |
-
-- Mem0's README states that its April 2026 scores reflect its managed platform with proprietary optimizations not present in the open-source SDK.
-- Supermemory's December 2026 BEAM 10M score uses an audited rubric that excludes faulty questions and evaluates event coverage; other systems keep their published figures.
-- Spiegel's focus is zero-server Cloudflare deployment, pre-storage privacy redaction, strict scope/source isolation, and calibrated abstention without requiring an LLM on every write or recall; end-to-end QA and BEAM evaluations have not been run yet.
+- `*` **Spiegel** (`main`, dev split, zero write-time or answer LLM): LongMemEval S and LoCoMo are `R@10` at `80308c3` (`R@5` 95.3% and 83.8%, multi-hop `R@10` 59.8%), not end-to-end QA accuracy. PrecisionMemBench is 53/77 (68.8%) for both text (empty error 0.48, degrading to 8/77 and 0.88 at 25,008 noise docs) and structured (empty error 0.04). `recall-eval` uses the dev cited-session bank (`funes-memory` 65.3% at `80308c3`, 62.5% / 45 of 72 after stricter redaction; `swe-chat-zh` 83.3% / 25 of 30).
+- **Hindsight**: AMB runs (`https://benchmarks.hindsight.ai`, Gemini 3.1 Pro on QA suites). PrecisionMemBench 0.10.0 `85.7%` uses an extraction LLM and `tag_groups`; the PMB paper baseline without `tag_groups` is `11.7%`. DolphinBench `69.5%` is the shared 600-test comparison table (AMB Hermes plugin run is `71.3%`). LegalBench-RAG `95.0%` is with filenames (`87.2%` without). SDE-Bench is `80.3%` Claude Code (`62.8%` Codex, `93.4%` OpenCode).
+- **Supermemory**: `https://supermemory.ai/research` (Claude Sonnet 5.5 on LoCoMo and BEAM; BEAM uses an audited rubric). PrecisionMemBench `27.3%` is from `arXiv:2605.11325v4` (Tables 1 and 3).
+- **Honcho**: `https://honcho.dev/evals/` (Claude Haiku 4.5 + `gemini-2.5-flash-lite`; LongMemEval S is `92.6%` with Gemini 3 Pro). DolphinBench `68.5%` is from the published 600-test comparison.
+- **Mem0**: `https://mem0.ai/research` and `https://github.com/mem0ai/mem0` (April 2026 managed platform with proprietary optimizations not in the OSS SDK; earlier paper LoCoMo `66.9%` / `68.4%` graph, LongMemEval `67.6%`). PrecisionMemBench `11.7%` is from `arXiv:2605.11325v4` (Tables 1 and 3). ATM-Bench `43.5%` is from ATM-Bench paper Table 3.
+- **Tenure** (reference on PrecisionMemBench, `arXiv:2605.11325v4`): `100.0%` (77/77).
 
 These are development numbers. They guide tuning and are not a claim about held-out or production performance.

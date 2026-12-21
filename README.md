@@ -16,16 +16,30 @@ It aims to return the memories that matter and nothing else. Recall combines ide
 
 ## Benchmarks and comparison
 
-Spiegel reports retrieval-only metrics on development splits, whereas the four systems below primarily publish end-to-end QA accuracy with different models, context budgets, and setups; full sources and caveats are in `docs/benchmarks.md`.
+| Benchmark                 | Metric        |   Spiegel | Hindsight | Supermemory | Honcho |  Mem0 |
+| ------------------------- | ------------- | --------: | --------: | ----------: | -----: | ----: |
+| LongMemEval S             | QA (`*` R@10) | 96.3% `*` |     94.6% |       94.0% |  90.4% | 94.4% |
+| LoCoMo                    | QA (`*` R@10) | 87.7% `*` |     92.0% |       93.0% |  89.9% | 92.5% |
+| PersonaMem 32K            | QA            |         - |     86.6% |           - |      - |     - |
+| LifeBench EN              | QA            |         - |     71.5% |           - |      - |     - |
+| BEAM 100K                 | QA            |         - |     73.4% |       75.3% |  63.0% |     - |
+| BEAM 500K                 | QA            |         - |     71.1% |       70.8% |  64.6% |     - |
+| BEAM 1M                   | QA            |         - |     73.9% |       70.6% |  61.8% | 64.1% |
+| BEAM 10M                  | QA            |         - |     64.1% |       70.5% |  40.9% | 48.6% |
+| DolphinBench              | acc           |         - |     69.5% |       83.0% |  68.5% | 70.7% |
+| PrecisionMemBench         | exact / 77    |     68.8% |     85.7% |       27.3% |      - | 11.7% |
+| recall-eval: funes-memory | found@8       | 65.3% `*` |     80.0% |           - |      - |     - |
+| recall-eval: swe-chat-zh  | found@8       | 83.3% `*` |     89.0% |           - |      - |     - |
+| recall-eval: swe-chat-pt  | found@8       |         - |     97.2% |           - |      - |     - |
+| ATM-Bench (retrieval)     | R@10          |         - |     93.1% |           - |      - |     - |
+| ATM-Bench (QA)            | QA            |         - |         - |       76.8% |      - | 43.5% |
+| LegalBench-RAG mini       | R@5           |         - |     95.0% |           - |      - |     - |
+| ViDoRe V3 (PDF)           | NDCG@10       |         - |     68.0% |           - |      - |     - |
+| ViDoRe V3 (text)          | NDCG@10       |         - |     66.2% |           - |      - |     - |
+| SupportBench              | QA            |         - |     85.1% |           - |      - |     - |
+| SDE-Bench (Claude)        | 1st-try       |         - |     80.3% |           - |      - |     - |
 
-| Metric                             | Spiegel (main, dev)                                           | Hindsight                                 | Supermemory         | Honcho              | Mem0                        |
-| ---------------------------------- | ------------------------------------------------------------- | ----------------------------------------- | ------------------- | ------------------- | --------------------------- |
-| Deployment                         | Cloudflare Workers + D1 + Workers AI (MIT)                    | OSS (MIT) / Cloud (PostgreSQL + pgvector) | Managed Cloud API   | OSS / Cloud         | OSS SDK / Managed Cloud     |
-| Write-time LLM                     | Optional (off here)                                           | Yes                                       | Yes                 | Yes                 | Yes                         |
-| PrecisionMemBench (77q, retrieval) | 53/77 text (empty err 0.48; 8/77 at 25k); 53/77 struct (0.04) | 66/77 (`tag_groups`); 9/77 (paper)        | 21/77 (paper)       | n/a                 | 9/77 (paper)                |
-| LoCoMo                             | R@10 0.877 (retrieval)                                        | QA 92.0% (AMB)                            | QA 93.0% (Nov 2026) | QA 89.9% (Dec 2025) | QA 92.5% (Apr 2026 managed) |
-| LongMemEval-S                      | R@10 0.963 (retrieval)                                        | QA 94.6% (AMB)                            | QA 94.0%            | QA 90.4%            | QA 94.4% (Apr 2026 managed) |
-| BEAM 10M                           | Not run                                                       | QA 0.641 (AMB)                            | QA 0.705 (audited)  | QA 0.406 to 0.409   | QA 0.486 (Apr 2026 managed) |
+`*` Spiegel values are zero-LLM retrieval metrics on development splits (`80308c3`), not end-to-end QA accuracy; PrecisionMemBench is 53/77 (68.8%) for both text and structured (text degrades to 8/77 at 25,008 noise docs). Other columns are published AMB / vendor figures from different models and setups. See `docs/benchmarks.md` for full sources and notes.
 
 ## Quick start
 
