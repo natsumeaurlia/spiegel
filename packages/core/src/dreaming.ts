@@ -120,16 +120,17 @@ export async function review(
     limit,
     cursor: req.cursor,
   });
-  const items: ReviewItem[] = list.items.map((memory) => ({
-    type: "memory",
-    memory,
-    reason:
-      memory.privacy_state === "held"
-        ? "privacy_hold"
-        : memory.injection_warning
-          ? "injection"
-          : "proposed",
-  }));
+  const items: ReviewItem[] = list.items.map((memory) => {
+    const reasons = [
+      ...(memory.privacy_state === "held" ? (["privacy_hold"] as const) : []),
+      ...(memory.injection_warning ? (["injection"] as const) : []),
+    ];
+    return {
+      type: "memory",
+      memory,
+      reasons: reasons.length ? reasons : ["proposed"],
+    };
+  });
   if (can(p, "write:approved") && p.kind !== "agent") {
     const edges = await read<{
       id: number;
@@ -224,11 +225,12 @@ export const nightly = (async (
     )
   )[0];
   if (state.last_night_day === today) return result;
+  const limit = bounded(opts.scopes, s.config.night.scopes, 100);
   const scopes = await read<{ scope_key: string }>(
     db,
     stmt(
       "night.scopes",
-      sql`SELECT scope_key FROM sp_scopes WHERE scope_key>${state.night_cursor} AND approved_count>=2 ORDER BY scope_key LIMIT ${bounded(opts.scopes, 4, 4)}`,
+      sql`SELECT scope_key FROM sp_scopes WHERE scope_key>${state.night_cursor} AND approved_count>=2 ORDER BY scope_key LIMIT ${limit}`,
     ),
   );
   let calls = 0;
@@ -389,11 +391,12 @@ export const nightly = (async (
     stale: number;
     conflicted: number;
     approved: number;
+    night_cycle_days: number;
   }>(
     db,
     stmt(
       "health.count",
-      sql`SELECT count(*) approved,coalesce(sum(EXISTS(SELECT 1 FROM sp_memory_sources a CROSS JOIN sp_memory_sources b ON b.source_type=a.source_type AND b.source_ref=a.source_ref WHERE a.memory_id=m.id AND b.created_at>a.created_at AND b.source_version IS NOT a.source_version)),0) stale,coalesce(sum(EXISTS(SELECT 1 FROM sp_edges e WHERE (e.src_id=m.id OR e.dst_id=m.id) AND e.state='accepted' AND e.relation='contradicts')),0) conflicted FROM sp_memories m WHERE status='approved'`,
+      sql`SELECT (SELECT (count(*)+${limit}-1)/${limit} FROM sp_scopes WHERE approved_count>=2) night_cycle_days,count(*) approved,coalesce(sum(EXISTS(SELECT 1 FROM sp_memory_sources a CROSS JOIN sp_memory_sources b ON b.source_type=a.source_type AND b.source_ref=a.source_ref WHERE a.memory_id=m.id AND b.created_at>a.created_at AND b.source_version IS NOT a.source_version)),0) stale,coalesce(sum(EXISTS(SELECT 1 FROM sp_edges e WHERE (e.src_id=m.id OR e.dst_id=m.id) AND e.state='accepted' AND e.relation='contradicts')),0) conflicted FROM sp_memories m WHERE status='approved'`,
     ),
   );
   const report = JSON.stringify({
@@ -405,7 +408,7 @@ export const nightly = (async (
   await db.batch([
     stmt(
       "night.done",
-      sql`UPDATE sp_consolidation_state SET health_json=json_patch(health_json,${report}),last_night_day=${today},last_dream_day=${today},night_cursor=${scopes.length === 4 ? scopes.at(-1)!.scope_key : ""} WHERE id=1`,
+      sql`UPDATE sp_consolidation_state SET health_json=json_patch(health_json,${report}),last_night_day=${today},last_dream_day=${today},night_cursor=${scopes.length === limit ? scopes.at(-1)!.scope_key : ""} WHERE id=1`,
     ),
     stmt(
       "brief.epoch",

@@ -135,7 +135,7 @@ async function open() {
   await render();
 }
 function record(m: MemoryView) {
-  return `<small>${esc(m.kind)} · v${m.version} · ${esc(m.status)}</small><h3>${esc(m.title || m.canonical_name || m.scope)}</h3><p class="body">${esc(m.body)}</p><div class="tags">${m.tags.map((t) => "<span>" + esc(t) + "</span>").join("")}</div>`;
+  return `<small>${esc(m.kind)} · v${m.version} · ${esc(m.status)}${m.status === "approved" && m.privacy_state === "held" ? " · held, not searchable" : ""}</small><h3>${esc(m.title || m.canonical_name || m.scope)}</h3><p class="body">${esc(m.body)}</p><div class="tags">${m.tags.map((t) => "<span>" + esc(t) + "</span>").join("")}</div>`;
 }
 const details = (m: MemoryView) =>
   `${record(m)}<dl>${Object.entries({
@@ -291,11 +291,15 @@ async function render() {
     }
     case "Review": {
       const queue = await api<ReviewQueue>("review" + args);
+      const checks: Record<string, string> = {
+        privacy_hold: "I checked the personal data in this memory",
+        injection: "I checked the instructions in this memory",
+      };
       root.innerHTML =
         queue.items
           .map(
             (r, i) =>
-              `<article><small>${esc(r.type)}</small>${r.type === "memory" ? "<h3>" + esc(r.reason === "injection" ? "injection_warning" : r.reason) + "</h3>" + record(r.memory) : r.type === "proposal" ? json(r.proposal) : record(r.from) + "<strong>" + esc(r.relation) + "</strong>" + record(r.to)}<div class="row">${(r.type === "memory" ? ["approve", "reject", "revoke"] : r.type === "edge" ? ["accept", "reject"] : ["accept", "dismiss"]).map((a) => `<button data-item="${i}">${a}</button>`).join("")}</div></article>`,
+              `<article><small>${esc(r.type)}</small>${r.type === "memory" ? "<h3>" + esc(r.reasons.join(" · ")) + "</h3>" + record(r.memory) + r.reasons.map((k) => (checks[k] ? `<label><input type="checkbox" data-for="${i}" data-confirm="${k}"> ${checks[k]}</label>` : "")).join("") : r.type === "proposal" ? json(r.proposal) : record(r.from) + "<strong>" + esc(r.relation) + "</strong>" + record(r.to)}<div class="row">${(r.type === "memory" ? ["approve", "reject", "revoke"] : r.type === "edge" ? ["accept", "reject"] : ["accept", "dismiss"]).map((a) => `<button data-item="${i}">${a}</button>`).join("")}</div></article>`,
           )
           .join("") || empty("No pending reviews");
       for (const b of root.querySelectorAll<HTMLButtonElement>("[data-item]"))
@@ -304,23 +308,19 @@ async function render() {
             const x = queue.items[Number(b.dataset.item)],
               action = b.textContent;
             if (x.type === "memory") {
-              const confirm =
+              // Each warning is confirmed on its own; approval sends only the confirmations that were ticked.
+              const ticked = (k: string) =>
                 action === "approve" &&
-                ["injection", "privacy_hold"].includes(x.reason);
-              if (
-                confirm &&
-                !window.confirm(
-                  "Approve this flagged memory after reviewing it?",
-                )
-              )
-                return;
+                !!root.querySelector<HTMLInputElement>(
+                  `[data-for="${b.dataset.item}"][data-confirm="${k}"]`,
+                )?.checked;
               await api(
                 "memories/" + x.memory.id,
                 {
                   action,
                   expectedVersion: x.memory.version,
-                  confirmInjection: confirm,
-                  confirmPrivacy: confirm,
+                  confirmInjection: ticked("injection"),
+                  confirmPrivacy: ticked("privacy_hold"),
                 },
                 "PATCH",
               );

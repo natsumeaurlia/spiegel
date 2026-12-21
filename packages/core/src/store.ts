@@ -24,7 +24,6 @@ import {
   stmt,
   ids,
   read,
-  write,
   bounded,
   ms,
   hash,
@@ -37,6 +36,7 @@ import {
   safeTerms,
   scrub,
   internal,
+  can,
   type Row,
 } from "./policy";
 import { tagParts, trigrams, fuzzyWord, tagPlan } from "./tags";
@@ -75,10 +75,17 @@ export const enqueue = (where: SqlFragment, task = "sync") =>
     sql`INSERT INTO sp_queue(task,target_type,target_id,generation)
  SELECT ${task},'memory',m.id,m.scope_generation FROM sp_memories m WHERE ${where} AND m.status='approved' AND ${clean} AND (EXISTS(SELECT 1 FROM sp_settings WHERE consent_at IS NOT NULL AND enabled=1) OR ${task}='ingest') ON CONFLICT(task,target_type,target_id) DO UPDATE SET state='pending',generation=excluded.generation,attempts=0,run_after=0`,
   );
+const MARK = /^\[m\d+ v\d+\] /gm;
+export const audit = (actor: string, action: string, target: unknown = "") =>
+  put(
+    "audit." + action,
+    sql`INSERT INTO sp_audit_log(actor_ref,action,target) VALUES(${actor},${action},${String(target)})`,
+  );
 function prepare(
   d: SpiegelDeps,
   t: PrivacyTerms | null,
   i: RetainInput | RevisePatch,
+  generated = false,
 ) {
   const parts = [
     i.title ?? "",
@@ -93,12 +100,25 @@ function prepare(
       (i.tags?.length ?? 0) <= 64 &&
       (i.aliases?.length ?? 0) <= 32,
   );
-  const values = parts.map((s) => scrub(d.privacy, t, s));
-  const state = values.some((x) => x.state === "held")
-    ? "held"
-    : values.some((x) => x.state === "redacted")
-      ? "redacted"
-      : "clean";
+  const values = parts.map((s, k) => {
+    const r = scrub(d.privacy, t, s);
+    // Digest and card lines start with a member reference, which is not a personal number.
+    if (k !== 1 || !generated || r.state !== "held") return r;
+    const bare = scrub(d.privacy, t, s.replace(MARK, ""));
+    if (bare.state === "held") return r;
+    return bare.state === "clean"
+      ? { ...bare, text: s }
+      : { ...r, state: bare.state };
+  });
+  // A source reference is shown with every recalled memory, so one that needs redaction holds the memory.
+  const ref =
+    "source" in i && i.source ? scrub(d.privacy, t, i.source.ref) : null;
+  const state =
+    values.some((x) => x.state === "held") || (ref && ref.state !== "clean")
+      ? "held"
+      : values.some((x) => x.state === "redacted")
+        ? "redacted"
+        : "clean";
   const [title, body, name] = values.map((r) => r.text.trim());
   const aliases = values
     .slice(3, 3 + (i.aliases?.length ?? 0))
@@ -277,13 +297,20 @@ export function indexStatements(
     );
   return result;
 }
-function successor(where: SqlFragment, previous: number[], time: number) {
+function successor(
+  d: SpiegelDeps,
+  p: Principal,
+  where: SqlFragment,
+  previous: number[],
+  time: number,
+) {
   check(previous.length <= 64 && previous.every(Number.isSafeInteger));
   if (!previous.length) return [];
   return [
+    // Only memories the writer may manage can be closed; other IDs are ignored.
     put(
       "supersedes.link",
-      sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,relation) SELECT m.id,b.id,'supersedes' FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND m.status='approved' AND b.status='approved' AND b.id IN ${ids(previous)}`,
+      sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,relation) SELECT m.id,b.id,'supersedes' FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND m.status='approved' AND b.status='approved' AND b.id IN ${ids(previous)} AND ${visible(d, p, "b", "manage")}`,
     ),
     put(
       "supersedes.close",
@@ -296,7 +323,7 @@ export function store(d: SpiegelDeps) {
   async function row(
     p: Principal,
     id: number,
-    mode: "visible" | "manage" = "visible",
+    mode: "visible" | "listed" | "manage" = "visible",
   ) {
     return (
       await read<Row>(
@@ -304,7 +331,7 @@ export function store(d: SpiegelDeps) {
         stmt(
           "memory." + mode,
           sql`SELECT ${columns} FROM sp_memories m WHERE m.id=${id} AND ${visible(d, p, "m", mode)} LIMIT 1`,
-          mode === "visible" ? "visible" : "review",
+          mode === "manage" ? "review" : "visible",
         ),
       )
     )[0];
@@ -353,7 +380,17 @@ export function store(d: SpiegelDeps) {
     const key = decision.forceScope ?? i.scope,
       time = now(d),
       terms = await safeTerms(d.privacy);
-    const { fields: f, tags, injection, state } = prepare(d, terms, i);
+    const {
+      fields: f,
+      tags,
+      injection,
+      state,
+    } = prepare(
+      d,
+      terms,
+      i,
+      derived?.origin === "digest" || derived?.origin === "dream",
+    );
     const status: MemoryStatus =
       injection ||
       (state === "held" && (!i.confirmPrivacy || !terms)) ||
@@ -415,10 +452,11 @@ export function store(d: SpiegelDeps) {
         ),
       );
     }
+    const closing = ss.length;
     if (status === "approved" && state !== "held")
       ss.push(
+        ...successor(d, p, fresh, i.supersedes ?? [], time),
         ...indexStatements(d, terms, fresh, f, tags, i.labels),
-        ...successor(fresh, i.supersedes ?? [], time),
         enqueue(fresh),
       );
     ss.push(
@@ -440,6 +478,10 @@ export function store(d: SpiegelDeps) {
       memories,
       created,
       unchanged: 1 - created,
+      superseded:
+        i.supersedes?.length && ss[closing]?.name === "supersedes.link"
+          ? results[closing].changes
+          : 0,
       privacy_state: state,
       injection_review: injection,
       forced_scope: decision.forceScope ?? null,
@@ -555,15 +597,16 @@ export function store(d: SpiegelDeps) {
     if (status === "approved")
       ss.push(
         ...indexStatements(d, await safeTerms(d.privacy), where, m, v.tags),
-        ...successor(where, opts.supersedes ?? [], time),
+        ...successor(d, p, where, opts.supersedes ?? [], time),
         enqueue(where),
       );
+    ss.push(audit(p.ref, "memory.decide", id + ":" + status));
     check((await db.batch(ss))[0].rows.length, "CONFLICT");
     return view((await row(p, id, "manage"))!);
   }
   async function list(p: Principal, req: ListRequest = {}) {
     const limit = bounded(req.limit, 50, 200),
-      mode = req.status === "proposed" ? "review" : "visible";
+      mode = req.status === "proposed" ? "review" : listing(p);
     const clauses = [visible(d, p, "m", mode), scopeClause(req.scope)];
     if (req.kind) clauses.push(sql`m.kind=${req.kind}`);
     if (req.status) clauses.push(sql`m.status=${req.status}`);
@@ -585,7 +628,7 @@ export function store(d: SpiegelDeps) {
       stmt(
         "memory.list",
         sql`SELECT ${columns} FROM sp_memories m WHERE ${and(...clauses)} ORDER BY m.updated_at DESC,m.id DESC LIMIT ${limit + 1}`,
-        mode,
+        mode === "review" ? "review" : "visible",
       ),
     );
     return {
@@ -604,13 +647,13 @@ export function store(d: SpiegelDeps) {
       "id" in target
         ? sql`m.id=${target.id}`
         : sql`m.source_ref=${target.sourceRef}`;
-    const { changes } = await write(
-      db,
+    const [{ changes }] = await db.batch([
       put(
         "memory.forget",
         sql`DELETE FROM sp_memories AS m WHERE ${where} AND ${visible(d, p, "m", "manage")}`,
       ),
-    );
+      audit(p.ref, "memory.forget", "id" in target ? target.id : "source"),
+    ]);
     return { removed: changes };
   }
   async function revisions(p: Principal, id: number) {
@@ -647,14 +690,31 @@ export function store(d: SpiegelDeps) {
     revisions,
     tags,
     async get(p: Principal, id: number) {
-      const m = await row(p, id);
+      const m = await row(p, id, listing(p));
       return m ? view(m) : null;
     },
     row,
   };
 }
+/** Managers also see approved memories that are held for privacy; search and copies never do. */
+const listing = (p: Principal) =>
+  can(p, "write:approved") && p.kind !== "agent" ? "listed" : "visible";
 export function protect(d: SpiegelDeps): ProtectApi {
   function source(c: SourceChange) {
+    check(
+      ["changed", "deleted", "restricted", "widened"].includes(c.kind) &&
+        typeof c.sourceType === "string" &&
+        typeof c.sourceRef === "string" &&
+        !!c.sourceRef,
+    );
+    if (c.kind === "restricted")
+      check(
+        typeof c.visibilityKey === "string" &&
+          typeof c.internalScope === "string",
+      );
+    return [...changes(c), audit("host", "protect.source", c.kind)];
+  }
+  function changes(c: SourceChange) {
     const match = sql`source_type=${c.sourceType} AND source_ref=${c.sourceRef}`;
     const where = sql`m.id IN (SELECT memory_id FROM sp_memory_sources WHERE ${match})`;
     if (c.kind === "changed")
@@ -699,14 +759,24 @@ export function protect(d: SpiegelDeps): ProtectApi {
   return {
     source,
     scope(c) {
+      check(
+        ["restricted", "removed"].includes(c.kind) &&
+          typeof c.scopeKey === "string",
+      );
       return [
         put(
           "scope.suspend",
           sql`UPDATE sp_memories SET ${reset},status=${c.kind === "removed" ? "revoked" : "proposed"} WHERE scope_key=${c.scopeKey}`,
         ),
+        audit("host", "protect.scope", c.kind),
       ];
     },
     async principal(ref, action) {
+      check(
+        typeof ref === "string" &&
+          !!ref &&
+          (action === "suspend" || action === "resume"),
+      );
       const ss = [
         put(
           "principal.create",
@@ -725,6 +795,7 @@ export function protect(d: SpiegelDeps): ProtectApi {
           ),
           enqueue(sql`m.owner_ref=${ref}`),
         );
+      ss.push(audit("host", "protect.principal", action));
       await d.db.batch(ss);
     },
   };

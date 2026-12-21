@@ -361,6 +361,8 @@ export interface RetainResult {
   }[];
   created: number;
   unchanged: number;
+  /** Earlier memories this write closed; IDs the writer may not manage are ignored. */
+  superseded?: number;
   privacy_state: "clean" | "redacted" | "held";
   injection_review: boolean;
   forced_scope: string | null;
@@ -450,7 +452,8 @@ export interface ReviewRequest {
 export type ReviewItem =
   | {
       type: "memory";
-      reason: "proposed" | "privacy_hold" | "injection" | "source_missing";
+      /** Every confirmation the memory needs before approval; `proposed` when none. */
+      reasons: ("proposed" | "privacy_hold" | "injection" | "source_missing")[];
       memory: MemoryView;
     }
   | {
@@ -551,7 +554,7 @@ export interface AdminApi {
   updateSettings(p: Principal, patch: Partial<Settings>): Promise<Settings>;
   processNow(
     p: Principal,
-    opts?: { limit?: number },
+    opts?: { limit?: number; retryExhausted?: boolean },
   ): Promise<{ done: number; failed: number }>;
   backfill(
     p: Principal,
@@ -570,6 +573,8 @@ export interface Health {
   used_count: number;
   retrieved_count: number;
   exhausted_external_deletes: number;
+  /** Days the nightly job needs to visit every scope once. */
+  night_cycle_days: number | null;
   counted_at: number | null;
 }
 
@@ -577,6 +582,8 @@ export interface JobsApi {
   queue(opts?: {
     limit?: number;
     budgetMs?: number;
+    /** Try external deletes that ran out of attempts again. */
+    retryExhausted?: boolean;
   }): Promise<{ done: number; failed: number }>;
   nightly(opts?: { scopes?: number; budgetMs?: number }): Promise<{
     edges: number;

@@ -223,17 +223,20 @@ export function jobs(d: SpiegelDeps): JobsApi {
             limit = bounded(opts.limit, 15, 100);
           let done = 0,
             failed = 0;
+          if (opts.retryExhausted)
+            await write(
+              db,
+              stmt(
+                "delete.revive",
+                raw(
+                  "UPDATE sp_external_deletes SET state='pending',attempts=0,run_after=0 WHERE state='exhausted'",
+                ),
+              ),
+            );
           for (const task of [
             () => expire({ limit }),
             () => settleAccepting(d),
-            () =>
-              write(
-                db,
-                stmt(
-                  "digest.stale",
-                  sql`DELETE FROM sp_memories WHERE id IN (SELECT b.digest_id FROM sp_digest_members b LEFT JOIN sp_memories m ON m.id=b.memory_id WHERE m.id IS NULL OR m.status<>'approved' OR m.version<>b.memory_version OR m.expires_at<=${time} OR m.valid_until<=${time} LIMIT ${limit})`,
-                ),
-              ),
+            () => sweep(d, time),
           ]) {
             try {
               await task();
@@ -324,3 +327,34 @@ export function jobs(d: SpiegelDeps): JobsApi {
   };
 }
 export const today = (d: SpiegelDeps) => day(now(d));
+/**
+ * Walks digests and task proposals a window at a time, so each run reads a bounded number of rows. A digest whose
+ * members changed is removed; a proposal is removed once none of the memories it was made from remain.
+ */
+async function sweep(d: SpiegelDeps, time: number) {
+  const [at] = await read<{ digest: number | null; proposal: number | null }>(
+    d.db,
+    stmt(
+      "sweep.cursor",
+      raw(
+        "SELECT health_json->>'$.digest_cursor' digest,health_json->>'$.proposal_cursor' proposal FROM sp_consolidation_state WHERE id=1",
+      ),
+    ),
+  );
+  const digests = sql`SELECT DISTINCT g.digest_id id FROM sp_digest_members g WHERE g.digest_id>${at?.digest ?? 0} ORDER BY g.digest_id LIMIT 200`,
+    proposals = sql`SELECT q.id,q.state FROM sp_proposals q WHERE q.id>${at?.proposal ?? 0} ORDER BY q.id LIMIT 200`;
+  await d.db.batch([
+    stmt(
+      "sweep.next",
+      sql`UPDATE sp_consolidation_state SET health_json=json_set(health_json,'$.digest_cursor',(SELECT iif(count(*)=200,max(id),0) FROM (${digests})),'$.proposal_cursor',(SELECT iif(count(*)=200,max(id),0) FROM (${proposals}))) WHERE id=1`,
+    ),
+    stmt(
+      "digest.stale",
+      sql`DELETE FROM sp_memories WHERE id IN (SELECT w.id FROM (${digests}) w WHERE EXISTS(SELECT 1 FROM sp_digest_members b LEFT JOIN sp_memories m ON m.id=b.memory_id WHERE b.digest_id=w.id AND (m.id IS NULL OR m.status<>'approved' OR m.version<>b.memory_version OR m.expires_at<=${time} OR m.valid_until<=${time})))`,
+    ),
+    stmt(
+      "proposal.orphaned",
+      sql`DELETE FROM sp_proposals WHERE id IN (SELECT w.id FROM (${proposals}) w WHERE w.state<>'accepting' AND NOT EXISTS(SELECT 1 FROM sp_proposal_sources a CROSS JOIN sp_memories m ON m.id=a.memory_id WHERE a.proposal_id=w.id))`,
+    ),
+  ]);
+}

@@ -143,7 +143,7 @@ export function visible(
   d: SpiegelDeps,
   p: Principal,
   alias = "m",
-  mode: "visible" | "review" | "manage" = "visible",
+  mode: "visible" | "listed" | "review" | "manage" = "visible",
   now = (d.clock ?? Date.now)(),
 ) {
   check(/^[a-z]+$/.test(alias));
@@ -157,9 +157,11 @@ export function visible(
   return and(
     mode === "visible"
       ? sql`${m}.status='approved' AND ${m}.privacy_state IN ('clean','redacted')`
-      : mode === "review"
-        ? sql`${m}.status='proposed'`
-        : raw("1"),
+      : mode === "listed"
+        ? sql`${m}.status='approved'`
+        : mode === "review"
+          ? sql`${m}.status='proposed'`
+          : raw("1"),
     sql`(${m}.expires_at IS NULL OR ${m}.expires_at>${now})`,
     mode === "visible"
       ? d.scope.readable(p, alias)

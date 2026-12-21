@@ -24,7 +24,15 @@ import {
   day,
   bounded,
 } from "./driver";
-import { now, store, scopeClause, clean, enqueue, protect } from "./store";
+import {
+  now,
+  store,
+  scopeClause,
+  clean,
+  enqueue,
+  protect,
+  audit,
+} from "./store";
 import {
   visible,
   columns,
@@ -487,11 +495,10 @@ function admin(d: SpiegelDeps): AdminApi {
           "admin.settings",
           sql`UPDATE sp_settings SET ${raw(changes.join(","), ...values)} WHERE id=1 AND consent_generation=${prev.consent_generation}`,
         ),
-        stmt(
-          "audit.settings",
-          sql`INSERT INTO sp_audit_log(actor_ref,action) VALUES(${p.ref},'settings.update')`,
-        ),
+        audit(p.ref, "settings.update"),
       ];
+      if (!!prev.consent_at !== consent)
+        list.push(audit(p.ref, consent ? "consent.grant" : "consent.withdraw"));
       if (rotate) {
         list.push(
           stmt(
@@ -531,7 +538,7 @@ function admin(d: SpiegelDeps): AdminApi {
       };
     },
     async health(p) {
-      check(can(p, "read"), "FORBIDDEN");
+      requireAdmin(p);
       const time = now(d),
         since = day(time - 6 * 86400000),
         h = await state();
@@ -567,11 +574,12 @@ function admin(d: SpiegelDeps): AdminApi {
         used_count: y.used ?? 0,
         retrieved_count: y.retrieved ?? 0,
         exhausted_external_deletes: z.exhausted,
+        night_cycle_days: h.night_cycle_days ?? null,
         counted_at: h.counted_at ?? null,
       };
     },
     async stats(p, days) {
-      check(can(p, "read"), "FORBIDDEN");
+      requireAdmin(p);
       const since = day(now(d) - (bounded(days, 7, 365) - 1) * 86400000);
       const usage = await read<{ day: string; event: string; n: number }>(
         db,

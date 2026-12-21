@@ -96,3 +96,10 @@ export const initialSchema = [
   "CREATE TRIGGER IF NOT EXISTS sp_revision_metadata BEFORE UPDATE OF privacy_state,edited_by,created_at ON sp_memory_revisions\nBEGIN\n SELECT RAISE(ABORT,'immutable revision');\nEND;",
   "CREATE TRIGGER IF NOT EXISTS sp_revision_delete BEFORE DELETE ON sp_memory_revisions\nWHEN EXISTS (SELECT 1 FROM sp_memories WHERE id=OLD.memory_id)\nBEGIN\n SELECT RAISE(ABORT,'use forget to erase revisions');\nEND;",
 ];
+// Generated from migrations/0002_hardening.sql.
+export const hardeningSchema = [
+  "CREATE INDEX IF NOT EXISTS idx_sp_auth_failures_window ON sp_auth_failures(window_start);",
+  "CREATE TRIGGER IF NOT EXISTS sp_tokens_expiry_insert BEFORE INSERT ON sp_tokens\nWHEN NEW.expires_at IS NOT NULL AND typeof(NEW.expires_at) <> 'integer'\nBEGIN\n SELECT RAISE(ABORT,'expires_at must be milliseconds');\nEND;",
+  "CREATE TRIGGER IF NOT EXISTS sp_tokens_expiry_update BEFORE UPDATE OF expires_at ON sp_tokens\nWHEN NEW.expires_at IS NOT NULL AND typeof(NEW.expires_at) <> 'integer'\nBEGIN\n SELECT RAISE(ABORT,'expires_at must be milliseconds');\nEND;",
+  "CREATE TRIGGER IF NOT EXISTS sp_proposal_material_deleted AFTER DELETE ON sp_memories\nWHEN EXISTS (SELECT 1 FROM sp_proposal_sources WHERE memory_id = OLD.id)\nBEGIN\n DELETE FROM sp_proposals WHERE state IN ('proposed','failed_accept')\n  AND id IN (SELECT proposal_id FROM sp_proposal_sources WHERE memory_id = OLD.id);\n UPDATE sp_proposals SET title = '', body = ''\n  WHERE id IN (SELECT proposal_id FROM sp_proposal_sources WHERE memory_id = OLD.id);\nEND;",
+];
