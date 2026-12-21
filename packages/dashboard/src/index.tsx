@@ -13,6 +13,10 @@ import type {
   Health,
   RevisionView,
   AdminApi,
+  SessionView,
+  SessionGetResult,
+  SessionSearchResult,
+  SessionTurnView,
 } from "@natsumeaurlia/spiegel-core";
 type Vertex = GraphView["nodes"][number];
 type Auth = { mode: "setup" | "login" | "recover"; token?: string };
@@ -279,6 +283,7 @@ function Login(
 const pages: Record<string, [string, FunctionComponent<Props>]> = {
   Mirror: ["Knowledge network", Mirror],
   Recall: ["Live recall", Recall],
+  Sessions: ["Agent sessions", Sessions],
   Review: ["Review queue", Review],
   Dreaming: ["Nightly dreaming", Dreaming],
   Skills: ["Skills library", Skills],
@@ -352,6 +357,34 @@ function Workspace(props: {
   );
 }
 const rasters = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+/** Scales an image down to 1024 px on its long edge as WebP, or JPEG where the browser cannot encode WebP. GIFs keep their frames, and any failure keeps the original. */
+async function shrink(f: File): Promise<Blob> {
+  if (f.type === "image/gif") return f;
+  try {
+    const img = await createImageBitmap(f),
+      k = 1024 / Math.max(img.width, img.height);
+    if (k >= 1) return f;
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.width * k);
+    c.height = Math.round(img.height * k);
+    const g = c.getContext("2d")!;
+    g.drawImage(img, 0, 0, c.width, c.height);
+    img.close();
+    const encode = (type: string) =>
+      new Promise<Blob | null>((r) => c.toBlob(r, type, 0.85));
+    let out = await encode("image/webp");
+    // A browser that cannot encode WebP returns PNG. JPEG has no transparency, so it gets a white backdrop.
+    if (out?.type !== "image/webp") {
+      g.globalCompositeOperation = "destination-over";
+      g.fillStyle = "#fff";
+      g.fillRect(0, 0, c.width, c.height);
+      out = await encode("image/jpeg");
+    }
+    return out && rasters.includes(out.type) && out.size < f.size ? out : f;
+  } catch {
+    return f;
+  }
+}
 function Retain({ scope, reload }: Props) {
   const files = useRef<HTMLInputElement>(null);
   return (
@@ -361,23 +394,22 @@ function Retain({ scope, reload }: Props) {
         label="Retain"
         submit={async (v) => {
           const list = [...(files.current?.files ?? [])];
-          if (
-            list.length > 4 ||
-            list.some((f) => !rasters.includes(f.type) || f.size > 5242880)
-          )
-            throw Error(
-              "Attach up to four PNG, JPEG, WebP or GIF images of at most 5 MB",
-            );
+          if (list.length > 4 || list.some((f) => !rasters.includes(f.type)))
+            throw Error("Attach up to four PNG, JPEG, WebP or GIF images");
+          const images = await Promise.all(list.map(shrink));
+          if (images.some((b) => b.size > 5242880))
+            throw Error("Each image must be at most 5 MB after resizing");
           const input = {
             scope: v.scope,
             title: v.title || undefined,
             body: v.body,
           };
-          if (!list.length) await api("retain", input);
+          if (!images.length) await api("retain", input);
           else {
             const form = new FormData();
             form.set("payload", JSON.stringify(input));
-            for (const f of list) form.append("image", f);
+            // A fixed part name keeps local file names on this device.
+            for (const b of images) form.append("image", b, "image");
             await api("retain/media", form);
           }
           reload();
@@ -794,6 +826,211 @@ function Answer({ r }: { r: RecallResult }) {
         </>
       )}
     </>
+  );
+}
+type Ref = { sessionId: string; scope: string };
+type Turnish = Pick<
+  SessionTurnView,
+  "seq" | "role" | "content" | "toolCalls" | "toolName" | "createdAt"
+> & { toolOutput?: string };
+const sessionPath = (s: Ref) => "sessions/" + encodeURIComponent(s.sessionId);
+/** One turn as plain text. A tool turn's content is its output, which stays folded unless it is the match. */
+function Turn({ t, hit }: { t: Turnish; hit?: boolean }) {
+  const output = [t.role === "tool" ? t.content : "", t.toolOutput ?? ""]
+    .filter(Boolean)
+    .join("\n");
+  return (
+    <div>
+      <small>
+        #{t.seq} · {t.role}
+        {t.toolName ? " · " + t.toolName : ""} · {fmt(t.createdAt)}
+        {hit ? " · match" : ""}
+      </small>
+      {t.role !== "tool" && t.content && <p class="body">{t.content}</p>}
+      {t.toolCalls.map((c) => (
+        <pre>
+          {c.name +
+            " " +
+            (typeof c.arguments === "string"
+              ? c.arguments
+              : JSON.stringify(c.arguments ?? {}))}
+        </pre>
+      ))}
+      {output && (
+        <details open={hit}>
+          <summary>Tool output</summary>
+          <pre>{output}</pre>
+        </details>
+      )}
+    </div>
+  );
+}
+function Sessions({ scope, reload }: Props) {
+  const [items, setItems] = useState<SessionView[]>(),
+    [next, setNext] = useState<string | null>(null),
+    [chosen, choose] = useState<Ref>();
+  const more = (cursor?: string) =>
+    run(async () => {
+      const q = new URLSearchParams({ limit: "50" });
+      if (scope) q.set("scope", scope);
+      if (cursor) q.set("cursor", cursor);
+      const r = await api<{ items: SessionView[]; nextCursor: string | null }>(
+        "sessions?" + q,
+      );
+      setItems((old) => [...(cursor ? (old ?? []) : []), ...r.items]);
+      setNext(r.nextCursor);
+    });
+  useEffect(() => more(), []);
+  if (!items) return <Loading />;
+  return (
+    <>
+      <SessionSearch scope={scope} open={choose} />
+      {chosen && (
+        <Trace
+          key={chosen.scope + " " + chosen.sessionId}
+          s={chosen}
+          close={() => choose(undefined)}
+        />
+      )}
+      {items.length ? (
+        items.map((s) => (
+          <article>
+            <small>{s.scope}</small>
+            <h3>
+              <button onClick={() => choose(s)}>{s.sessionId}</button>
+            </h3>
+            {s.title && <p>{s.title}</p>}
+            <div class="tags">
+              <span>{s.documentEnabled ? "Learning" : "Search-only"}</span>
+              <span>{s.chunking}</span>
+              <span>
+                seq {s.lastSeq} · flushed {s.flushedSeq}
+              </span>
+            </div>
+            <div class="row">
+              <small>Last active {fmt(s.lastActivityAt)}</small>
+              <button
+                disabled={!s.documentEnabled || s.flushedSeq >= s.lastSeq}
+                onClick={() =>
+                  run(async () => {
+                    await api(sessionPath(s) + "/flush", { scope: [s.scope] });
+                    reload();
+                  })
+                }
+              >
+                Flush
+              </button>
+            </div>
+          </article>
+        ))
+      ) : (
+        <Empty title="No sessions yet" />
+      )}
+      {next && <button onClick={() => more(next)}>More sessions</button>}
+    </>
+  );
+}
+function Trace({ s, close }: { s: Ref; close: () => void }) {
+  const [turns, setTurns] = useState<SessionTurnView[]>([]),
+    [after, setAfter] = useState<number | null>(null);
+  // The row's own scope goes with every request, so an ID shared by two scopes opens the one chosen.
+  const load = (from: number) =>
+    run(async () => {
+      const q = new URLSearchParams({
+        scope: s.scope,
+        afterSeq: String(from),
+        limit: "200",
+      });
+      const r = await api<SessionGetResult>(sessionPath(s) + "?" + q);
+      setTurns((t) => [...t, ...r.turns]);
+      setAfter(r.nextAfterSeq);
+    });
+  useEffect(() => load(0), []);
+  return (
+    <article>
+      <div class="row">
+        <small>{s.scope} · turn trace</small>
+        <div class="spacer" />
+        <button onClick={close}>Close</button>
+      </div>
+      <h3>{s.sessionId}</h3>
+      {turns.map((t) => (
+        <Turn t={t} />
+      ))}
+      {after !== null && (
+        <button onClick={() => load(after)}>More turns</button>
+      )}
+    </article>
+  );
+}
+function SessionSearch(props: { scope: string; open: (s: Ref) => void }) {
+  const [query, setQuery] = useState(""),
+    [role, setRole] = useState(""),
+    [hits, setHits] = useState<SessionSearchResult["hits"]>();
+  // Searches after a pause in typing and drops an answer that arrives after the next keystroke.
+  useEffect(() => {
+    if (!query.trim()) return setHits(undefined);
+    let live = true;
+    const wait = setTimeout(
+      () =>
+        run(async () => {
+          const r = await api<SessionSearchResult>("sessions/search", {
+            query,
+            role: role || undefined,
+            scope: props.scope ? [props.scope] : undefined,
+            contextTurns: 1,
+          });
+          if (live) setHits(r.hits);
+        }),
+      300,
+    );
+    return () => {
+      live = false;
+      clearTimeout(wait);
+    };
+  }, [query, role]);
+  return (
+    <article>
+      <form role="search" onSubmit={(e) => e.preventDefault()}>
+        <div class="row">
+          <label>
+            Search turns
+            <input
+              type="search"
+              value={query}
+              maxLength={1024}
+              onInput={(e) => setQuery(e.currentTarget.value)}
+            />
+          </label>
+          <label>
+            Role
+            <select
+              value={role}
+              onChange={(e) => setRole(e.currentTarget.value)}
+            >
+              <option value="">any</option>
+              {["user", "assistant", "tool", "system", "developer"].map((r) => (
+                <option>{r}</option>
+              ))}
+            </select>
+          </label>
+        </div>
+      </form>
+      {hits?.length === 0 && <p>No matching turns</p>}
+      {hits?.map((h) => (
+        <details open>
+          <summary>
+            {h.sessionId} · {h.scope} · score {h.score.toFixed(2)}
+          </summary>
+          {[...h.context, h]
+            .sort((a, b) => a.seq - b.seq)
+            .map((t) => (
+              <Turn t={t} hit={t === h} />
+            ))}
+          <button onClick={() => props.open(h)}>Open session</button>
+        </details>
+      ))}
+    </article>
   );
 }
 function Review({ scope, reload }: Props) {

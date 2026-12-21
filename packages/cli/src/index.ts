@@ -15,7 +15,7 @@ const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|reflect|brief|dream|health|sync|deploy [--url URL] [--json]\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+  "spiegel retain|recall|reflect|brief|dream|health|sync|sessions|deploy [--url URL] [--json]\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
 /** The raster type named by the leading bytes, which the server checks again. */
 function rasterType(b: Uint8Array): MediaMimeType | undefined {
   const head = Buffer.from(b.subarray(0, 12)).toString("latin1");
@@ -31,10 +31,10 @@ async function images(paths: string[] = []) {
       if ((await stat(path)).size > 5242880)
         throw Error(path + " is larger than 5 MB");
       const bytes = new Uint8Array(await readFile(path)),
-        mimeType = rasterType(bytes);
-      if (!mimeType)
-        throw Error(path + " is not a PNG, JPEG, WebP or GIF image");
-      return { dataBase64: Buffer.from(bytes).toString("base64"), mimeType };
+        type = rasterType(bytes);
+      if (!type) throw Error(path + " is not a PNG, JPEG, WebP or GIF image");
+      // A Blob, not a File, so the local file name stays on this machine.
+      return new Blob([bytes], { type });
     }),
   );
 }
@@ -80,6 +80,15 @@ export async function main(args: string[]) {
       "max-subqueries": string,
       synthesize: flag,
       "include-profile": flag,
+      "after-seq": string,
+      session: string,
+      role: string,
+      "context-turns": string,
+      id: string,
+      content: string,
+      "turn-end": flag,
+      "search-only": flag,
+      chunking: string,
     },
   });
   if (v.help || !cmd) {
@@ -118,14 +127,16 @@ export async function main(args: string[]) {
   )
     throw Error("Use HTTPS for remote connections");
   async function request(path: string, body?: unknown) {
+    // A form sets its own multipart boundary.
+    const form = body instanceof FormData;
     const r = await fetch(new URL("/api/" + path, url), {
       method: body ? "POST" : "GET",
       redirect: "error",
       headers: {
         Authorization: "Bearer " + token,
-        "Content-Type": "application/json",
+        ...(form ? {} : { "Content-Type": "application/json" }),
       },
-      body: body ? JSON.stringify(body) : undefined,
+      body: form ? body : body ? JSON.stringify(body) : undefined,
     });
     if (!r.ok)
       throw Error(
@@ -147,14 +158,14 @@ export async function main(args: string[]) {
     if (r.state === "held") throw Error("Local privacy hold");
     return r.text;
   };
-  async function retain(i: RetainInput) {
-    if (!i.scope || !(i.body.trim() || i.media?.length))
+  async function retain(i: RetainInput, images: Blob[] = []) {
+    if (!i.scope || !(i.body.trim() || i.media?.length || images.length))
       throw Error("Body and --scope are required");
     // A source reference is an identifier, so only addresses, phone numbers and dictionary words are replaced.
     const ref = i.source && redactSourceRef(i.source.ref, terms);
     if (ref?.state === "held") throw Error("Local privacy hold");
     const source = i.source && { ...i.source, ref: ref!.text };
-    return call(i.media?.length ? "retain/media" : "retain", {
+    const input = {
       ...i,
       body: scrub(i.body),
       title: i.title ? scrub(i.title) : undefined,
@@ -162,31 +173,90 @@ export async function main(args: string[]) {
       tags: i.tags?.map(scrub),
       aliases: i.aliases?.map(scrub),
       source,
-    });
+    };
+    if (!images.length)
+      return call(i.media?.length ? "retain/media" : "retain", input);
+    const form = new FormData();
+    form.set("payload", JSON.stringify(input));
+    for (const image of images) form.append("image", image);
+    return call("retain/media", form);
+  }
+  // A session ID becomes the source reference of what it teaches, so one that names a person never leaves the machine.
+  const session = (id?: string) => {
+    if (!id) throw Error("Give a session ID");
+    if (redactSourceRef("session:" + id, terms).state !== "clean")
+      throw Error("Local privacy hold");
+    return id;
+  };
+  const count = (
+    k: "limit" | "context-turns" | "max-tokens" | "max-subqueries",
+  ) => (v[k] ? Number(v[k]) : undefined);
+  async function sessions([sub, id, ...words]: string[]) {
+    const path = () => "sessions/" + encodeURIComponent(session(id));
+    const query = (q: Record<string, string | undefined>) => {
+      const s = new URLSearchParams(
+        Object.entries(q).filter((e): e is [string, string] => !!e[1]),
+      ).toString();
+      return s ? "?" + s : "";
+    };
+    switch (sub) {
+      case "list":
+        return call("sessions" + query({ scope: v.scope, limit: v.limit }));
+      case "get":
+        return call(
+          path() +
+            query({ scope: v.scope, afterSeq: v["after-seq"], limit: v.limit }),
+        );
+      case "search":
+        return call("sessions/search", {
+          query: scrub([id, ...words].join(" ")),
+          scope,
+          sessionId: v.session && session(v.session),
+          role: v.role,
+          limit: count("limit"),
+          contextTurns: count("context-turns"),
+        });
+      case "append":
+        if (!v.scope || !v.role || !v.id || v.content === undefined)
+          throw Error("--scope, --role, --id and --content are required");
+        return call(path() + "/append", {
+          scope: v.scope,
+          messages: [{ id: v.id, role: v.role, content: scrub(v.content) }],
+          turnEnd: v["turn-end"],
+          session: { document: !v["search-only"], chunking: v.chunking },
+        });
+      case "flush":
+        return call(path() + "/flush", { scope });
+    }
+    throw Error(usage);
   }
   switch (cmd) {
     case "retain": {
       // Images are read and checked before the body, so a bad file fails before stdin is consumed.
-      const media = await images(v.image);
+      const attached = await images(v.image);
       const body =
         rest[0] && rest[0] !== "-"
           ? await readFile(rest[0], "utf8")
           : await Bun.stdin.text();
       return show(
-        await retain({
-          scope: v.scope ?? "",
-          body,
-          media: media.length ? media : undefined,
-          kind: v.kind as RetainInput["kind"],
-          canonicalName: v.name,
-          tags: v.tag,
-          aliases: v.alias,
-          occurred: v.occurred ? { start: v.occurred } : undefined,
-          source: v["source-ref"] ? { ref: v["source-ref"] } : undefined,
-          chunk: "auto",
-        }),
+        await retain(
+          {
+            scope: v.scope ?? "",
+            body,
+            kind: v.kind as RetainInput["kind"],
+            canonicalName: v.name,
+            tags: v.tag,
+            aliases: v.alias,
+            occurred: v.occurred ? { start: v.occurred } : undefined,
+            source: v["source-ref"] ? { ref: v["source-ref"] } : undefined,
+            chunk: "auto",
+          },
+          attached,
+        ),
       );
     }
+    case "sessions":
+      return show(await sessions(rest));
     case "recall":
       return show(
         await call("recall", {
@@ -206,9 +276,7 @@ export async function main(args: string[]) {
           explain: v.explain,
         }),
       );
-    case "reflect": {
-      const count = (k: "max-tokens" | "max-subqueries" | "limit") =>
-        v[k] ? Number(v[k]) : undefined;
+    case "reflect":
       return show(
         await call("reflect", {
           query: scrub(rest.join(" ")),
@@ -223,7 +291,6 @@ export async function main(args: string[]) {
           explain: v.explain,
         }),
       );
-    }
     case "brief": {
       const r = await call<{ text: string }>("brief", {
         scope,
