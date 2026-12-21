@@ -500,6 +500,52 @@ test("confirm keeps margin candidates at near or above absent dense leg (V2-1)",
   expect(detail?.rule).toBe("R4");
   expect(detail?.ln_e).toBeGreaterThan(-6);
   expect(detail?.ln_e).toBeLessThanOrEqual(-1.5);
+
+  // A-N1: When dense returns hits for a different memory, margin candidates below accept are dropped.
+  const other = (
+    await db2.all<{ id: number }>(
+      "SELECT id FROM sp_memories WHERE body LIKE 'Unrelated shelf note 0%' LIMIT 1",
+    )
+  )[0].id;
+  await db2.run("UPDATE sp_memories SET vector_id='vec-other' WHERE id=?", [
+    other,
+  ]);
+  await db2.run("UPDATE sp_settings SET vector_enabled=1");
+  const api3 = createSpiegel({
+    db: db2,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db2),
+    embedder: {
+      model: "@cf/google/embeddinggemma-2",
+      dims: 768,
+      async embed(texts) {
+        return texts.map(() => new Float32Array(768));
+      },
+    },
+    vectors: {
+      async query() {
+        return [{ id: "vec-other", score: 0.91 }];
+      },
+      async upsert() {},
+      async delete() {},
+    },
+    reranker: {
+      model: "@cf/baai/bge-reranker-base",
+      scale: "logit",
+      async rank(_q, texts) {
+        return texts.map(() => 0.35);
+      },
+    },
+  });
+  const dropped = await api3.recall(owner, {
+    scope: ["space"],
+    query: "quarry lantern brass",
+    rerank: "on",
+    explain: true,
+  });
+  expect(dropped.degraded.dense).toBe(false);
+  expect(dropped.degraded.rerank).toBe(false);
+  expect(dropped.memories.some((m) => m.id === target)).toBe(false);
 });
 
 test("R1 tie-break scopes to narrow_any and re-evaluates demoted candidates via non-tag rules (V2-3)", async () => {
