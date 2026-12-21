@@ -258,3 +258,121 @@ test("delimited numbers with a single leading digit are held", () => {
   ])
     expect([text, state(text)]).toEqual([text, "clean"]);
 });
+
+test("Stage L secrets cover 24 of 26 credential shapes while leaving documented gaps unchanged", () => {
+  const mustRedact: [string, string][] = [
+    ['{"password": "synth-pw-value"}', "synth-pw-value"],
+    ["{'api_key': 'synth-ak-value'}", "synth-ak-value"],
+    ['{"client_secret": "synth-cs-value"}', "synth-cs-value"],
+    ['{"access_token": "synth-at-value"}', "synth-at-value"],
+    ['{"passwd": "synth-pd-value"}', "synth-pd-value"],
+    ['{"pwd": "synth-pwd-val"}', "synth-pwd-val"],
+    [
+      "Authorization: Bearer AbCdEfGhIjKlMnOpQrSt1234",
+      "AbCdEfGhIjKlMnOpQrSt1234",
+    ],
+    [
+      "Authorization: Basic dXNlcjpzZWNyZXQtdmFsMQ==",
+      "dXNlcjpzZWNyZXQtdmFsMQ==",
+    ],
+    ["postgres://admin:synthDbPass@db.internal:5432/app", "synthDbPass"],
+    ["https://svc:synthUrlPw@example.invalid/api", "synthUrlPw"],
+    ["curl -u alice:synthCurlPw https://example.invalid", "synthCurlPw"],
+    ["curl --user=bob:synthCurlEq https://example.invalid", "synthCurlEq"],
+    ["Cookie: session_id=synthCookieVal123", "synthCookieVal123"],
+    ["Set-Cookie: sid=synthSetCookieVal456; HttpOnly", "synthSetCookieVal456"],
+    ["glpat-1234567890abcdef1234", "glpat-"],
+    ["whsec_1234567890abcdef1234", "whsec_"],
+    ["npm_1234567890abcdef1234", "npm_"],
+    ["hf_1234567890abcdef1234", "hf_"],
+    ["dop_v1_1234567890abcdef1234", "dop_v1_"],
+    ["shpat_1234567890abcdef1234", "shpat_"],
+    ["xapp-1234567890abcdef1234", "xapp-"],
+    ["sk_live_1234567890abcdef1234", "sk_live_"],
+    ["SG.1234567890abcdef1234", "SG."],
+    ["パスワードは z9X8c7V6 です", "z9X8c7V6"],
+  ];
+  expect(mustRedact.length).toBe(24);
+  for (const [input, secret] of mustRedact) {
+    const r = redactText(input);
+    expect(r.text).not.toContain(secret);
+    expect(r.state).not.toBe("clean");
+    if (input.startsWith("https://"))
+      expect(r.text).toBe("https://example.invalid/api");
+    else expect(r.text).toContain("[秘密値]");
+  }
+  const knownGaps = ["a".repeat(40), "key=" + "AbCdEfGhIjKlMnOpQrStUvWxY"];
+  for (const gap of knownGaps) {
+    expect(redactText(gap).state).toBe("clean");
+  }
+});
+
+test("home directory usernames become [ユーザー] while shared names and relative paths stay intact", () => {
+  const cases: [string, string][] = [
+    ["/Users/alice/work", "/Users/[ユーザー]/work"],
+    ["/home/bob/notes", "/home/[ユーザー]/notes"],
+    ["file:///Users/alice/a.md", "file:///Users/[ユーザー]/a.md"],
+    ["/private/Users/alice/tmp", "/private/Users/[ユーザー]/tmp"],
+    [
+      "/System/Volumes/Data/Users/alice/x",
+      "/System/Volumes/Data/Users/[ユーザー]/x",
+    ],
+    ["/host_mnt/Users/alice/repo", "/host_mnt/Users/[ユーザー]/repo"],
+    ["/mnt/c/Users/alice/src", "/mnt/c/Users/[ユーザー]/src"],
+    ["C:\\Users\\alice\\docs", "C:\\Users\\[ユーザー]\\docs"],
+    ["C:\\\\Users\\\\alice\\\\docs", "C:\\\\Users\\\\[ユーザー]\\\\docs"],
+    ["C:/Users/alice/docs", "C:/Users/[ユーザー]/docs"],
+    ["%2FUsers%2Falice%2Ffile", "%2FUsers%2F[ユーザー]%2Ffile"],
+    ["-Users-alice-proj", "-Users-[ユーザー]-proj"],
+    [
+      "/Users/taro.yamada and -Users-taro-yamada-repo",
+      "/Users/[ユーザー] and -Users-[ユーザー]-repo",
+    ],
+    ["/home/runner/work", "/home/runner/work"],
+    ["/home/ubuntu/app", "/home/ubuntu/app"],
+    ["/home/node/dist", "/home/node/dist"],
+    ["/home/root/bin", "/home/root/bin"],
+    ["/Users/shared/assets", "/Users/shared/assets"],
+    ["docs/home/index.md", "docs/home/index.md"],
+  ];
+  expect(cases.length).toBe(19);
+  for (const [input, expected] of cases) {
+    expect(redactText(input).text).toBe(expected);
+  }
+  expect(redactSourceRef("/Users/alice/notes.md")).toMatchObject({
+    text: "/Users/[ユーザー]/notes.md",
+    state: "redacted",
+  });
+  expect(redactSourceRef("session:-Users-alice-proj")).toMatchObject({
+    text: "session:-Users-[ユーザー]-proj",
+    state: "redacted",
+  });
+});
+
+test("technical and common kanji compounds ending in 様 stay clean while names redact", () => {
+  for (const word of [
+    "API仕様",
+    "同様",
+    "多様",
+    "模様",
+    "異様",
+    "有様",
+    "王様",
+  ])
+    expect(redactText(word)).toMatchObject({ text: word, state: "clean" });
+  expect(redactText("田中様に連絡")).toMatchObject({
+    text: "[人名]様に連絡",
+    state: "redacted",
+  });
+  expect(redactText("山田さんへ")).toMatchObject({
+    text: "[人名]さんへ",
+    state: "redacted",
+  });
+  // Stage A is intentionally deferred: unremoved numbers remain held in W0-9.
+  for (const num of ["12345678", "order 12345678"]) {
+    expect(redactText(num)).toMatchObject({
+      state: "held",
+      reasons: ["unremoved_number"],
+    });
+  }
+});

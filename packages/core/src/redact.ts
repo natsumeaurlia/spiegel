@@ -91,7 +91,83 @@ const PHONE: Rule = [
   phone,
 ];
 
+const HOME_KEEP =
+  /^(?:shared|public|default|runner|runneradmin|ubuntu|ec2-user|node|vscode|codespace|app|root|user|username|name|you|me)$/i;
+const HOME_NAME = String.raw`([^\s/\\"'\x60:;,<>|()\[\]{}*?$%]{1,64})`;
+const HOME_PATTERNS: readonly RegExp[] = [
+  new RegExp(
+    String.raw`(?<![\w.\/-])((?:file:\/\/|\/System\/Volumes\/Data|\/private|\/host_mnt|\/mnt\/[a-z])?\/(?:Users|home)\/)` +
+      HOME_NAME,
+    "g",
+  ),
+  new RegExp(
+    String.raw`(\b[A-Za-z]:(?:\\{1,4}|\/)Users(?:\\{1,4}|\/))` + HOME_NAME,
+    "gi",
+  ),
+  /(%2F(?:Users|home)%2F)([^%\s"'/]{1,64})/gi,
+];
+/** Account names in home paths across Unix, macOS, WSL, Windows, URIs and URL-encoded strings. */
+function homeRules(homes: Set<string>): Rule[] {
+  const replace: Rule[2] = (match, before, name) => {
+    if (HOME_KEEP.test(name) || name.startsWith("[")) return match;
+    homes.add(name);
+    return before + "[ユーザー]";
+  };
+  return HOME_PATTERNS.map((pattern) => ["home_user", pattern, replace]);
+}
+function folderName(
+  text: string,
+  homes: Set<string>,
+  found: Record<string, number>,
+) {
+  const known = [...homes]
+    .map((x) => x.replace(/[^A-Za-z0-9]/g, "-"))
+    .filter((x) => x.length > 2)
+    .sort((a, b) => b.length - a.length)
+    .map(escapeRegExp);
+  return text.replace(
+    new RegExp(
+      String.raw`((?<!\w)-(?:Users|home)-)(` +
+        [...known, "[A-Za-z0-9_.]{1,64}"].join("|") +
+        ")",
+      "g",
+    ),
+    (m, before: string, name: string) => {
+      if (HOME_KEEP.test(name)) return m;
+      found.home_user = (found.home_user ?? 0) + 1;
+      return before + "[ユーザー]";
+    },
+  );
+}
+const secretLabel: Rule[2] = (_m, label: string) => `${label}${SECRET}`;
 const RULES: readonly Rule[] = [
+  [
+    "secret",
+    /(["'][\w-]{0,40}(?:api[_-]?key|secret|token|password|passwd|pwd|access[_-]?key)["']\s{0,3}:\s{0,3}["'])([^"'\n]{6,})(?=["'])/gi,
+    secretLabel,
+  ],
+  ["secret", /\b((?:Bearer|Basic)\s+)([A-Za-z0-9._~+/=-]{16,})/g, secretLabel],
+  [
+    "secret",
+    /(\b[a-z][a-z0-9+.-]{1,20}:\/\/[^\s:@/]{0,64}:)([^\s@/]{3,128})(?=@)/gi,
+    secretLabel,
+  ],
+  [
+    "secret",
+    /(\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ =]?["']?[^\s:"']{1,64}:)([^\s"']{3,})/g,
+    secretLabel,
+  ],
+  ["secret", /(\b(?:Set-)?Cookie\s{0,3}:\s{0,3})([^\n]{8,})/gi, secretLabel],
+  [
+    "secret",
+    /\b(?:glpat-|whsec_|npm_|hf_|dop_v1_|shpat_|xapp-|[sr]k_live_|SG\.)[\w.-]{16,}/g,
+    () => SECRET,
+  ],
+  [
+    "secret",
+    /((?:パスワード|パスコード|暗証番号|合言葉)\s{0,3}(?:は|が)\s{0,3})([!-~]{4,})/g,
+    secretLabel,
+  ],
   [
     "secret",
     /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
@@ -160,7 +236,10 @@ const RULES: readonly Rule[] = [
     "person",
     /([一-龥々ァ-ヶーA-Za-z]{1,8})(様(?![式子相々])|さま|さん|氏(?!名)|殿|くん|ちゃん)/g,
     (m, name: string, honorific: string) =>
-      HONORIFIC_STOP.test(name) ? m : `[人名]${honorific}`,
+      HONORIFIC_STOP.test(name) ||
+      (honorific === "様" && /[仕同多模異有王]$/.test(name))
+        ? m
+        : `[人名]${honorific}`,
   ],
   [
     "secret",
@@ -386,9 +465,14 @@ function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
   const found: Record<string, number> = {};
   const input =
     text.length > PRIVACY_MAX_INPUT ? text.slice(0, PRIVACY_MAX_INPUT) : text;
-  let out = run(
-    fold(input),
-    [...RULES, ...(terms ? termRules(terms) : [])],
+  const homes = new Set<string>();
+  let out = folderName(
+    run(
+      fold(input),
+      [...homeRules(homes), ...RULES, ...(terms ? termRules(terms) : [])],
+      found,
+    ),
+    homes,
     found,
   );
   const reasons: string[] = [];
@@ -460,14 +544,20 @@ export function redactSourceRef(
 ): PrivacyResult {
   try {
     const found: Record<string, number> = {};
-    const out = run(
-      fold(ref),
-      [
-        EMAIL,
-        REF_PHONE,
-        PHONE_GROUPS,
-        ...termRules({ members: terms?.names, private: terms?.privateTerms }),
-      ],
+    const homes = new Set<string>();
+    const out = folderName(
+      run(
+        fold(ref),
+        [
+          ...homeRules(homes),
+          EMAIL,
+          REF_PHONE,
+          PHONE_GROUPS,
+          ...termRules({ members: terms?.names, private: terms?.privateTerms }),
+        ],
+        found,
+      ),
+      homes,
       found,
     );
     const state = Object.keys(found).length ? "redacted" : "clean";

@@ -278,9 +278,12 @@ export async function recall(
     });
     return out;
   }
-  if (question.state === "held") {
+  // A held question still searches D1. Only the models and the external copy never see it.
+  const outside = question.state !== "held";
+  if (!outside) {
     out.degraded.privacy_hold = true;
-    return finish("privacy_hold");
+    // Without the dictionary nothing can be checked, so nothing is searched either.
+    if (!q.trim()) return finish("privacy_hold");
   }
   if (!q.trim()) return finish("no_candidates");
   const plan = tagPlan(
@@ -454,11 +457,12 @@ export async function recall(
   }
   const dense = !!(
       s.vector_enabled &&
+      outside &&
       d.embedder &&
       d.vectors &&
       vectored.size
     ),
-    agent = !!(s.agent_memory_enabled && d.agentMemory);
+    agent = !!(outside && s.agent_memory_enabled && d.agentMemory);
   // The dense leg waits for the lexical legs, which may already hold an unambiguous answer.
   const lazy =
     dense &&
@@ -500,6 +504,7 @@ export async function recall(
   }
   const mode = req.rerank ?? s.rerank_mode,
     rerank = !!(
+      outside &&
       d.reranker &&
       mode !== "off" &&
       time >= (s.rerank_paused_until ?? 0)

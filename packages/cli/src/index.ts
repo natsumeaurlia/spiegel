@@ -1,10 +1,11 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
 import { stat, readFile, open } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import {
   defaultPrivacy,
+  redactText,
   redactSourceRef,
   type RetainInput,
   type Health,
@@ -165,12 +166,42 @@ export async function main(args: string[]) {
     (await request(path, body)).json() as Promise<T>;
   const scope = v.scope ? [v.scope] : undefined;
   const privacy = defaultPrivacy(),
-    terms = await privacy.terms();
-  // Questions are checked too, so a number typed into recall never leaves the machine.
+    baseTerms = await privacy.terms();
+  const osKeep =
+    /^(?:shared|public|default|runner|runneradmin|ubuntu|ec2-user|node|vscode|codespace|app|root|user|username|name|you|me)$/i;
+  let osUser = "";
+  try {
+    osUser = userInfo().username.trim();
+  } catch {
+    osUser = "";
+  }
+  const terms =
+    osUser.length >= 2 && !osKeep.test(osUser)
+      ? { ...baseTerms, names: [...baseTerms.names, osUser] }
+      : baseTerms;
   const scrub = (x: string) => {
     const r = privacy.redact(x, terms);
     if (r.state === "held") throw Error("Local privacy hold");
     return r.text;
+  };
+  // Held questions carrying only sensitive categories may search D1 without external models.
+  const scrubQuery = (x: string) => {
+    const r = redactText(x, {
+      members: terms.names,
+      private: terms.privateTerms,
+    });
+    if (r.state !== "held") return r.text;
+    if (
+      r.reasons.length > 0 &&
+      r.reasons.every((k) => k === "sensitive_category") &&
+      r.text.trim()
+    ) {
+      console.error(
+        "Warning: privacy_hold (sensitive_category) - searching D1 without external models.",
+      );
+      return r.text;
+    }
+    throw Error("Local privacy hold");
   };
   function cleanRow(i: RetainInput): RetainInput {
     if (!i.scope || !(i.body.trim() || i.media?.length))
@@ -243,7 +274,7 @@ export async function main(args: string[]) {
         const text = [id, ...words].filter(Boolean).join(" ").trim();
         if (!text) throw Error("Give a search query");
         return call("sessions/search", {
-          query: scrub(text),
+          query: scrubQuery(text),
           scope,
           sessionId: v.session !== undefined ? session(v.session) : undefined,
           role: v.role,
@@ -295,7 +326,7 @@ export async function main(args: string[]) {
     case "recall":
       return show(
         await call("recall", {
-          query: scrub(rest.join(" ")),
+          query: scrubQuery(rest.join(" ")),
           scope,
           limit: v.limit ? Number(v.limit) : undefined,
           filter: v.filter ? JSON.parse(v.filter) : undefined,
@@ -314,7 +345,7 @@ export async function main(args: string[]) {
     case "reflect":
       return show(
         await call("reflect", {
-          query: scrub(rest.join(" ")),
+          query: scrubQuery(rest.join(" ")),
           scope,
           limit: count("limit"),
           maxTokens: count("max-tokens"),
@@ -329,7 +360,7 @@ export async function main(args: string[]) {
     case "brief": {
       const r = await call<{ text: string }>("brief", {
         scope,
-        topic: v.topic ? scrub(v.topic) : undefined,
+        topic: v.topic ? scrubQuery(v.topic) : undefined,
         tokens: v.tokens ? Number(v.tokens) : undefined,
       });
       return v.json ? show(r) : console.log(r.text);

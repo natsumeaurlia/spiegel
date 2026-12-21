@@ -36,7 +36,7 @@ export {
   logit,
 } from "./settings";
 export { parseTimeIntent } from "./time";
-export { redactSourceRef } from "./redact";
+export { redactText, redactSourceRef } from "./redact";
 export { fuzzyMatch, fuzzyExplain } from "./tags";
 export {
   normTag,

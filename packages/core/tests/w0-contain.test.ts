@@ -1051,3 +1051,115 @@ test("long session fields truncate safely after scrubbing head and tail separate
   for (const s of [secretHead, secretEdge, secretTail])
     expect(allText).not.toContain(s);
 });
+
+test("a held question searches D1 and reaches no model", async () => {
+  const f = await boot();
+  await save(
+    f,
+    owner,
+    "The account change form is on the wiki under Billing",
+    "fact",
+  );
+  for (const x of ["The amber beacon runs hourly", "Lint runs before merge"])
+    await save(f, owner, x, "fact");
+  await f.api.admin.updateSettings(owner, {
+    enabled: true,
+    ai_enabled: true,
+    vector_enabled: true,
+    consent_at: Date.now(),
+    rerank_mode: "on",
+  } as any);
+  const sent: string[] = [];
+  Object.assign(f.deps, {
+    embedder: {
+      model: "m",
+      dims: 2,
+      embed: async (x: string[]) => (sent.push(...x), x.map(() => [1, 0])),
+    },
+    vectors: { query: async () => [] },
+    reranker: {
+      model: "m",
+      rank: async (q: string, x: string[]) => (sent.push(q), x.map(() => 1)),
+    },
+  });
+  const r = await f.api.recall(owner, {
+    query: "account change form 給与明細",
+    fill: true,
+  });
+  expect(r.degraded.privacy_hold).toBe(true);
+  expect([...r.memories, ...(r.context ?? [])].length).toBe(1);
+  expect(sent).toEqual([]);
+});
+
+test("a held question in reflect makes zero model or external calls", async () => {
+  const f = await boot();
+  await save(f, owner, "Payroll portal opens via SSO under Finance", "fact");
+  await f.api.admin.updateSettings(owner, {
+    enabled: true,
+    ai_enabled: true,
+    vector_enabled: true,
+    agent_memory_enabled: true,
+    consent_at: Date.now(),
+    rerank_mode: "on",
+  } as any);
+  let calls = 0;
+  Object.assign(f.deps, {
+    generator: {
+      model: "g",
+      json: async () => (calls++, {}),
+    },
+    embedder: {
+      model: "e",
+      dims: 2,
+      embed: async () => (calls++, []),
+    },
+    reranker: {
+      model: "r",
+      rank: async () => (calls++, []),
+    },
+    vectors: {
+      query: async () => (calls++, []),
+    },
+    agentMemory: {
+      search: async () => (calls++, []),
+    },
+  });
+  const r = await f.api.reflect(owner, {
+    query: "payroll portal 給与明細",
+    synthesize: true,
+  });
+  expect(calls).toBe(0);
+  expect(r.degraded.privacy_hold).toBe(true);
+});
+
+test("held queries never appear in logs, usage, budget or audit tables", async () => {
+  const f = await boot();
+  await save(f, owner, "Filing handbook entry for payroll queries", "fact");
+  const sentinel = "QH_SENTINEL_7731";
+  const queryText = `${sentinel} 給与明細`;
+  const captured: string[] = [];
+  const origLog = console.log;
+  const origErr = console.error;
+  console.log = (...a: unknown[]) => {
+    captured.push(a.map(String).join(" "));
+  };
+  console.error = (...a: unknown[]) => {
+    captured.push(a.map(String).join(" "));
+  };
+  try {
+    await f.api.recall(owner, { query: queryText, fill: true });
+    await f.api.reflect(owner, { query: queryText, synthesize: true });
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+  }
+  const tables = JSON.stringify([
+    captured,
+    f.raw.query("SELECT * FROM sp_audit_log").all(),
+    f.raw.query("SELECT * FROM sp_usage").all(),
+    f.raw.query("SELECT * FROM sp_budget").all(),
+    f.raw.query("SELECT * FROM sp_leg_stats").all(),
+  ]);
+  expect(tables).not.toContain(sentinel);
+  expect(tables).not.toContain("給与明細");
+});
