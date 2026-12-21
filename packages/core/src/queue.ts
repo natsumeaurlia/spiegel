@@ -1,10 +1,11 @@
 import type { SpiegelDeps, JobsApi, Settings, Statement } from "./types";
 import { sql, stmt, raw, read, write, day, bounded, check } from "./driver";
-import { columns, type Row, safeTerms } from "./policy";
+import { columns, type Row, safeTerms, scrub } from "./policy";
 import { now, indexStatements } from "./store";
 import { settings, reserve, timed } from "./settings";
 import { extractLabels } from "./text";
 import { settleAccepting, nightly } from "./dreaming";
+import { extractAtomicFacts } from "./extract";
 type Target = "vector" | "blob" | "agent_memory";
 type Pending = {
   id: number;
@@ -116,22 +117,66 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
         8000,
       ),
     );
-  if (d.embedder && d.vectors && s.ai_enabled && s.vector_enabled)
+  if (d.embedder && d.vectors && s.ai_enabled && s.vector_enabled) {
+    let sent: Float32Array | undefined;
     await send("vector", "vector_id", id, async () => {
       check(await reserve(d.db, s, now(d), false, body.length), "BUDGET");
+      const h = m.context_header
+        ? scrub(d.privacy, await safeTerms(d.privacy), m.context_header)
+        : null;
       const [values] = await timed(
-        d.embedder!.embed([target.body], "document", {
-          titles: [target.title],
-        }),
+        d.embedder!.embed(
+          [
+            h && h.state !== "held" && h.text.trim()
+              ? h.text.trim() + "\n" + target.body
+              : target.body,
+          ],
+          "document",
+          { titles: [target.title] },
+        ),
         8000,
       );
       await timed(d.vectors!.upsert([{ id, values, partition: part }]), 6000);
+      sent = values;
     });
+    if (sent && s.config.knn?.enabled !== false)
+      await link(d, m, id, part, sent, s).catch(() => {});
+  }
   if (d.agentMemory && s.agent_memory_enabled)
     await send("agent_memory", "external_memory_id", id, async () => {
       check(await reserve(d.db, s, now(d), false, body.length), "BUDGET");
       await timed(d.agentMemory!.put(id, body, part), 8000);
     });
+}
+/**
+ * Links a fresh vector to its close neighbours in the same scope. Edges run from the lower id and pin both versions,
+ * so an edit drops the old pair and the next sync writes it again.
+ */
+async function link(
+  d: SpiegelDeps,
+  m: Row,
+  id: string,
+  partition: string,
+  values: Float32Array,
+  s: Settings,
+) {
+  const k = bounded(s.config.knn?.topK, 6, 12),
+    min = s.config.knn?.minScore ?? 0.78;
+  const hits = (
+    await timed(d.vectors!.query(values, { partition, topK: k + 1 }), 6000)
+  )
+    .filter((x) => x.score >= min && x.id !== id)
+    .slice(0, k);
+  await d.db.batch([
+    stmt(
+      "knn.stale",
+      sql`DELETE FROM sp_edges WHERE origin='semantic_knn' AND relation='related' AND ((src_id=${m.id} AND src_version<>${m.version}) OR (dst_id=${m.id} AND dst_version<>${m.version}))`,
+    ),
+    stmt(
+      "knn.link",
+      sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,origin,state,confidence,note) SELECT min(n.id,o.id),max(n.id,o.id),iif(n.id<o.id,n.version,o.version),iif(n.id<o.id,o.version,n.version),'related','semantic_knn','accepted',j.value->>'score','knn' FROM json_each(${JSON.stringify(hits)}) j CROSS JOIN sp_memories o ON o.vector_id=j.value->>'id' CROSS JOIN sp_memories n ON n.id=${m.id} WHERE n.version=${m.version} AND n.status='approved' AND n.privacy_state IN ('clean','redacted') AND o.id<>n.id AND o.scope_key=n.scope_key AND o.is_internal=n.is_internal AND o.status='approved' AND o.privacy_state IN ('clean','redacted') AND o.origin NOT IN ('digest','dream')`,
+    ),
+  ]);
 }
 export async function lease<T>(
   d: SpiegelDeps,
@@ -210,6 +255,8 @@ export function jobs(d: SpiegelDeps): JobsApi {
         cards: 0,
         digests: 0,
         edges: 0,
+        profiles: 0,
+        timelines: 0,
       });
     },
     async queue(opts = {}) {
@@ -289,8 +336,16 @@ export function jobs(d: SpiegelDeps): JobsApi {
                 )
               )[0];
               if (m && !m.owner_suspended) {
-                if (x.task === "ingest") await reindex(d, m, s);
-                await syncCopies(d, m, s);
+                // A spent budget or an unavailable model is retried later instead of dropping the extraction.
+                if (x.task === "extract_facts")
+                  check(
+                    !(await extractAtomicFacts(d, m, s)).degraded,
+                    "DEGRADED",
+                  );
+                else {
+                  if (x.task === "ingest") await reindex(d, m, s);
+                  await syncCopies(d, m, s);
+                }
               }
               await write(
                 db,
