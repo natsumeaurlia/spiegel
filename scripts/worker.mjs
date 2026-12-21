@@ -1,4 +1,4 @@
-import { Miniflare } from "miniflare";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { appendFileSync, readFileSync, existsSync } from "node:fs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -19,24 +19,26 @@ if (!serve && process.env.SQL_CAPTURE) {
     target +
     '.fetch=(r,e,c)=>new URL(r.url).pathname==="/__registry"?Response.json([...registry]):originalFetch(r,e,c)';
 }
-const mf = new Miniflare({
-  modules: true,
-  script,
-  compatibilityDate: "2026-03-27",
-  d1Databases: ["DB"],
-  bindings: { SETUP_TOKEN: secret },
-  ...(serve
-    ? {
-        port: 8796,
-        host: "127.0.0.1",
-        assets: {
-          binding: "ASSETS",
-          directory: "packages/dashboard/dist",
-          routerConfig: { has_user_worker: true, is_auspicious: true },
-        },
-      }
-    : {}),
-});
+const mf = new Miniflare(
+  convertV4MiniflareOptions({
+    modules: true,
+    script,
+    compatibilityDate: "2026-03-27",
+    d1Databases: ["DB"],
+    bindings: { SETUP_TOKEN: secret },
+    ...(serve
+      ? {
+          port: 8796,
+          host: "127.0.0.1",
+          assets: {
+            binding: "ASSETS",
+            directory: "packages/dashboard/dist",
+            routerConfig: { has_user_worker: true, is_auspicious: true },
+          },
+        }
+      : {}),
+  }),
+);
 if (serve) {
   console.log((await mf.ready).origin);
 } else

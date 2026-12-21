@@ -1,15 +1,17 @@
-import { Miniflare } from "miniflare";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { initialSchema } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
-const mf = new Miniflare({
-  modules: true,
-  script: "export default {fetch(){return new Response()}}",
-  d1Databases: ["DB"],
-  compatibilityDate: "2026-03-27",
-});
+const mf = new Miniflare(
+  convertV4MiniflareOptions({
+    modules: true,
+    script: "export default {fetch(){return new Response()}}",
+    d1Databases: ["DB"],
+    compatibilityDate: "2026-03-27",
+  }),
+);
 try {
   const db = d1(await mf.getD1Database("DB"));
   await ensureSchema(db);
