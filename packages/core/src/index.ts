@@ -42,7 +42,14 @@ export {
   excerptWindows,
   enoughShare,
   fuse,
+  interleaveTop,
 } from "./recall/ranking";
+export { imprintLeg, imprintScores } from "./recall/imprint";
 export { detectInstructionInjection } from "./poisoning";
 export { salienceScore } from "./decisions";
-export { splitSession, balancedPool, frameTurn } from "./sessions";
+export {
+  splitSession,
+  balancedPool,
+  frameTurn,
+  extractContextHeader,
+} from "./sessions";

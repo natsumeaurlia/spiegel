@@ -54,7 +54,7 @@ import {
   queryTerms,
 } from "./text";
 import { detectInstructionInjection } from "./poisoning";
-import { splitSession } from "./sessions";
+import { splitSession, chunkHeaders, extractContextHeader } from "./sessions";
 import { parseTimeIntent } from "./time";
 import { redactSourceRef } from "./redact";
 export const now = (d: SpiegelDeps) => (d.clock ?? Date.now)();
@@ -184,6 +184,29 @@ function prepare(
   );
   return { fields, tags, injection, state } as const;
 }
+/** A header is shown and indexed with its memory, so it passes the same privacy and injection checks. */
+function headerOf(
+  d: SpiegelDeps,
+  terms: PrivacyTerms | null,
+  header: string | null | undefined,
+) {
+  const r = header?.trim()
+    ? scrub(d.privacy, terms, header.trim().slice(0, 320))
+    : null;
+  return r && r.state !== "held" && !detectInstructionInjection(r.text)
+    ? r.text.trim() || null
+    : null;
+}
+const storeHeader = (where: SqlFragment, header: string | null) =>
+  header
+    ? put(
+        "context.store",
+        sql`INSERT OR REPLACE INTO sp_memory_context(memory_id,context_header) SELECT m.id,${header} FROM sp_memories m WHERE ${where}`,
+      )
+    : put(
+        "context.clear",
+        sql`DELETE FROM sp_memory_context WHERE memory_id IN (SELECT m.id FROM sp_memories m WHERE ${where})`,
+      );
 export function indexStatements(
   d: SpiegelDeps,
   terms: PrivacyTerms | null,
@@ -191,7 +214,7 @@ export function indexStatements(
   m: Pick<
     MemoryView,
     "body" | "title" | "lang" | "kind" | "canonical_name" | "lifecycle"
-  > & { aliases: string },
+  > & { aliases: string; context_header?: string | null },
   tags: string[],
   labels: RetainInput["labels"] = [],
   llm: string[] = [],
@@ -199,6 +222,16 @@ export function indexStatements(
   const text = m.title + "\n" + m.body,
     given = namesOf(text),
     safe = (n: string) => !!n && scrub(d.privacy, terms, n).state === "clean";
+  // Only header parts the memory's own text lacks; dates are indexed as times, not words.
+  const extra = (headerOf(d, terms, m.context_header) ?? "")
+    .split(" | ")
+    .filter(
+      (s) =>
+        s &&
+        !/^\d{4}-\d{2}-\d{2}$/.test(s) &&
+        !text.toLowerCase().includes(s.toLowerCase()),
+    )
+    .join("\n");
   const canonical = [m.canonical_name || given.canonical].filter(safe),
     aliases = unique([...JSON.parse(m.aliases), ...given.aliases]).filter(safe);
   const names = identifiers(text).filter(safe);
@@ -209,9 +242,11 @@ export function indexStatements(
     ...aliases,
     ...aliases,
     ...names,
+    ...identifiers(extra).filter(safe),
   ]);
   const ident = identTokensList.join(" ");
-  const body = bodyTokens(text, m.lang ?? undefined);
+  const own = bodyTokens(text, m.lang ?? undefined),
+    body = extra ? [...bodyTokens(extra, m.lang ?? undefined), ...own] : own;
   const tokenCount = identTokensList.length + body.length;
   const items = new Map<string, unknown>();
   function add(tag: string, role = "value", origin = "system") {
@@ -248,7 +283,7 @@ export function indexStatements(
       add("name:" + n, "alias", "rule");
   const data = JSON.stringify([...items.values()]);
   const counts = new Map<string, number>();
-  for (const t of body)
+  for (const t of own)
     if (t.length >= 4 && !/^\d+$/.test(t))
       counts.set(t, (counts.get(t) ?? 0) + 1);
   const words = queryTerms(
@@ -363,11 +398,23 @@ export function store(d: SpiegelDeps) {
         i.scope.length <= 64 &&
         !i.scope.startsWith("!") &&
         typeof i.body === "string" &&
+        (i.contextHeader === undefined ||
+          typeof i.contextHeader === "string") &&
         (!i.source || (typeof i.source.ref === "string" && !!i.source.ref)),
     );
     if (i.chunk === "auto" && i.body.length > 1200) {
       const chunks = splitSession(i.body);
       const ref = i.source?.ref ?? crypto.randomUUID();
+      const headers = chunkHeaders(
+        chunks,
+        i.contextHeader?.trim() ||
+          extractContextHeader(
+            i.body,
+            i.title,
+            i.source?.ref,
+            ms(i.mentionedAt),
+          ),
+      );
       let out: RetainResult | undefined;
       for (const [idx, body] of chunks.entries()) {
         if (!body.trim()) continue;
@@ -375,6 +422,7 @@ export function store(d: SpiegelDeps) {
           ...i,
           chunk: "none",
           body,
+          contextHeader: headers[idx] ?? undefined,
           source: { ...i.source, ref, seq: idx },
           idempotencyKey: i.idempotencyKey
             ? i.idempotencyKey + ":" + idx
@@ -425,7 +473,21 @@ export function store(d: SpiegelDeps) {
         ]),
       ));
     const source = i.source,
-      owner = decision.ownerRef ?? null;
+      owner = decision.ownerRef ?? null,
+      header =
+        state === "held"
+          ? null
+          : headerOf(
+              d,
+              terms,
+              i.contextHeader ||
+                extractContextHeader(
+                  f.body,
+                  f.title,
+                  source?.ref,
+                  f.mentioned_at,
+                ),
+            );
     const origin =
       derived?.origin ??
       (p.kind === "agent" ? "agent" : source ? "source" : "user");
@@ -447,6 +509,7 @@ export function store(d: SpiegelDeps) {
       ),
       put("memory.insert", insert),
       revision(fresh, tags, p.ref),
+      ...(header ? [storeHeader(fresh, header)] : []),
     ];
     if (source)
       ss.push(
@@ -472,7 +535,14 @@ export function store(d: SpiegelDeps) {
     if (status === "approved" && state !== "held")
       ss.push(
         ...successor(d, p, fresh, i.supersedes ?? [], time),
-        ...indexStatements(d, terms, fresh, f, tags, i.labels),
+        ...indexStatements(
+          d,
+          terms,
+          fresh,
+          { ...f, context_header: header },
+          tags,
+          i.labels,
+        ),
         enqueue(fresh),
       );
     ss.push(
@@ -555,6 +625,22 @@ export function store(d: SpiegelDeps) {
           ? "proposed"
           : old.status;
     const where = sql`m.id=${id} AND m.version=${old.version + 1} AND m.content_hash=${content}`;
+    // A chunk's header came from its whole document, which the chunk alone cannot rebuild.
+    const header =
+      state === "held"
+        ? null
+        : headerOf(
+            d,
+            t,
+            old.source_seq != null && old.context_header
+              ? old.context_header
+              : extractContextHeader(
+                  f.body,
+                  f.title,
+                  old.source_ref,
+                  f.mentioned_at,
+                ),
+          );
     const guard = and(
       sql`m.id=${id} AND m.version=${old.version}`,
       visible(d, p, "m", "manage"),
@@ -574,7 +660,8 @@ export function store(d: SpiegelDeps) {
         sql`UPDATE sp_memory_revisions SET closed_at=${time} WHERE memory_id=${id} AND version=${old.version} AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where})`,
       ),
       revision(where, tags, p.ref),
-      ...indexStatements(d, t, where, f, tags),
+      storeHeader(where, header),
+      ...indexStatements(d, t, where, { ...f, context_header: header }, tags),
       enqueue(where),
     ]);
     check(result[0].rows.length, "CONFLICT");
