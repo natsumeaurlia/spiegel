@@ -1412,7 +1412,7 @@ test("mid-extraction D1 budget deferral preserves pending queue rows, avoids pre
     clock: () => clock,
     config: {
       ...baseFree,
-      runtime: { ...baseFree.runtime!, d1Budget: 28 },
+      runtime: { ...baseFree.runtime!, d1Budget: 30 },
     },
     generator,
   };
@@ -1510,4 +1510,50 @@ test("mid-extraction D1 budget deferral preserves pending queue rows, avoids pre
     parentIds.map((memory_id) => ({ memory_id, extracted_version: 1 })),
   );
   expect(await rawDb.all("SELECT * FROM sp_queue")).toEqual([]);
+});
+
+test("jobs.queue honors opts.d1Budget via Math.min(configuredD1, opts.d1Budget) (P1 F1)", async () => {
+  const h = new Database(":memory:"),
+    rawDb = sqlite(h);
+  await ensureSchema(rawDb);
+  let calls = 0,
+    counting = false;
+  const countedDb: SqlLike = {
+    all(s, v) {
+      if (counting) calls++;
+      return rawDb.all(s, v);
+    },
+    run(s, v) {
+      if (counting) calls++;
+      return rawDb.run(s, v);
+    },
+    batch(ss) {
+      if (counting && ss.length) calls++;
+      return rawDb.batch(ss);
+    },
+  };
+  const vectors = vectorStore(),
+    emb = embedder();
+  const api = createSpiegel({
+    db: countedDb,
+    scope: keysetPolicy({ partitionMode: "coarse" }),
+    privacy: defaultPrivacy(countedDb),
+    clock: () => Date.now() + 60000,
+    config: freePreset(),
+    embedder: emb.port,
+    vectors: vectors.port,
+  });
+  await api.admin.updateSettings(owner, consent);
+  for (let i = 0; i < 4; i++)
+    await api.retain(owner, {
+      scope: "team",
+      body: `Budget cap check memory ${i} with Postgres cluster.`,
+      chunk: "none",
+    });
+  calls = 0;
+  counting = true;
+  await api.jobs.queue({ d1Budget: 16 });
+  counting = false;
+  expect(calls).toBeLessThanOrEqual(16);
+  expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
 });

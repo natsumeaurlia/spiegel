@@ -243,3 +243,285 @@ test("MCP read tools never invoke the lazy autoApprove callback", async () => {
   expect(r.status).toBe(200);
   expect(calls).toBe(0);
 });
+
+test("AA4: owner MCP retain strips supersedes and confirmPrivacy while keeping explicit proposed and REST confirmPrivacy", async () => {
+  const { raw, req, mcpCall } = setup();
+  const { token: ownerTok } = (await (
+    await req("/api/setup", undefined, "POST", { setup_token: "s".repeat(32) })
+  ).json()) as { token: string };
+  await req("/api/settings", ownerTok, "PATCH", {
+    auto_approve_agent_writes: true,
+  });
+
+  // Seed an existing approved memory.
+  const existing = (await (
+    await req("/api/retain", ownerTok, "POST", {
+      scope: "space",
+      body: "Original approved baseline record for supersede guard",
+    })
+  ).json()) as { memories: { id: number; status: string }[] };
+  const existingId = existing.memories[0].id;
+  expect(existing.memories[0].status).toBe("approved");
+
+  // Owner MCP retain with undeclared supersedes must not supersede existingId.
+  const supRes = await mcpCall(ownerTok, "spiegel_retain", {
+    scope: "space",
+    body: "Attempted replacement via MCP hidden supersedes field",
+    supersedes: [existingId],
+  });
+  expect(supRes.superseded).toBe(0);
+  expect(supRes.memories[0].status).toBe("approved");
+  expect(
+    raw
+      .query("SELECT lifecycle, superseded_by FROM sp_memories WHERE id=?")
+      .get(existingId),
+  ).toEqual({
+    lifecycle: "current",
+    superseded_by: null,
+  });
+
+  // Owner MCP retain with held content + confirmPrivacy: true must stay proposed/held.
+  const heldMcp = await mcpCall(ownerTok, "spiegel_retain", {
+    scope: "space",
+    body: "Sensitive 病歴 record via MCP with confirmPrivacy flag",
+    confirmPrivacy: true,
+  });
+  expect(heldMcp.privacy_state).toBe("held");
+  expect(heldMcp.memories[0].status).toBe("proposed");
+  expect(
+    raw
+      .query("SELECT status, privacy_state FROM sp_memories WHERE id=?")
+      .get(heldMcp.memories[0].id),
+  ).toEqual({
+    status: "proposed",
+    privacy_state: "held",
+  });
+
+  // Explicit status: "proposed" is preserved even with auto_approve_agent_writes ON.
+  const explicitProposed = await mcpCall(ownerTok, "spiegel_retain", {
+    scope: "space",
+    body: "Clean record explicitly marked proposed",
+    status: "proposed",
+  });
+  expect(explicitProposed.memories[0].status).toBe("proposed");
+
+  // Direct owner REST POST /api/retain with confirmPrivacy: true remains unaffected.
+  const heldRestRes = await req("/api/retain", ownerTok, "POST", {
+    scope: "space",
+    body: "Sensitive 病歴 record via direct owner REST confirmPrivacy",
+    confirmPrivacy: true,
+  });
+  expect(heldRestRes.status).toBe(200);
+  const heldRest = (await heldRestRes.json()) as {
+    privacy_state: string;
+    memories: { id: number; status: string }[];
+  };
+  expect(heldRest.privacy_state).toBe("held");
+  expect(heldRest.memories[0].status).toBe("approved");
+});
+
+test("F1: Free cold-start scheduled() stays <= 50 D1 calls on every tick with and without R2", async () => {
+  const makeFacts = () => ({
+    facts: [0, 1].flatMap((chunk_index) =>
+      Array.from({ length: 12 }, (_, i) => ({
+        chunk_index,
+        title: `Project fact c${chunk_index}-${i}`,
+        body: `Project service component ${chunk_index}-${i} runs on Postgres cluster ${i} in region eu-central.`,
+        kind: "fact",
+        occurred_start: "2026-01-10",
+        occurred_end: "",
+        tags: [`svc-${chunk_index}`],
+        canonical_name: `Service-${chunk_index}-${i}`,
+      })),
+    ),
+  });
+
+  for (const withR2 of [true, false]) {
+    const raw = new Database(":memory:");
+    const db = sqlite(raw);
+    const meta = (changes = 0, last_row_id = 0) => ({ changes, last_row_id });
+    const makeStrictD1 = (limit: number) => {
+      let calls = 0;
+      const bump = () => {
+        calls++;
+        if (calls > limit) throw Error("D1_LIMIT_EXCEEDED: " + calls);
+      };
+      const prepare = (sql: string, binds: SqlValue[] = []) => ({
+        sql,
+        binds,
+        bind: (...v: SqlValue[]) => prepare(sql, v),
+        all: async () => {
+          bump();
+          return { results: await db.all(sql, binds), meta: meta() };
+        },
+        run: async () => {
+          bump();
+          const r = await db.run(sql, binds);
+          return { results: [], meta: meta(r.changes, r.lastRowId) };
+        },
+      });
+      const binding = {
+        prepare,
+        async batch(list: ReturnType<typeof prepare>[]) {
+          if (list.length) bump();
+          return (await db.batch(list.map((x) => ({ name: "", ...x })))).map(
+            (r) => ({ results: r.rows, meta: meta(r.changes, r.lastRowId) }),
+          );
+        },
+      } as unknown as Env["DB"];
+      return { binding, calls: () => calls };
+    };
+
+    const vectors = new Map<string, string>();
+    const blobs = new Map<string, string>();
+    const aiMock: NonNullable<Env["AI"]> = {
+      async run(_model, input) {
+        const inp = input as { input?: string[]; messages?: unknown[] };
+        if (Array.isArray(inp.input)) {
+          return {
+            data: inp.input.map((_, index) => ({
+              index,
+              embedding: Array.from({ length: 256 }, (_, j) =>
+                j === 0 ? 1 : 0.01,
+              ),
+            })),
+          };
+        }
+        return {
+          choices: [{ message: { content: JSON.stringify(makeFacts()) } }],
+        };
+      },
+    };
+    const vectorMock: NonNullable<Env["VECTORIZE"]> = {
+      async upsert(items) {
+        for (const it of items as { id: string; namespace: string }[])
+          vectors.set(it.id, it.namespace);
+      },
+      async query(_v, opts) {
+        const o = opts as { namespace: string; topK: number };
+        return {
+          matches: [...vectors]
+            .filter(([, ns]) => ns === o.namespace)
+            .map(([id], i) => ({ id, score: 0.9 - i * 0.01 }))
+            .slice(0, o.topK),
+        };
+      },
+      async deleteByIds(ids) {
+        for (const id of ids) vectors.delete(id);
+      },
+    };
+    const r2Mock: NonNullable<Env["R2"]> = {
+      async put(k, v) {
+        blobs.set(k, typeof v === "string" ? v : "bytes");
+      },
+      async delete(k) {
+        blobs.delete(k);
+      },
+    };
+
+    const makeEnv = (dbBinding: Env["DB"]): Env => ({
+      DB: dbBinding,
+      ASSETS: { fetch: async () => new Response("asset") },
+      SETUP_TOKEN: "s".repeat(32),
+      SPIEGEL_TIER: "free",
+      AI: aiMock,
+      VECTORIZE: vectorMock,
+      ...(withR2 ? { R2: r2Mock } : {}),
+    });
+
+    // Seed migrated DB, settings, and 2 approved parents with extractFacts=true.
+    const seedEnv = makeEnv(makeStrictD1(10000).binding);
+    const req = (
+      path: string,
+      token?: string,
+      method = "GET",
+      json?: unknown,
+    ) =>
+      worker.fetch(
+        new Request("https://spiegel.example.invalid" + path, {
+          method,
+          headers: {
+            ...(token ? { Authorization: "Bearer " + token } : {}),
+            ...(json !== undefined
+              ? { "Content-Type": "application/json" }
+              : {}),
+          },
+          body: json === undefined ? undefined : JSON.stringify(json),
+        }),
+        seedEnv,
+      );
+    const { token: ownerTok } = (await (
+      await req("/api/setup", undefined, "POST", {
+        setup_token: "s".repeat(32),
+      })
+    ).json()) as { token: string };
+    await req("/api/settings", ownerTok, "PATCH", {
+      enabled: true,
+      ai_enabled: true,
+      vector_enabled: true,
+      blob_enabled: withR2,
+      consent_at: Date.now(),
+      daily_calls: 1000,
+      daily_tokens: 1000000,
+      search_daily_calls: 1000,
+      search_daily_tokens: 1000000,
+    });
+    for (const seq of [0, 1]) {
+      const res = await req("/api/retain", ownerTok, "POST", {
+        scope: "space",
+        body: `We shipped project release ${seq} yesterday. It updated twelve service components across the cluster.`,
+        source: { ref: "project", seq },
+        chunk: "none",
+        extractFacts: true,
+      });
+      expect(res.status).toBe(200);
+    }
+
+    // Repeated cold-start scheduled() ticks: brand-new strict 50-call D1 wrapper each call
+    // forces open()'s schemas WeakMap cache to miss every single time.
+    let drained = false;
+    let maxCalls = 0;
+    let lastHealthQueue = 0;
+    for (let tick = 0; tick < 25; tick++) {
+      const strict = makeStrictD1(50);
+      const freshEnv = makeEnv(strict.binding);
+      await worker.scheduled({ cron: "*/5 * * * *" }, freshEnv);
+      const used = strict.calls();
+      maxCalls = Math.max(maxCalls, used);
+      expect(used).toBeLessThanOrEqual(50);
+      expect(raw.query("SELECT * FROM sp_queue_locks").all()).toEqual([]);
+      const health = raw
+        .query(
+          "SELECT health_json->>'$.queue' q FROM sp_consolidation_state WHERE id=1",
+        )
+        .get() as { q: number | null };
+      expect(health.q).not.toBeNull();
+      expect(health.q!).toBeGreaterThanOrEqual(lastHealthQueue);
+      lastHealthQueue = health.q!;
+      const left = raw.query("SELECT id FROM sp_queue").all();
+      if (!left.length) {
+        drained = true;
+        break;
+      }
+    }
+    expect(drained).toBe(true);
+    expect(maxCalls).toBeLessThanOrEqual(50);
+    const facts = raw
+      .query(
+        "SELECT id, sync_state, vector_id, blob_key FROM sp_memories WHERE origin='ai' ORDER BY id",
+      )
+      .all() as {
+      id: number;
+      sync_state: string;
+      vector_id: string | null;
+      blob_key: string | null;
+    }[];
+    expect(facts).toHaveLength(24);
+    for (const f of facts) {
+      expect(f.sync_state).toBe("synced");
+      expect(f.vector_id).not.toBeNull();
+      if (withR2) expect(f.blob_key).not.toBeNull();
+    }
+    expect(raw.query("SELECT * FROM sp_queue_locks").all()).toEqual([]);
+  }
+});
