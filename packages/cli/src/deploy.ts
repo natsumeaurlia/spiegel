@@ -119,12 +119,14 @@ export async function deploy(
     }
     Object.assign(config, binding);
   }
-  if (free)
+  if (free) {
+    config.triggers = { crons: ["*/5 * * * *"] };
     config.vars = {
       ...config.vars,
       SPIEGEL_TIER: "free",
       SPIEGEL_EMBEDDING_DIMS: String(dims),
     };
+  }
   const dir = mkdtempSync(join(root, ".wrangler-config-"));
   try {
     const file = join(dir, "wrangler.json");

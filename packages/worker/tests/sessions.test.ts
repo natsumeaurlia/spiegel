@@ -97,7 +97,7 @@ const append = (sessionId: string, body: object) => ({
 });
 
 test("each route checks its grant, an unknown or hidden session is a 404 and search is never read as a session ID", async () => {
-  const { call, token, issue } = await setup();
+  const { call, token, issue, env } = await setup();
   const a = append("chat.1", {});
   const first = await call(a.path, { token, json: a.json });
   expect(first).toEqual([
@@ -205,13 +205,55 @@ test("each route checks its grant, an unknown or hidden session is a 404 and sea
   expect(rest.items.map((x: { sessionId: string }) => x.sessionId)).toEqual([
     "chat.1",
   ]);
-  // A malformed ID is refused before any grant, and no token is refused before that.
+  // A malformed ID (including dot segments) is refused before any grant, and no token is refused before that.
   for (const bad of ["a%20b", "a%2Fb", "x".repeat(129)]) {
     expect((await call("sessions/" + bad, { token: reader.token }))[0]).toBe(
       400,
     );
     expect(
       (await call("sessions/" + bad + "/flush", { token, json: {} }))[0],
+    ).toBe(400);
+  }
+  // Dot segments must return 400 when delivered unnormalized (e.g. raw path) or in search filters.
+  const rawCall = async (path: string, init: Init = {}) => {
+    const headers = new Headers(init.headers);
+    if (init.token) headers.set("Authorization", "Bearer " + init.token);
+    if (init.json !== undefined)
+      headers.set("Content-Type", "application/json");
+    const req = new Request("https://spiegel.example.invalid/api/sessions/x", {
+      method: init.method ?? (init.json === undefined ? "GET" : "POST"),
+      ...init,
+      headers,
+      body: init.json === undefined ? init.body : JSON.stringify(init.json),
+    });
+    Object.defineProperty(req, "url", {
+      value: "https://spiegel.example.invalid/api/" + path,
+    });
+    const r = await worker.fetch(req, env);
+    return [r.status, await r.json()] as [number, any];
+  };
+  for (const dot of [".", ".."]) {
+    expect((await rawCall("sessions/" + dot, { token: reader.token }))[0]).toBe(
+      400,
+    );
+    expect(
+      (await rawCall("sessions/" + dot + "/flush", { token, json: {} }))[0],
+    ).toBe(400);
+    expect(
+      (
+        await rawCall("sessions/" + dot + "/append", { token, json: a.json })
+      )[0],
+    ).toBe(400);
+    expect(
+      (await rawCall("sessions/" + dot, { token, method: "DELETE" }))[0],
+    ).toBe(400);
+    expect(
+      (
+        await call("sessions/search", {
+          token: reader.token,
+          json: { query: "orchard", sessionId: dot },
+        })
+      )[0],
     ).toBe(400);
   }
   expect((await call("sessions/chat.1"))[0]).toBe(401);

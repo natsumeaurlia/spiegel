@@ -55,7 +55,7 @@ const kinds = [
 const limit = z.int().min(1).max(50),
   maxTokens = z.int().min(500).max(32000),
   time = z.union([str, z.number()]),
-  sessionId = str.regex(/^[a-zA-Z0-9._:@-]{1,128}$/),
+  sessionId = str.regex(/^(?!\.{1,2}$)[a-zA-Z0-9._:@-]{1,128}$/),
   roles = z.enum(["user", "assistant", "system", "tool", "developer"]);
 const message = z.looseObject({
   id: str,
