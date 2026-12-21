@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 579 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 581 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -31,6 +31,7 @@ recall.profile_cards SEARCH t USING COVERING INDEX idx_sp_memory_tags_vocab (voc
 session.flush_due SEARCH s USING INDEX idx_sp_sessions_flush (document_enabled=? AND last_activity_at<?)
 session.search SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?)
 session.sweep SEARCH sp_session_turns USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH sp_session_turns USING COVERING INDEX idx_sp_session_turns_expires (expires_at>? AND expires_at<?)
+recall.frame SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 expire SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target (target_id=?) -> SEARCH sp_pair_reads USING PRIMARY KEY (memory_id=?)
 sweep.next SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH q USING INTEGER PRIMARY KEY (rowid>?)
 stats.backfill SEARCH m USING INTEGER PRIMARY KEY (rowid>? AND rowid<?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?)
@@ -38,10 +39,9 @@ digest.stale SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH b USING PRIMARY 
 proposal.orphaned SEARCH q USING INTEGER PRIMARY KEY (rowid>?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
-recall.frame SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
-checked_shapes 579
+checked_shapes 581
 optimize available
 ```
 
@@ -178,7 +178,7 @@ optimize available
 | proposal.claim                |      1 |    63 |    16 | review  |
 | proposal.orphaned             |      1 |    17 |     2 | system  |
 | proposal.settle               |      1 |     3 |     4 | system  |
-| proposal.unsettled            |      1 |     3 |     1 | system  |
+| proposal.unsettled            |      1 |     3 |     2 | system  |
 | queue.defer                   |      1 |     3 |     3 | system  |
 | queue.done                    |      1 |     3 |     2 | system  |
 | queue.due                     |      1 |     3 |     2 | system  |
@@ -352,6 +352,7 @@ optimize available
 | scope.stats                   |      1 |     3 |     1 | system  |
 | scope.suspend                 |      1 |    21 |     2 | write   |
 | session.advance               |      2 |    25 |    10 | write   |
+| session.caller_check          |      1 |     3 |     1 | system  |
 | session.cap                   |      1 |    13 |     2 | system  |
 | session.context               |      1 |     7 |     4 | visible |
 | session.create                |      1 |     8 |    14 | write   |
@@ -362,6 +363,7 @@ optimize available
 | session.index                 |      1 |    10 |     7 | write   |
 | session.issue                 |      1 |     5 |     4 | system  |
 | session.list                  |      3 |    13 |     6 | visible |
+| session.max_seq               |      1 |     4 |     2 | system  |
 | session.open                  |      2 |    13 |     5 | visible |
 | session.progress              |      1 |     2 |     1 | system  |
 | session.progress_clear        |      2 |    16 |    11 | write   |
@@ -369,11 +371,11 @@ optimize available
 | session.progress_review_set   |      1 |    16 |    13 | write   |
 | session.progress_set          |      2 |    19 |    16 | write   |
 | session.prune                 |      1 |     4 |     1 | system  |
-| session.reload                |      1 |     9 |     1 | system  |
+| session.reload                |      1 |     9 |     2 | system  |
 | session.remove                |      1 |     3 |     1 | write   |
 | session.review_clear          |      2 |    16 |    13 | write   |
 | session.review_mark           |      1 |     9 |     5 | write   |
-| session.review_mark_flush     |      1 |    16 |    10 | write   |
+| session.review_mark_flush     |      1 |    17 |    11 | write   |
 | session.revoke                |      1 |     4 |     2 | system  |
 | session.search                |      6 |    17 |     7 | visible |
 | session.seen                  |      1 |     7 |     6 | visible |
