@@ -37,13 +37,13 @@ v3 adds three migrations and no required binding:
 
 - `0005_v3.sql`: `sp_memory_context` (context headers), an index on scope, source and sequence for drilldown, `sp_media_assets` for retained images, and triggers that queue deletion of an image's R2 copy when the asset is deleted or its memory is unapproved, held, moved or given a new scope generation.
 - `0006_sessions.sql`: `sp_sessions`, `sp_session_turns` and the `sp_session_turns_fts` index for agent sessions.
-- `0007_efficiency.sql`: `sp_media_thumbs` (image previews of at most 32 KB) with the `sp_media_thumbs_stale` trigger, the `sp_fact_vector_dropped` trigger, and partial indexes on memories that hold a vector (by scope and status, and superseded or historical ones).
+- `0007_efficiency.sql`: `sp_media_thumbs` (image previews of at most 32 KB) with the `sp_media_thumbs_stale` trigger, the `sp_fact_vector_dropped`, `sp_fact_vector_deleted`, `sp_digest_member_lifecycle` and `sp_principal_suspended_media` triggers, and partial indexes on memories that hold a vector (by scope and status, and superseded or historical ones).
 
 All three are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
 
 ## Free and paid plans
 
-`SPIEGEL_TIER` (`paid` by default, or `free`) and `SPIEGEL_EMBEDDING_DIMS` decide how much work one deployment does. `spiegel deploy --free` sets them to `free` and `256`, creates a 256-dimension Vectorize index named `<name>-memories-256` (a paid deployment uses the 768-dimension `<name>-memories`), and leaves R2 out unless you add `--with r2`.
+`SPIEGEL_TIER` (`paid` by default, or `free`) and `SPIEGEL_EMBEDDING_DIMS` decide how much work one deployment does. `spiegel deploy --free` sets them to `free` and `256`, creates a 256-dimension Vectorize index named `<name>-memories-256` (a paid deployment uses the 768-dimension `<name>-memories`), sets a single `"*/5 * * * *"` cron trigger (`nightlyInCron: true`), and leaves R2 out unless you add `--with r2`.
 
 | Setting                                                           | Paid (default)             | Free (`SPIEGEL_TIER=free`)                         |
 | ----------------------------------------------------------------- | -------------------------- | -------------------------------------------------- |
@@ -136,9 +136,9 @@ spiegel sessions flush build-42
 | `POST /api/sessions/:sessionId/flush`  | write | Flushes unflushed turns into memories. Body: optional `scope`, `force` (also flushes a search-only session) and `status: "proposed"`. 403 when the session is missing or hidden. |
 | `DELETE /api/sessions/:sessionId`      | write | Deletes the session and its turns; needs `write:approved` (not as an agent) or ownership of the session. Query: `scope`. `{ "removed": 0 }` when nothing matched.                |
 
-A session ID matches `^[a-zA-Z0-9._:@-]{1,128}$`; any other ID is refused with 400 before the grant check. One ID can exist in several scopes, and a request that does not name a `scope` for such an ID gets 409. Request bodies are limited to 256 KB (413). `POST /api/sessions/search` is a read route registered before the `:sessionId` routes: `POST` always searches, and `GET /api/sessions/search` opens a session named `search`.
+A session ID matches `^[a-zA-Z0-9._:@-]{1,128}$` and cannot be `.` or `..`; any other ID is refused with 400 before the grant check, and IDs matching an e-mail address, phone number (including hyphen- or underscore-prefixed forms) or private term are rejected with 409 `PRIVACY_HOLD`. One ID can exist in several scopes, and a request that does not name a `scope` for such an ID gets 409. Request bodies are limited to 256 KB (413). `POST /api/sessions/search` is a read route registered before the `:sessionId` routes: `POST` always searches, and `GET /api/sessions/search` opens a session named `search`.
 
-Memories flushed by an owner token through REST, which includes `spiegel sessions` and the dashboard, are approved unless they are held or match the poisoning rules; pass `status: "proposed"` to send them to review. Agent tokens, MCP and the idle flush of the cron always write proposals.
+Every session flush (REST, CLI, dashboard Flush button, MCP `spiegel_append_session` and the idle cron flush) writes `status: "proposed"` so turns appended by an agent are never promoted to approved memories without review. Expired turns are filtered immediately on read, search and flush.
 
 MCP adds `spiegel_list_sessions` (`scope`, `limit` 1–100, `cursor`), `spiegel_search_sessions` (`query`, `scope`, `sessionId`, `role`, `after`, `before`, `limit` 1–50, `contextTurns` 0–5) and `spiegel_get_session` (`sessionId`, `scope`, `afterSeq`, `limit` 1–200) for the `read` grant, and `spiegel_append_session` (`scope`, `sessionId`, `messages`, `turnEnd`, `session`) for the `write` grant. MCP has no flush or delete tool, and `spiegel_append_session` always passes `status: "proposed"`.
 

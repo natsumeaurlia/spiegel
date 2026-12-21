@@ -316,14 +316,28 @@ test("a search-only session stores no memory, a flush keeps tool calls but never
   expect(
     (await call("sessions/learn.1/flush", { token, json: {} }))[1],
   ).toEqual(expect.objectContaining({ retained: 0, flushedSeq: 3 }));
-  // An address used as a session ID holds the memory it learns.
-  const mail = append("taro@example.com", {});
-  await call(mail.path, { token, json: mail.json });
-  await call("sessions/taro@example.com/flush", { token, json: {} });
-  expect(memories().at(-1)).toMatchObject({
-    source_ref: "session:taro@example.com",
-    privacy_state: "held",
-  });
+  // Session IDs shaped like an address or phone number are rejected before storage.
+  for (const pii of ["taro@example.com", "chat-090-1234-5678"]) {
+    const blocked = append(pii, {});
+    expect(await call(blocked.path, { token, json: blocked.json })).toEqual([
+      409,
+      { error: { code: "PRIVACY_HOLD", message: "PRIVACY_HOLD" } },
+    ]);
+    expect(
+      raw
+        .query<{ n: number }, [string]>(
+          "SELECT count(*) n FROM sp_sessions WHERE session_id=?",
+        )
+        .get(pii)!.n,
+    ).toBe(0);
+    expect(
+      raw
+        .query<{ n: number }, [string]>(
+          "SELECT count(*) n FROM sp_memories WHERE source_ref=?",
+        )
+        .get("session:" + pii)!.n,
+    ).toBe(0);
+  }
   // Deleting removes the session, its turns and its index rows; learned memories stay.
   expect(await call("sessions/learn.1", { token, method: "DELETE" })).toEqual([
     200,
@@ -345,7 +359,7 @@ test("a search-only session stores no memory, a flush keeps tool calls but never
       })
     )[1].hits,
   ).toEqual([]);
-  expect(memories()).toHaveLength(2);
+  expect(memories()).toHaveLength(1);
   expect(await call("sessions/learn.1", { token, method: "DELETE" })).toEqual([
     200,
     { removed: 0 },

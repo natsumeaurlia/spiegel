@@ -22,9 +22,9 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 - `limit` and integer `fill` accept up to 50 (was 20), and MCP `spiegel_recall` publishes `limit` 1–50 and `maxTokens` 500–32,000.
 - With drilldown on and `dedupe: "none"`, up to 16 chunks of one source reach the reranker (`rerank.drilldown.perSource`) instead of 8 (`select.perSource`).
 - The five-minute cron also runs queued fact extraction, flushes idle sessions and deletes expired session turns. Its queue and sweep sizes come from `runtime` (15 items and 200 rows by default, 4 and 100 on the free tier).
-- IMPRINT counts query units with `recall.profile_df` and scores memories inside D1 with `recall.imprint`, returning one row per unit plus the best 50 memories instead of one row per match. On Miniflare D1 this read about 4.3 times as many rows (129,328 against 30,006 for 7,500 matches) and adds one round trip that runs while the query is embedded; see `docs/architecture.md`.
-- The reranker reads up to 1,800 characters of the ten best candidates and up to 600 of the rest.
-- A spent daily AI budget defers fact extraction to just after the next UTC midnight without using up a retry.
+- IMPRINT counts query units with `recall.profile_df` and scores memories inside D1 with `recall.imprint` (`WITH r AS MATERIALIZED` and full lifecycle filtering), returning one row per unit plus the best 50 memories instead of one row per match; see `docs/architecture.md`.
+- The reranker reads up to 1,800 characters of the ten best candidates and up to 600 of the rest within `rerank.tokens` (27,000).
+- A spent daily AI budget defers both fact extraction and copy syncs to just after the next UTC midnight without using up a retry or staging phantom deletes.
 - Nightly consolidation no longer reads extracted facts (`origin='ai'`) as members.
 - Image form parts reach the core library as raw bytes, and base64 uses the runtime's native codec when it has one; the core library still checks the leading bytes of every image.
 

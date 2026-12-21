@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 492 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 66 and the largest parameter count was 42. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 515 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -13,6 +13,7 @@ A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions 0007
 A1 {"fts5vocab":true}
 A2 JOIN and IN passed
 A12 FK cascade and pruning passed
+A13 fact vector triggers passed
 A14 [
   'SEARCH e USING PRIMARY KEY (entity_id=?)',
   'SEARCH m USING INTEGER PRIMARY KEY (rowid=?)'
@@ -22,10 +23,10 @@ stats.store SEARCH m USING INDEX idx_sp_memories_fingerprint (source_fingerprint
 scope.stats SEARCH sp_scope_stats USING PRIMARY KEY (scope_key=?)
 recall.vector_scopes SEARCH m EXISTS USING INDEX idx_sp_memories_vector_scope (scope_key=? AND status=?)
 recall.profile_df SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
-recall.imprint SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
+recall.imprint SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 graph.G1 SEARCH em USING COVERING INDEX idx_sp_entity_mentions_memory (memory_id=?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH e USING INDEX idx_sp_entities_norm (norm=? AND scope_key=?) -> SEARCH em USING PRIMARY KEY (entity_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 graph.G2 SEARCH x USING INDEX idx_sp_edges_src (src_id=? AND state=?) -> SEARCH ma USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH mb USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH x USING INDEX idx_sp_edges_dst (dst_id=? AND state=?) -> SEARCH ma USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH mb USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH n USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
-recall.drilldown SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH s USING PRIMARY KEY (memory_id=?)
+recall.drilldown SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m EXISTS USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH s USING PRIMARY KEY (memory_id=?)
 recall.profile_cards SEARCH t USING COVERING INDEX idx_sp_memory_tags_vocab (vocab_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH s USING PRIMARY KEY (memory_id=?)
 session.flush_due SEARCH s USING INDEX idx_sp_sessions_flush (document_enabled=? AND last_activity_at<?)
 session.search SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?)
@@ -47,8 +48,8 @@ optimize available
 
 | Statement                | Shapes | Depth | Binds | Access  |
 | ------------------------ | -----: | ----: | ----: | ------- |
-| admin.backfill           |      1 |    38 |     9 | visible |
-| admin.overview           |      1 |    36 |     7 | review  |
+| admin.backfill           |      1 |    36 |     9 | visible |
+| admin.overview           |      1 |    34 |     7 | review  |
 | admin.settings           |      7 |     3 |    13 | system  |
 | admin.state              |      1 |     2 |     0 | system  |
 | agent.create             |      1 |     1 |     1 | system  |
@@ -70,17 +71,17 @@ optimize available
 | blob.done                |      1 |     2 |     1 | system  |
 | blob.stage               |      1 |     1 |     3 | system  |
 | blob.written             |      1 |     2 |     1 | system  |
-| brief.approved           |      2 |    41 |    10 | visible |
+| brief.approved           |      2 |    39 |    10 | visible |
 | brief.epoch              |      1 |    11 |     1 | system  |
 | budget.expire            |      1 |     2 |     1 | system  |
 | budget.open              |      1 |     1 |     1 | system  |
 | budget.reserve           |      2 |    12 |     8 | system  |
 | context.clear            |      1 |    11 |     3 | write   |
 | context.store            |      2 |     5 |     4 | write   |
-| copies.revoke            |      1 |     8 |     0 | system  |
+| copies.revoke            |      1 |    21 |     0 | system  |
 | copy.commit              |      2 |    13 |     5 | system  |
 | copy.release             |      3 |     8 |     4 | system  |
-| decisions.audit_memories |      1 |    38 |     8 | visible |
+| decisions.audit_memories |      1 |    36 |     8 | visible |
 | delete.done              |      1 |     2 |     1 | system  |
 | delete.due               |      1 |     3 |     2 | system  |
 | delete.retry             |      1 |     3 |     2 | system  |
@@ -89,8 +90,8 @@ optimize available
 | digest.pin               |      1 |     4 |     3 | write   |
 | digest.sources           |      1 |     6 |     3 | write   |
 | digest.stale             |      1 |    28 |     4 | system  |
-| entity.store             |      5 |    39 |    10 | write   |
-| expire                   |      1 |    11 |     2 | system  |
+| entity.store             |      5 |    37 |    10 | write   |
+| expire                   |      1 |    21 |     2 | system  |
 | export.sources           |      1 |     3 |     1 | system  |
 | fact.done                |      1 |     5 |     1 | system  |
 | fact.edge                |      1 |     4 |     4 | write   |
@@ -98,13 +99,16 @@ optimize available
 | fact.finish              |      1 |     4 |     2 | write   |
 | fact.insert              |      1 |    10 |    22 | write   |
 | fact.pin                 |      1 |     4 |     4 | write   |
+| fact.prune               |      1 |    21 |     5 | write   |
+| fact.reset               |      1 |    14 |     5 | write   |
 | fact.revision            |      1 |     4 |     3 | write   |
 | fact.sources             |      1 |     5 |     7 | write   |
-| fts.store                |      5 |    39 |    11 | write   |
-| graph.G1                 |      2 |    40 |    13 | visible |
-| graph.G2                 |      2 |    42 |    42 | visible |
-| graph.links              |      1 |    40 |    17 | visible |
-| graph.mentions           |      1 |    39 |     8 | visible |
+| fact.visibility          |      1 |     9 |     1 | system  |
+| fts.store                |      5 |    37 |    11 | write   |
+| graph.G1                 |      2 |    38 |    13 | visible |
+| graph.G2                 |      2 |    40 |    42 | visible |
+| graph.links              |      1 |    38 |    17 | visible |
+| graph.mentions           |      1 |    37 |     8 | visible |
 | graph.uses               |      1 |     5 |     1 | system  |
 | health.count             |      1 |    15 |     2 | system  |
 | health.queue             |      1 |     5 |     0 | system  |
@@ -114,42 +118,43 @@ optimize available
 | job.release              |      1 |     3 |     2 | system  |
 | knn.link                 |      1 |    13 |     3 | system  |
 | knn.stale                |      1 |     5 |     4 | system  |
-| leg.agent_memory         |      1 |    40 |     9 | visible |
-| leg.body_loose           |     11 |    41 |    31 | visible |
-| leg.body_strict          |     11 |    41 |    29 | visible |
-| leg.dense                |      3 |    40 |    10 | visible |
-| leg.tag                  |      7 |    41 |    29 | visible |
-| leg.temporal             |      2 |    40 |    34 | visible |
-| media.asset              |      2 |    38 |     8 | visible |
+| leg.agent_memory         |      1 |    38 |     9 | visible |
+| leg.body_loose           |     13 |    39 |    31 | visible |
+| leg.body_strict          |     13 |    39 |    29 | visible |
+| leg.dense                |      5 |    38 |    12 | visible |
+| leg.tag                  |      7 |    39 |    29 | visible |
+| leg.temporal             |      2 |    38 |    34 | visible |
+| media.asset              |      2 |    36 |     8 | visible |
 | media.cancel             |      1 |     3 |     2 | system  |
 | media.commit             |      1 |    21 |     4 | system  |
-| media.hold               |      1 |    11 |     3 | write   |
+| media.hold               |      1 |    21 |     3 | write   |
 | media.insert             |      1 |     3 |     3 | write   |
 | media.list               |      1 |     4 |     1 | system  |
 | media.memory             |      1 |    11 |     1 | system  |
+| media.principal          |      1 |     3 |     1 | system  |
 | media.release            |      1 |     8 |     2 | system  |
 | media.stage              |      1 |     2 |     4 | system  |
-| media.thumb              |      2 |    39 |     8 | visible |
+| media.thumb              |      2 |    37 |     8 | visible |
 | media.thumbnail          |      1 |    14 |     4 | write   |
 | media.unstage            |      1 |     8 |     3 | system  |
-| media.vector             |      1 |    13 |     5 | system  |
-| memory.decide            |      1 |    38 |    15 | write   |
-| memory.edit              |      1 |    37 |    27 | write   |
+| media.vector             |      1 |    21 |     5 | system  |
+| memory.decide            |      1 |    36 |    15 | write   |
+| memory.edit              |      1 |    35 |    27 | write   |
 | memory.finish            |      1 |     4 |     2 | write   |
-| memory.forget            |      2 |    37 |     8 | write   |
+| memory.forget            |      2 |    35 |     8 | write   |
 | memory.insert            |      2 |    18 |    38 | write   |
-| memory.list              |      4 |    38 |     9 | visible |
-| memory.listed            |      1 |    37 |     8 | visible |
-| memory.manage            |      3 |    37 |     8 | review  |
+| memory.list              |      4 |    36 |     9 | visible |
+| memory.listed            |      1 |    35 |     8 | visible |
+| memory.manage            |      3 |    35 |     8 | review  |
 | memory.receipt           |      1 |     4 |     2 | write   |
 | memory.refs              |      1 |     2 |     1 | system  |
-| memory.visible           |      2 |    37 |     8 | visible |
-| mentions.store           |      5 |    40 |    10 | write   |
+| memory.visible           |      2 |    35 |     8 | visible |
+| mentions.store           |      5 |    38 |    10 | write   |
 | night.cursor             |      1 |     2 |     0 | system  |
 | night.dismissed          |      1 |     2 |     1 | system  |
 | night.done               |      1 |     2 |     4 | system  |
 | night.edges              |      1 |     4 |     1 | system  |
-| night.members            |      1 |    41 |    10 | system  |
+| night.members            |      1 |    39 |    10 | system  |
 | night.pairs              |      1 |     3 |     1 | system  |
 | night.pins               |      1 |     3 |     2 | system  |
 | night.propose            |      1 |    12 |     8 | system  |
@@ -158,39 +163,39 @@ optimize available
 | night.status             |      1 |     2 |     0 | system  |
 | principal.create         |      1 |     1 |     1 | write   |
 | principal.resume         |      1 |     7 |     1 | write   |
-| principal.state          |      1 |     8 |     2 | write   |
+| principal.state          |      1 |    21 |     2 | write   |
 | privacy.terms            |      1 |     2 |     0 | system  |
 | profile.seen             |      1 |     8 |     1 | system  |
-| proposal.claim           |      1 |    66 |    16 | review  |
+| proposal.claim           |      1 |    63 |    16 | review  |
 | proposal.orphaned        |      1 |    17 |     2 | system  |
 | proposal.settle          |      1 |     3 |     4 | system  |
 | proposal.unsettled       |      1 |     3 |     1 | system  |
 | queue.defer              |      1 |     3 |     3 | system  |
 | queue.done               |      1 |     3 |     2 | system  |
 | queue.due                |      1 |     3 |     2 | system  |
-| queue.extract_facts      |      1 |    11 |     2 | write   |
+| queue.extract_facts      |      5 |    39 |    11 | write   |
 | queue.ingest             |      1 |    10 |     4 | write   |
 | queue.last               |      1 |     2 |     1 | system  |
 | queue.retry              |      1 |     3 |     3 | system  |
-| queue.sync               |      7 |    40 |    11 | write   |
+| queue.sync               |      7 |    38 |    11 | write   |
 | queue.target             |      1 |    11 |     1 | system  |
-| recall.companions        |      2 |    40 |    16 | visible |
-| recall.drilldown         |      9 |    42 |    32 | visible |
-| recall.frame             |      2 |    41 |    10 | visible |
-| recall.imprint           |      4 |    40 |    11 | visible |
-| recall.linked            |      3 |    40 |    10 | visible |
-| recall.profile_cards     |      4 |    41 |    11 | visible |
-| recall.profile_df        |      4 |    40 |    10 | visible |
-| recall.recheck           |      9 |    41 |    28 | visible |
+| recall.companions        |      2 |    38 |    16 | visible |
+| recall.drilldown         |     11 |    63 |    59 | visible |
+| recall.frame             |      2 |    39 |    10 | visible |
+| recall.imprint           |      6 |    39 |    11 | visible |
+| recall.linked            |      3 |    38 |    10 | visible |
+| recall.profile_cards     |      4 |    39 |    11 | visible |
+| recall.profile_df        |      4 |    38 |    10 | visible |
+| recall.recheck           |     11 |    39 |    28 | visible |
 | recall.vector_scopes     |      1 |    11 |     1 | system  |
 | rerank.breaker           |      2 |     3 |     1 | system  |
-| review.edge              |      1 |    60 |    18 | review  |
-| review.edges             |      1 |    41 |    15 | review  |
-| review.ends              |      1 |    37 |     8 | visible |
-| review.proposals         |      2 |    66 |    11 | review  |
+| review.edge              |      1 |    57 |    18 | review  |
+| review.edges             |      1 |    39 |    15 | review  |
+| review.ends              |      1 |    35 |     8 | visible |
+| review.proposals         |      2 |    63 |    11 | review  |
 | revision.append          |      2 |     5 |     5 | write   |
 | revision.close           |      1 |    12 |     6 | write   |
-| revision.list            |      1 |    39 |     8 | visible |
+| revision.list            |      1 |    37 |     8 | visible |
 | schema.0002.0            |      1 |     1 |     0 | system  |
 | schema.0002.1            |      1 |     5 |     0 | system  |
 | schema.0002.2            |      1 |     5 |     0 | system  |
@@ -222,9 +227,12 @@ optimize available
 | schema.0006.8            |      1 |     3 |     0 | system  |
 | schema.0007.0            |      1 |     3 |     0 | system  |
 | schema.0007.1            |      1 |     7 |     0 | system  |
-| schema.0007.2            |      1 |     7 |     0 | system  |
-| schema.0007.3            |      1 |     2 |     0 | system  |
-| schema.0007.4            |      1 |     3 |     0 | system  |
+| schema.0007.2            |      1 |    11 |     0 | system  |
+| schema.0007.3            |      1 |    11 |     0 | system  |
+| schema.0007.4            |      1 |     8 |     0 | system  |
+| schema.0007.5            |      1 |     4 |     0 | system  |
+| schema.0007.6            |      1 |     2 |     0 | system  |
+| schema.0007.7            |      1 |     3 |     0 | system  |
 | schema.1                 |      1 |     2 |     0 | system  |
 | schema.10                |      1 |     1 |     0 | system  |
 | schema.11                |      1 |     1 |     0 | system  |
@@ -326,10 +334,10 @@ optimize available
 | scope.labels             |      1 |     3 |     1 | system  |
 | scope.restrict           |      1 |     1 |     1 | write   |
 | scope.stats              |      1 |     3 |     1 | system  |
-| scope.suspend            |      1 |    11 |     2 | write   |
+| scope.suspend            |      1 |    21 |     2 | write   |
 | session.advance          |      1 |     2 |     4 | write   |
 | session.cap              |      1 |    13 |     2 | system  |
-| session.context          |      1 |     7 |     3 | visible |
+| session.context          |      1 |     7 |     4 | visible |
 | session.create           |      1 |     8 |    14 | write   |
 | session.drop             |      1 |     8 |     3 | write   |
 | session.find             |      2 |    13 |     4 | visible |
@@ -342,12 +350,12 @@ optimize available
 | session.prune            |      1 |     4 |     1 | system  |
 | session.remove           |      1 |     3 |     1 | write   |
 | session.revoke           |      1 |     4 |     2 | system  |
-| session.search           |      6 |    17 |     6 | visible |
+| session.search           |      6 |    17 |     7 | visible |
 | session.seen             |      1 |     7 |     3 | visible |
 | session.sweep            |      1 |     7 |     2 | system  |
 | session.turn             |      1 |     5 |    13 | write   |
-| session.turns            |      1 |     5 |     3 | visible |
-| session.unflushed        |      1 |     6 |     4 | system  |
+| session.turns            |      1 |     6 |     4 | visible |
+| session.unflushed        |      1 |     7 |     5 | system  |
 | settings                 |      1 |     2 |     0 | system  |
 | skill.activate           |      1 |    10 |     4 | system  |
 | skill.append             |      1 |     9 |     6 | system  |
@@ -356,40 +364,40 @@ optimize available
 | skill.feedback           |      1 |     1 |     3 | system  |
 | skill.pin                |      1 |     8 |     3 | system  |
 | skill.supersede          |      1 |    10 |     4 | system  |
-| skills.list              |      4 |    66 |    10 | visible |
+| skills.list              |      4 |    63 |    10 | visible |
 | source.attach            |      1 |     4 |     6 | write   |
-| source.changed           |      1 |    14 |     5 | write   |
-| source.delete            |      1 |    11 |     2 | write   |
-| source.restrict          |      1 |    11 |     3 | write   |
-| source.revoke            |      1 |    11 |     2 | write   |
+| source.changed           |      1 |    21 |     5 | write   |
+| source.delete            |      1 |    21 |     2 | write   |
+| source.restrict          |      1 |    21 |     3 | write   |
+| source.revoke            |      1 |    21 |     2 | write   |
 | source.visibility        |      1 |     4 |     3 | write   |
 | stats.backfill           |      1 |    13 |     2 | system  |
 | stats.backfill.next      |      1 |     2 |     1 | system  |
-| stats.clear              |      5 |    58 |     9 | write   |
+| stats.clear              |      5 |    55 |     9 | write   |
 | stats.days               |      1 |     2 |     2 | system  |
 | stats.legs               |      1 |     2 |     1 | system  |
-| stats.store              |      5 |    39 |    10 | write   |
-| stats.top                |      1 |    38 |     8 | visible |
-| supersedes.close         |      1 |     8 |     3 | write   |
-| supersedes.link          |      1 |    38 |    10 | write   |
+| stats.store              |      5 |    37 |    10 | write   |
+| stats.top                |      1 |    36 |     8 | visible |
+| supersedes.close         |      1 |    21 |     3 | write   |
+| supersedes.link          |      1 |    36 |    10 | write   |
 | sweep.cursor             |      1 |     2 |     0 | system  |
 | sweep.next               |      1 |     8 |     7 | system  |
-| tag.exact                |      4 |    60 |     9 | visible |
-| tag.fuzzy                |      4 |    62 |     9 | visible |
-| tags.list                |      3 |    40 |    10 | visible |
-| tags.store               |      5 |    40 |    10 | write   |
+| tag.exact                |      4 |    57 |     9 | visible |
+| tag.fuzzy                |      4 |    59 |     9 | visible |
+| tags.list                |      3 |    38 |    10 | visible |
+| tags.store               |      5 |    38 |    10 | write   |
 | terms.clear              |      1 |     1 |     0 | system  |
 | terms.df                 |      1 |     3 |     1 | system  |
 | terms.list               |      1 |     2 |     0 | system  |
 | terms.names              |      1 |     3 |     1 | system  |
 | terms.private            |      1 |     3 |     1 | system  |
 | tokens.list              |      1 |     2 |     0 | system  |
-| trigrams.store           |      5 |    40 |    10 | write   |
+| trigrams.store           |      5 |    38 |    10 | write   |
 | usage.legs               |      1 |     3 |     2 | system  |
-| usage.report             |      2 |    37 |    10 | visible |
+| usage.report             |      2 |    35 |    10 | visible |
 | usage.retrieved          |      1 |     3 |     2 | system  |
 | usage.search             |      1 |     3 |     4 | system  |
-| vector.parent            |      1 |    17 |     1 | system  |
-| vector.purge             |      1 |     9 |     1 | system  |
-| vector.skip              |      1 |    17 |     2 | system  |
-| vocab.store              |      5 |    39 |    10 | write   |
+| vector.parent            |      1 |    21 |     1 | system  |
+| vector.purge             |      1 |    21 |     1 | system  |
+| vector.skip              |      1 |    21 |     2 | system  |
+| vocab.store              |      5 |    37 |    10 | write   |
