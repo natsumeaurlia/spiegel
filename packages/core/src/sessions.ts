@@ -50,6 +50,65 @@ export function balancedPool<T>(
   }
   return items.filter((x) => chosen.has(x));
 }
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const toc = /^(?:table of contents|contents|toc|index|目次|索引)$/i;
+const useful = (s?: string) =>
+  s && !toc.test(s.replace(/^\[|[\]:：\s]+$/g, "")) ? s : undefined;
+const heading = (line: string) =>
+  useful(/^#{1,6}\s+(.+?)[\s#]*$/.exec(line.trim())?.[1]);
+function compact(parts: (string | null | undefined)[]) {
+  const seen = new Set<string>();
+  const kept = parts.flatMap((p) => {
+    const s = p?.replace(/\s+/g, " ").trim();
+    if (!s || seen.has(s.toLowerCase())) return [];
+    seen.add(s.toLowerCase());
+    return [s];
+  });
+  return (
+    kept
+      .join(" | ")
+      .slice(0, 320)
+      .replace(/[\uD800-\uDBFF]$/, "") || null
+  );
+}
+/** Title, opening heading or party line, source name and date that place a chunk in its document. */
+export function extractContextHeader(
+  body: string,
+  title?: string,
+  sourceRef?: string | null,
+  mentionedAt?: number | null,
+) {
+  const lines = body.split("\n", 40).map((l) => l.trim());
+  const parties = lines.find(
+    (l) =>
+      /^between\s.+\sand\s/i.test(l) ||
+      /以下「甲」.*以下「乙」/.test(l) ||
+      (/^\[[^\]]{3,}\]$/.test(l) && useful(l)),
+  );
+  const stem = sourceRef
+    ?.split(/[\\/]/)
+    .pop()
+    ?.replace(/[?#].*$/, "")
+    .replace(/\.\w{1,5}$/, "");
+  return compact([
+    title,
+    lines.map(heading).find(Boolean),
+    parties?.slice(0, 160),
+    stem && /\p{L}/u.test(stem) && !uuid.test(stem) ? stem : null,
+    mentionedAt != null && Math.abs(mentionedAt) <= 8.64e15
+      ? new Date(mentionedAt).toISOString().slice(0, 10)
+      : null,
+  ]);
+}
+/** Each chunk keeps its document's header and the nearest heading above where it starts. */
+export function chunkHeaders(parts: string[], header: string | null) {
+  let section: string | undefined;
+  return parts.map((part) => {
+    const out = compact([header, section]);
+    for (const line of part.split("\n")) section = heading(line) ?? section;
+    return out;
+  });
+}
 export function frameTurn(current: string, previous?: string, next?: string) {
   return [previous?.slice(-160), current, next?.slice(0, 160)]
     .filter(Boolean)

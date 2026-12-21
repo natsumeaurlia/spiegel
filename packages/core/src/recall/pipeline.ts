@@ -26,6 +26,7 @@ import { tagPlan } from "../tags";
 import { queryTerms, unique } from "../text";
 import { parseTimeIntent } from "../time";
 import {
+  defaults,
   settingsStatement,
   unpack,
   reserve,
@@ -41,12 +42,17 @@ import {
   mmr,
   enoughShare,
   excerptWindows,
+  interleaveTop,
   type Legs,
   type Hit,
+  type Detail,
 } from "./ranking";
+import { imprintLeg, type ProfileRow } from "./imprint";
 import { lnChance, admit, byMargin, confirm } from "./gate";
 const PROFILE_DF_CAP = 2000;
 const PROFILE_ROW_LIMIT = 60000;
+const ARMS = ["ident", "dense", "imprint", "graph", "tag", "body_strict"];
+const profileCard = (x: RecalledMemory) => x.match_legs.includes("profile");
 const ruleEvidence = {
   R1: "identity",
   R2: "lexical",
@@ -90,15 +96,21 @@ export async function recall(
   const start = stage,
     time = now(d),
     db = d.db,
-    limit = bounded(req.limit, 8, 20);
+    limit = bounded(req.limit, 8, 50);
   check(
     typeof req.query === "string" &&
       new TextEncoder().encode(req.query).length <= 1024 &&
       (req.fill === undefined ||
         typeof req.fill === "boolean" ||
-        (Number.isInteger(req.fill) && req.fill >= 1 && req.fill <= 20)) &&
-      (req.frame === undefined || typeof req.frame === "boolean"),
+        (Number.isInteger(req.fill) && req.fill >= 1 && req.fill <= 50)) &&
+      (req.frame === undefined || typeof req.frame === "boolean") &&
+      (req.maxTokens === undefined ||
+        (Number.isInteger(req.maxTokens) && req.maxTokens > 0)),
   );
+  const cap =
+    req.maxTokens === undefined
+      ? Infinity
+      : Math.min(32000, Math.max(200, req.maxTokens));
   const frameTokens = bounded(req.frameTokens, 1200, 4000);
   const t = await safeTerms(d.privacy),
     question = scrub(d.privacy, t, req.query);
@@ -165,7 +177,50 @@ export async function recall(
     stage = end;
   };
   const legs: Legs = {};
+  let spent = 0,
+    cards: Row[] = [];
+  /** Charge an item to `maxTokens`; bodies stay whole unless the caller gives up `spanPreserve`. */
+  function fits<T extends { title: string; body: string }>(
+    v: T,
+    force = false,
+  ) {
+    const cost = Math.ceil((v.title.length + v.body.length) / 4),
+      room = (cap - spent) * 4 - v.title.length;
+    if (spent + cost <= cap) spent += cost;
+    else if (req.spanPreserve === false && room >= 200) {
+      spent = cap;
+      const units = unique([...terms.ident, ...terms.body]);
+      return {
+        ...v,
+        body: v.body.slice(
+          ...excerptWindows(v.body, units, { chars: room })[0],
+        ),
+      };
+    } else if (force) spent += cost;
+    else return null;
+    return v;
+  }
   async function finish(reason: RecallResult["abstained"]) {
+    // A profile card never grounds an answer by itself: without one it only joins the context tier.
+    const tier = out.grounded ? out.memories : out.context,
+      shown = new Set(
+        [...out.memories, ...out.open_questions, ...(out.context ?? [])].map(
+          (x) => x.id,
+        ),
+      );
+    for (const m of cards) {
+      const v = tier && !shown.has(m.id) ? fits(view(m)) : null;
+      if (v)
+        tier!.push({
+          ...v,
+          score: 0,
+          evidence: "context",
+          match_legs: ["profile"],
+          conflicts: [],
+          denied_by: [],
+          supporting: [],
+        });
+    }
     out.abstained = reason;
     explain.gate.abstained = reason;
     const k = day(time),
@@ -278,9 +333,10 @@ export async function recall(
         options,
       );
       result.memories = result.memories.filter(
-        (x) => x.score >= (req.filter?.fallback?.minScore ?? 0),
+        (x) =>
+          x.score >= (req.filter?.fallback?.minScore ?? 0) || profileCard(x),
       );
-      result.grounded = !!result.memories.length;
+      result.grounded = result.memories.some((x) => !profileCard(x));
       return result;
     }
     return finish("no_tag_match");
@@ -459,22 +515,36 @@ export async function recall(
         "visible",
       ),
     );
+  if (req.includeProfile === true)
+    queries.push(
+      stmt(
+        "recall.profile_cards",
+        sql`SELECT ${columns} FROM sp_tag_vocab v CROSS JOIN sp_memory_tags t ON t.vocab_id=v.id CROSS JOIN sp_memories m ON m.id=t.memory_id WHERE v.key='card' AND v.norm IN ('profile','timeline') AND v.scope_key IN ${ids(scopeKeys)} AND m.kind='card' AND m.lifecycle='current' AND (m.valid_from IS NULL OR m.valid_from<=${time}) AND (m.valid_until IS NULL OR m.valid_until>${time}) AND ${and(visible(d, p), scopeClause(req.scope), clean)} GROUP BY m.id ORDER BY m.updated_at DESC,m.id DESC LIMIT 2`,
+        "visible",
+      ),
+    );
   const lex = await db.batch(queries);
   mark("retrieve");
   explain.d1_round_trips++;
-  const profDocs = new Map<string, Set<number>>();
+  const profDocs = new Map<string, Set<number>>(),
+    profRows: ProfileRow[] = [];
   let profileTruncated = false;
   for (const [i, r] of lex.entries()) {
+    if (queries[i].name === "recall.profile_cards") {
+      cards = r.rows as Row[];
+      continue;
+    }
     if (queries[i].name === "recall.profile") {
       if (r.rows.length >= PROFILE_ROW_LIMIT) {
         profileTruncated = true;
         continue;
       }
-      for (const x of r.rows as { k: number; id: number; s: string }[]) {
+      for (const x of r.rows as ProfileRow[]) {
         const u = profiled[Number(x.k)];
         let set = profDocs.get(u);
         if (!set) profDocs.set(u, (set = new Set()));
         set.add(x.id);
+        profRows.push(x);
       }
       continue;
     }
@@ -486,6 +556,15 @@ export async function recall(
       (x, i) => hits.findIndex((y) => y.id === x.id) === i,
     );
   }
+  // The profile rows ignore tag, lifecycle-as-of and hard time filters, so they only rank when none applies.
+  if (
+    profRows.length &&
+    !profileTruncated &&
+    tags.predicate.sql === "1" &&
+    asOf === null &&
+    !(intent.hard && window && !options.soft)
+  )
+    legs.imprint = imprintLeg(profRows, scopeStats, c.gate.listK);
   const profiledSet = new Set(profiled);
   const avgTokens = Math.max(
     1,
@@ -548,7 +627,12 @@ export async function recall(
     }
   }
   mark("graph");
-  const ranked = fuse(legs, c).slice(0, c.select.pool);
+  const arms = ARMS.filter((l) => legs[l]?.length),
+    perLeg = c.interleave?.enabled ? (c.interleave.perLeg ?? 2) : 0;
+  const fused = fuse(legs, c),
+    ranked = perLeg
+      ? interleaveTop(fused, arms, perLeg, c.select.pool)
+      : fused.slice(0, c.select.pool);
   if (!ranked.length && intent.hard && window && !options.soft)
     return recall(d, p, req, { ...options, soft: true });
   if (!ranked.length)
@@ -556,8 +640,12 @@ export async function recall(
       (req.filter?.narrow_any?.length && req.filter.fallback?.widen)
       ? fallback()
       : finish("no_candidates");
-  const pool = ids(ranked.map((x) => x.id));
-  const [detail, relations] = await db.batch([
+  const rankedIds = JSON.stringify(ranked.map((x) => x.id)),
+    pool = ids(ranked.map((x) => x.id)),
+    scored = unique([...body, ...terms.ident]);
+  const dd = { ...defaults.rerank.drilldown!, ...c.rerank.drilldown },
+    drill = req.drilldown !== false && dd.enabled !== false;
+  const [detail, relations, deep] = await db.batch([
     stmt(
       "recall.recheck",
       sql`SELECT ${columns},f.ident_tokens,f.body_tokens FROM sp_memories m LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.id IN ${pool} AND ${where} LIMIT 60`,
@@ -568,83 +656,45 @@ export async function recall(
       sql`SELECT e.src_id a,e.dst_id b,e.relation FROM sp_edges e CROSS JOIN sp_memories ma ON ma.id=e.src_id CROSS JOIN sp_memories mb ON mb.id=e.dst_id WHERE (e.src_id IN ${pool} OR e.dst_id IN ${pool}) AND e.state='accepted' AND (e.src_version IS NULL OR e.src_version=ma.version) AND (e.dst_version IS NULL OR e.dst_version=mb.version) AND ${visible(d, p, "ma")} AND ${visible(d, p, "mb")} LIMIT 300`,
       "visible",
     ),
+    // The other chunks of the best sources, so a passage the legs missed can still reach the reranker.
+    ...(drill
+      ? [
+          stmt(
+            "recall.drilldown",
+            sql`SELECT ${columns},f.ident_tokens,f.body_tokens,j.aid FROM (SELECT a.value aid,s.scope_key k,s.source_ref r,s.source_seq q,min(a.key) o FROM json_each(${rankedIds}) a CROSS JOIN sp_memories s ON s.id=a.value WHERE s.source_ref IS NOT NULL GROUP BY s.scope_key,s.source_ref ORDER BY o LIMIT ${dd.topSources}) j CROSS JOIN sp_memories m ON m.scope_key=j.k AND m.source_ref=j.r LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.source_ref IS NOT NULL AND m.id NOT IN ${pool} AND ${where} ORDER BY (SELECT count(*) FROM json_each(${JSON.stringify(scored)}) u WHERE instr(' '||f.ident_tokens||' '||f.body_tokens||' ',' '||u.value||' ')>0) DESC,abs(coalesce(m.source_seq,0)-coalesce(j.q,0)),m.id LIMIT ${dd.maxExtra}`,
+            "visible",
+          ),
+        ]
+      : []),
   ]);
   explain.d1_round_trips++;
   const rows = new Map((detail.rows as Row[]).map((x) => [x.id, x]));
   const weights = new Map(
-    unique([...body, ...terms.ident]).map((u) => [
-      u,
-      weight(u) * (terms.ident.includes(u) ? 2 : 1),
-    ]),
+    scored.map((u) => [u, weight(u) * (terms.ident.includes(u) ? 2 : 1)]),
   );
   const sum = [...weights.values()].reduce((a, b) => a + b, 0) || 1;
   let rescued = 0;
   const fallbackRule = new Map<number, (typeof ranked)[number]["rule"]>();
-  const items = ranked
-    .flatMap((x) => {
-      const m = rows.get(x.id);
-      if (!m) return [];
-      const words = new Set((m.ident_tokens + " " + m.body_tokens).split(" "));
-      const shared = [...weights.keys()].filter((u) => words.has(u)),
-        cov = shared.reduce((a, u) => a + weights.get(u)!, 0) / sum;
-      const rare = shared.filter(
-        (u) =>
-          (!c.gate.rareDfMax || (df.get(u) ?? 0) <= c.gate.rareDfMax) &&
-          (hasIdf
-            ? weight(u) >= c.gate.rareIdf
-            : u.length >= 4 || /[一-龥ぁ-ん]/.test(u)),
-      );
-      const leg = (l: string) => x.legs.find((y) => y.leg === l);
-      const rank = leg("dense")?.rank ?? Infinity,
-        moderate = rank <= gap.moderate;
-      const nonTag = (lnE = x.ln_e ?? Infinity) => {
-        if (gateV2)
-          return admit({
-            tag: 0,
-            lnE,
-            coverage: cov,
-            denseRank: rank,
-            regime: gap.regime,
-            strongPrefix: gap.strong,
-            loneIdent: weights.size === 1 && !!leg("ident") && cov === 1,
-            temporalOnly: !weights.size && !!leg("temporal"),
-          });
-        if (
-          (rare.length &&
-            cov >= enoughShare(weights.size) &&
-            (weights.size === 1 || shared.length >= 2 || leg("body_strict"))) ||
-          // A lone identifier names what the caller wants even when a small corpus mentions it often.
-          (weights.size === 1 && leg("ident") && cov === 1) ||
-          (!weights.size && leg("temporal"))
-        )
-          return "R2";
-        if (rank <= gap.strong) return "R3";
-        if (
-          rare.length &&
-          (moderate ||
-            (leg("ident") && rare.some((u) => terms.ident.includes(u))))
-        )
-          return "R4";
-        if (
-          rescue.has(x.id) &&
-          (moderate || cov > 0 || rescue.get(x.id)! >= 2) &&
-          rescued < Math.ceil(limit / 3)
-        )
-          return "R5";
-        return null;
-      };
-      if (gateV2) {
-        const docTokens =
-          countTokens(m.ident_tokens) + countTokens(m.body_tokens);
-        const lnE = lnChance(
-          shared,
-          unitDf,
-          scopeStats.docs,
-          Math.max(1, docTokens) / avgTokens,
-        );
-        x.ln_e = Number.isFinite(lnE) ? lnE : null;
-        x.rule = admit({
-          tag: leg("tag")?.raw ?? 0,
+  const build = (x: Detail) => {
+    const m = rows.get(x.id);
+    if (!m) return [];
+    const words = new Set((m.ident_tokens + " " + m.body_tokens).split(" "));
+    const shared = [...weights.keys()].filter((u) => words.has(u)),
+      cov = shared.reduce((a, u) => a + weights.get(u)!, 0) / sum;
+    const rare = shared.filter(
+      (u) =>
+        (!c.gate.rareDfMax || (df.get(u) ?? 0) <= c.gate.rareDfMax) &&
+        (hasIdf
+          ? weight(u) >= c.gate.rareIdf
+          : u.length >= 4 || /[一-龥ぁ-ん]/.test(u)),
+    );
+    const leg = (l: string) => x.legs.find((y) => y.leg === l);
+    const rank = leg("dense")?.rank ?? Infinity,
+      moderate = rank <= gap.moderate;
+    const nonTag = (lnE = x.ln_e ?? Infinity) => {
+      if (gateV2)
+        return admit({
+          tag: 0,
           lnE,
           coverage: cov,
           denseRank: rank,
@@ -653,48 +703,117 @@ export async function recall(
           loneIdent: weights.size === 1 && !!leg("ident") && cov === 1,
           temporalOnly: !weights.size && !!leg("temporal"),
         });
-        if (x.rule === "R1") fallbackRule.set(x.id, nonTag(lnE));
-      } else if (options.baseline)
-        x.rule = options.baseline(
-          n,
-          rank,
-          leg("dense")?.raw ?? 0,
-          shared.length / (weights.size || 1),
-          !!leg("ident"),
-        )
-          ? "R2"
-          : null;
-      else if ((leg("tag")?.raw ?? 0) >= 0.5) {
-        x.rule = "R1";
-        fallbackRule.set(x.id, nonTag());
-      } else {
-        const r = nonTag();
-        if (r === "R5") rescued++;
-        x.rule = r;
-      }
-      const floor = c.decay[m.kind] ?? 0.9,
-        half =
-          m.kind === "handoff"
-            ? 30
-            : ["card", "digest", "observation"].includes(m.kind)
-              ? 90
-              : 365;
-      x.decay =
-        floor +
-        (1 - floor) *
-          2 **
-            (-Math.max(0, ref - (m.mentioned_at ?? m.created_at)) /
-              (86400000 * half));
-      x.lifecycle_factor =
-        m.lifecycle === "superseded"
-          ? 0.5
-          : m.lifecycle === "historical" && !intent.history
-            ? 0.6
-            : 1;
-      x.score *= x.decay * x.lifecycle_factor;
-      return [{ ...x, words, m }];
-    })
-    .sort((a, b) => b.score - a.score);
+      if (
+        (rare.length &&
+          cov >= enoughShare(weights.size) &&
+          (weights.size === 1 || shared.length >= 2 || leg("body_strict"))) ||
+        // A lone identifier names what the caller wants even when a small corpus mentions it often.
+        (weights.size === 1 && leg("ident") && cov === 1) ||
+        (!weights.size && leg("temporal"))
+      )
+        return "R2";
+      if (rank <= gap.strong) return "R3";
+      if (
+        rare.length &&
+        (moderate ||
+          (leg("ident") && rare.some((u) => terms.ident.includes(u))))
+      )
+        return "R4";
+      if (
+        rescue.has(x.id) &&
+        (moderate || cov > 0 || rescue.get(x.id)! >= 2) &&
+        rescued < Math.ceil(limit / 3)
+      )
+        return "R5";
+      return null;
+    };
+    if (gateV2) {
+      const docTokens =
+        countTokens(m.ident_tokens) + countTokens(m.body_tokens);
+      const lnE = lnChance(
+        shared,
+        unitDf,
+        scopeStats.docs,
+        Math.max(1, docTokens) / avgTokens,
+      );
+      x.ln_e = Number.isFinite(lnE) ? lnE : null;
+      x.rule = admit({
+        tag: leg("tag")?.raw ?? 0,
+        lnE,
+        coverage: cov,
+        denseRank: rank,
+        regime: gap.regime,
+        strongPrefix: gap.strong,
+        loneIdent: weights.size === 1 && !!leg("ident") && cov === 1,
+        temporalOnly: !weights.size && !!leg("temporal"),
+      });
+      if (x.rule === "R1") fallbackRule.set(x.id, nonTag(lnE));
+    } else if (options.baseline)
+      x.rule = options.baseline(
+        n,
+        rank,
+        leg("dense")?.raw ?? 0,
+        shared.length / (weights.size || 1),
+        !!leg("ident"),
+      )
+        ? "R2"
+        : null;
+    else if ((leg("tag")?.raw ?? 0) >= 0.5) {
+      x.rule = "R1";
+      fallbackRule.set(x.id, nonTag());
+    } else {
+      const r = nonTag();
+      if (r === "R5") rescued++;
+      x.rule = r;
+    }
+    const floor = c.decay[m.kind] ?? 0.9,
+      half =
+        m.kind === "handoff"
+          ? 30
+          : ["card", "digest", "observation"].includes(m.kind)
+            ? 90
+            : 365;
+    x.decay =
+      floor +
+      (1 - floor) *
+        2 **
+          (-Math.max(0, ref - (m.mentioned_at ?? m.created_at)) /
+            (86400000 * half));
+    x.lifecycle_factor =
+      m.lifecycle === "superseded"
+        ? 0.5
+        : m.lifecycle === "historical" && !intent.history
+          ? 0.6
+          : 1;
+    x.score *= x.decay * x.lifecycle_factor;
+    return [{ ...x, words, m, cov }];
+  };
+  const items = ranked.flatMap(build);
+  // A drilled chunk inherits its source's best fused score, scaled by how much of the query it holds.
+  const drilled = new Set<number>(),
+    anchors = new Map(ranked.map((x) => [x.id, x.score]));
+  for (const [i, m] of (
+    (deep?.rows ?? []) as (Row & { aid: number })[]
+  ).entries()) {
+    if (view(m).injection_warning) continue;
+    rows.set(m.id, m);
+    drilled.add(m.id);
+    for (const y of build({
+      id: m.id,
+      legs: [{ leg: "drilldown", rank: i + 1, raw: 0, norm: 0 }],
+      rrf: 0,
+      convex: 0,
+      beta: c.fusion.beta,
+      decay: 1,
+      lifecycle_factor: 1,
+      score: anchors.get(m.aid) ?? 0,
+      rule: null,
+      rerank_logit: null,
+      excerpt_windows: [],
+    }))
+      items.push({ ...y, score: y.score * y.cov });
+  }
+  items.sort((a, b) => b.score - a.score);
   // Within narrow_any queries, exact tag matches (>= 0.85) drop fuzzy R1 claims; demoted items keep non-tag rules.
   if (req.filter?.narrow_any?.length) {
     const tagOf = (x: (typeof items)[number]) =>
@@ -716,6 +835,7 @@ export async function recall(
     }
   }
   const lnOrder = items
+    .filter((x) => !drilled.has(x.id))
     .map((x) => x.ln_e)
     .filter((v): v is number => typeof v === "number" && Number.isFinite(v))
     .sort((a, b) => a - b);
@@ -725,12 +845,14 @@ export async function recall(
     typeof x.ln_e === "number" && byMargin(x.ln_e, lnBest, lnSecond);
   let rerankRan = false;
   // One long thread or chat may not fill the reranker's window and the answer on its own.
-  const counts = new Map<string, number>();
+  const counts = new Map<string, number>(),
+    perSource =
+      drill && req.dedupe === "none" ? dd.perSource : c.select.perSource;
   const candidates = items.filter((x) => {
     const k = x.m.source_ref ?? "#" + x.id;
     const count = counts.get(k) ?? 0;
     counts.set(k, count + 1);
-    return count < c.select.perSource;
+    return count < perSource;
   });
   if (
     budget &&
@@ -753,7 +875,17 @@ export async function recall(
           x.m,
         ]),
     );
-    for (const x of balancedPool(candidates, (v) => v.m.kind, c.rerank.max)) {
+    const balanced = balancedPool(candidates, (v) => v.m.kind, c.rerank.max);
+    const sent =
+      perLeg && candidates.length > balanced.length
+        ? interleaveTop(
+            [...balanced, ...candidates.filter((x) => !balanced.includes(x))],
+            arms,
+            perLeg,
+            c.rerank.max,
+          )
+        : balanced;
+    for (const x of sent) {
       const adjacent = (offset: number) => {
         const m = siblings.get(
           JSON.stringify([
@@ -902,9 +1034,12 @@ export async function recall(
         x.rule = confirm(x.rule, null, false, undefined, marginOf(x));
   mark("rerank");
   if (req.explain)
-    explain.results = items.map(({ m: _memory, words: _words, ...x }) => x);
+    explain.results = items.map(
+      ({ m: _memory, words: _words, cov: _cov, ...x }) => x,
+    );
+  // Drilled chunks the gate did not admit never surface: they were pulled in only for the reranker.
   const pass = candidates
-    .filter((x) => x.rule || req.abstain === "off")
+    .filter((x) => x.rule || (req.abstain === "off" && !drilled.has(x.id)))
     .sort((a, b) => b.score - a.score);
   const selected = mmr(pass, c.mmr.lambda, 60);
   const links = relations.rows as { a: number; b: number; relation: string }[];
@@ -926,17 +1061,24 @@ export async function recall(
     admittedSources = new Set<string>(),
     emitted = new Set<number>();
   let admittedCount = 0;
+  const support = (item: RecalledMemory, id: number, body: string) => {
+    const s =
+      item.supporting.length < 2 &&
+      fits({ title: "", body: body.slice(0, 300) });
+    if (s) item.supporting.push({ id, excerpt: s.body });
+  };
   for (const x of selected) {
     if (emitted.has(x.id)) continue;
-    const v = view(x.m),
-      source = v.source_ref ?? "#" + v.id,
+    const full = view(x.m),
+      source = full.source_ref ?? "#" + full.id,
       prev = sources.get(source);
     if (prev && req.dedupe !== "none") {
-      if (prev.supporting.length < 2)
-        prev.supporting.push({ id: x.id, excerpt: v.body.slice(0, 300) });
+      support(prev, x.id, full.body);
       continue;
     }
     if (out.memories.length + out.open_questions.length >= limit) continue;
+    const v = fits(full, !!x.rule && !admittedCount);
+    if (!v) continue;
     const companions = links
       .filter((e) => e.a === x.id || e.b === x.id)
       .flatMap((e) => {
@@ -970,12 +1112,13 @@ export async function recall(
     for (const m of companions) {
       if (emitted.has(m.id)) continue;
       if (out.memories.length + out.open_questions.length >= limit) {
-        if (item.supporting.length < 2)
-          item.supporting.push({ id: m.id, excerpt: m.body.slice(0, 300) });
+        support(item, m.id, m.body);
         continue;
       }
+      const shown = fits(view(m));
+      if (!shown) continue;
       const other: RecalledMemory = {
-        ...view(m),
+        ...shown,
         score: x.score,
         evidence: "graph",
         match_legs: ["companion"],
@@ -991,12 +1134,13 @@ export async function recall(
     }
   }
   if (req.fill) {
-    const fillLimit = req.fill === true ? limit : bounded(req.fill, 1, 20);
+    const fillLimit = req.fill === true ? limit : bounded(req.fill, 1, 50);
     const floor = c.gate.logitFloor;
     const ungrounded = candidates
       .filter(
         (x) =>
           !x.rule &&
+          !drilled.has(x.id) &&
           !(
             cal &&
             floor !== null &&
@@ -1011,9 +1155,11 @@ export async function recall(
     for (const x of tail) {
       if (ctxOut.length >= fillLimit) break;
       if (emitted.has(x.id)) continue;
-      const v = view(x.m),
-        source = v.source_ref ?? "#" + v.id;
+      const full = view(x.m),
+        source = full.source_ref ?? "#" + full.id;
       if (req.dedupe !== "none" && ctxSources.has(source)) continue;
+      const v = fits(full);
+      if (!v) continue;
       ctxSources.add(source);
       emitted.add(x.id);
       ctxOut.push({
@@ -1080,7 +1226,8 @@ export async function recall(
             row,
           ]),
       );
-      let budgetTokens = frameTokens;
+      const frameBudget = Math.min(frameTokens, cap - spent);
+      let budgetTokens = frameBudget;
       for (const target of targets) {
         const fr: { before?: string; after?: string } = {};
         for (const [side, offset] of [
@@ -1103,6 +1250,7 @@ export async function recall(
         }
         if (fr.before || fr.after) target.frame = fr;
       }
+      spent += frameBudget - budgetTokens;
     }
   }
   out.grounded = admittedCount > 0;

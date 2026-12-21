@@ -49,8 +49,8 @@ export function fuse(legs: Legs, c: SpiegelConfig) {
     wc = 0;
   for (const [leg, hits] of Object.entries(legs)) {
     if (!hits.length) continue;
-    const w = c.rrf.w[leg],
-      a = c.fusion.a[leg],
+    const w = c.rrf.w[leg] ?? 0,
+      a = c.fusion.a[leg] ?? 0,
       k = c.rrf.k;
     wr += w / (k + 1);
     wc += a;
@@ -90,6 +90,23 @@ export function fuse(legs: Legs, c: SpiegelConfig) {
     x.score = (1 - x.beta) * x.rrf + x.beta * x.convex;
   }
   return [...map.values()].sort((a, b) => b.score - a.score || a.id - b.id);
+}
+/** Keep the first `limit` items in order, but never drop the top `perLeg` hits of an active leg. */
+export function interleaveTop<
+  T extends { id: number; legs: { leg: string; rank: number }[] },
+>(ranked: T[], activeLegs: string[], perLeg: number, limit: number): T[] {
+  const keep = new Set<T>();
+  const lists = activeLegs.map((leg) => {
+    const rank = (x: T) => x.legs.find((l) => l.leg === leg)?.rank ?? Infinity;
+    return ranked
+      .filter((x) => rank(x) < Infinity)
+      .sort((a, b) => rank(a) - rank(b));
+  });
+  for (let r = 0; r < perLeg; r++)
+    for (const list of lists)
+      if (list[r] && keep.size < limit) keep.add(list[r]);
+  for (const x of ranked) if (keep.size < limit) keep.add(x);
+  return ranked.filter((x) => keep.has(x));
 }
 export function excerptWindows(
   text: string,

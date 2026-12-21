@@ -17,7 +17,7 @@ export interface SparseGraph {
   col: Int32Array;
   val: Float32Array;
 }
-const relationWeights: Record<string, number> = {
+export const relationWeights: Record<string, number> = {
   supersedes: 1,
   updates: 1,
   contradicts: 1,
@@ -25,6 +25,7 @@ const relationWeights: Record<string, number> = {
   evidenced_by: 0.7,
   derived_from: 0.7,
   implements: 0.7,
+  related: 0.65,
   temporal_next: 0.4,
   duplicates: 0.2,
 };

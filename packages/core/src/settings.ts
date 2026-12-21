@@ -63,9 +63,9 @@ export const defaults: SpiegelConfig = {
   night: { scopes: 4 },
   mmr: { lambda: 0.7 },
   rerank: {
-    max: 30,
-    tokens: 12000,
-    excerptChars: 600,
+    max: 40,
+    tokens: 24000,
+    excerptChars: 1800,
     closeGap: 0.15,
     weight: 0.7,
     breaker: 3,
