@@ -8,13 +8,36 @@ import {
   redactSourceRef,
   type RetainInput,
   type Health,
+  type MediaMimeType,
 } from "@natsumeaurlia/spiegel-core";
 import { deploy } from "./deploy";
 const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|brief|dream|health|sync|deploy [--url URL] [--json]\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+  "spiegel retain|recall|reflect|brief|dream|health|sync|deploy [--url URL] [--json]\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+/** The raster type named by the leading bytes, which the server checks again. */
+function rasterType(b: Uint8Array): MediaMimeType | undefined {
+  const head = Buffer.from(b.subarray(0, 12)).toString("latin1");
+  if (head.startsWith("\x89PNG\r\n\x1a\n")) return "image/png";
+  if (head.startsWith("\xff\xd8\xff")) return "image/jpeg";
+  if (/^GIF8[79]a/.test(head)) return "image/gif";
+  if (head.startsWith("RIFF") && head.slice(8) === "WEBP") return "image/webp";
+}
+async function images(paths: string[] = []) {
+  if (paths.length > 4) throw Error("Attach up to four images");
+  return Promise.all(
+    paths.map(async (path) => {
+      if ((await stat(path)).size > 5242880)
+        throw Error(path + " is larger than 5 MB");
+      const bytes = new Uint8Array(await readFile(path)),
+        mimeType = rasterType(bytes);
+      if (!mimeType)
+        throw Error(path + " is not a PNG, JPEG, WebP or GIF image");
+      return { dataBase64: Buffer.from(bytes).toString("base64"), mimeType };
+    }),
+  );
+}
 export async function main(args: string[]) {
   const {
     values: v,
@@ -52,6 +75,11 @@ export async function main(args: string[]) {
       import: string,
       with: repeat,
       "dry-run": flag,
+      image: repeat,
+      "max-tokens": string,
+      "max-subqueries": string,
+      synthesize: flag,
+      "include-profile": flag,
     },
   });
   if (v.help || !cmd) {
@@ -120,12 +148,13 @@ export async function main(args: string[]) {
     return r.text;
   };
   async function retain(i: RetainInput) {
-    if (!i.scope || !i.body) throw Error("Body and --scope are required");
+    if (!i.scope || !(i.body.trim() || i.media?.length))
+      throw Error("Body and --scope are required");
     // A source reference is an identifier, so only addresses, phone numbers and dictionary words are replaced.
     const ref = i.source && redactSourceRef(i.source.ref, terms);
     if (ref?.state === "held") throw Error("Local privacy hold");
     const source = i.source && { ...i.source, ref: ref!.text };
-    return call("retain", {
+    return call(i.media?.length ? "retain/media" : "retain", {
       ...i,
       body: scrub(i.body),
       title: i.title ? scrub(i.title) : undefined,
@@ -137,6 +166,8 @@ export async function main(args: string[]) {
   }
   switch (cmd) {
     case "retain": {
+      // Images are read and checked before the body, so a bad file fails before stdin is consumed.
+      const media = await images(v.image);
       const body =
         rest[0] && rest[0] !== "-"
           ? await readFile(rest[0], "utf8")
@@ -145,6 +176,7 @@ export async function main(args: string[]) {
         await retain({
           scope: v.scope ?? "",
           body,
+          media: media.length ? media : undefined,
           kind: v.kind as RetainInput["kind"],
           canonicalName: v.name,
           tags: v.tag,
@@ -174,6 +206,24 @@ export async function main(args: string[]) {
           explain: v.explain,
         }),
       );
+    case "reflect": {
+      const count = (k: "max-tokens" | "max-subqueries" | "limit") =>
+        v[k] ? Number(v[k]) : undefined;
+      return show(
+        await call("reflect", {
+          query: scrub(rest.join(" ")),
+          scope,
+          limit: count("limit"),
+          maxTokens: count("max-tokens"),
+          maxSubqueries: count("max-subqueries"),
+          synthesize: v.synthesize || undefined,
+          includeProfile: v["include-profile"] || undefined,
+          referenceTime: v["reference-time"],
+          timeZone: v.tz,
+          explain: v.explain,
+        }),
+      );
+    }
     case "brief": {
       const r = await call<{ text: string }>("brief", {
         scope,

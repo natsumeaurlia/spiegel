@@ -292,3 +292,154 @@ test("external HTTP reranker enforces scheme, avoids redirects, parses all forma
     globalThis.fetch = orig;
   }
 });
+test("multimodal embedding and vision send chat messages with data URIs and check every answer", async () => {
+  const calls: { model: string; input: Record<string, unknown> }[] = [];
+  let reply: unknown;
+  const ports = (extra: Partial<Env> = {}) =>
+    service(
+      env({
+        AI: {
+          async run(model, input) {
+            calls.push({ model, input: input as Record<string, unknown> });
+            return reply;
+          },
+        },
+        ...extra,
+      }),
+    );
+  const { deps, models } = ports();
+  expect(models.vision).toBe("@cf/google/gemma-4-26b-a4b-it");
+  expect(service(env({ AI: undefined })).models.vision).toBeNull();
+  const uri = "data:image/png;base64,iVBORw0KGgo=";
+  const row = (index: number, n = 768) => ({
+    index,
+    embedding: Array(n).fill(0.5),
+  });
+  reply = { data: [row(1), row(0)] };
+  const out = await deps.embedder!.embedMultimodal!([
+    { title: "Plan", text: "Whiteboard", imageDataUri: uri },
+    { imageDataUri: uri },
+  ]);
+  expect(out.map((x) => x.length)).toEqual([768, 768]);
+  expect(calls.at(-1)).toEqual({
+    model: "@cf/google/embeddinggemma-2",
+    input: {
+      messages: [
+        [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "title: Plan | text: Whiteboard" },
+              { type: "image_url", image_url: { url: uri } },
+            ],
+          },
+        ],
+        [
+          {
+            role: "user",
+            content: [{ type: "image_url", image_url: { url: uri } }],
+          },
+        ],
+      ],
+    },
+  });
+  for (const bad of [
+    { data: [row(0)] },
+    { data: [row(0, 767), row(1)] },
+    { data: [{ index: 0, embedding: [...Array(767).fill(0), NaN] }, row(1)] },
+    {},
+  ]) {
+    reply = bad;
+    await expect(
+      deps.embedder!.embedMultimodal!([{ text: "a" }, { text: "b" }]),
+    ).rejects.toThrow();
+  }
+  const seen = {
+    caption: "c".repeat(3000),
+    ocr_text: "Ship on Friday",
+    entities: ["Cloudflare"],
+    dates: ["2026-12-25"],
+    tags: Array(40).fill("diagram"),
+  };
+  reply = { choices: [{ message: { content: JSON.stringify(seen) } }] };
+  const look = await ports({
+    SPIEGEL_VISION_MODEL: "@cf/meta/llama-vision",
+  }).deps.vision!.analyzeImage({ dataUri: uri, mimeType: "image/png" });
+  expect(look).toEqual({
+    ...seen,
+    caption: "c".repeat(2000),
+    tags: Array(32).fill("diagram"),
+  });
+  const sent = calls.at(-1)!;
+  expect(sent.model).toBe("@cf/meta/llama-vision");
+  expect(sent.input.chat_template_kwargs).toBeUndefined();
+  expect(sent.input).toMatchObject({
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text" },
+          { type: "image_url", image_url: { url: uri } },
+        ],
+      },
+    ],
+    max_tokens: 1024,
+    response_format: {
+      type: "json_schema",
+      json_schema: {
+        name: "spiegel_vision",
+        strict: true,
+        schema: {
+          required: ["caption", "ocr_text", "entities", "dates", "tags"],
+          additionalProperties: false,
+        },
+      },
+    },
+  });
+  for (const bad of [
+    { choices: [{ message: { content: "a whiteboard" } }] },
+    { response: { ...seen, caption: 1 } },
+    { response: { ...seen, tags: "diagram" } },
+    { response: { ...seen, entities: [1] } },
+  ]) {
+    reply = bad;
+    await expect(
+      deps.vision!.analyzeImage({ dataUri: uri, mimeType: "image/png" }),
+    ).rejects.toThrow();
+  }
+});
+test("R2 keeps image bytes with their type and returns them as written", async () => {
+  const stored = new Map<string, { value: unknown; options?: object }>();
+  const { blobs } = service(
+    env({
+      R2: {
+        async put(k, value, options) {
+          stored.set(k, { value, options });
+        },
+        async get(k) {
+          const o = stored.get(k);
+          return o
+            ? {
+                arrayBuffer: async () => (o.value as Uint8Array).slice().buffer,
+                httpMetadata: { contentType: "image/png" },
+              }
+            : null;
+        },
+        async delete(k) {
+          stored.delete(k);
+        },
+      },
+    }),
+  ).deps;
+  const data = Uint8Array.from([0x89, 0x50, 0x4e, 0x47]);
+  await blobs!.putBytes!("media/space/a", data, "image/png", { memoryId: "1" });
+  expect(stored.get("media/space/a")?.options).toEqual({
+    httpMetadata: { contentType: "image/png" },
+    customMetadata: { memoryId: "1" },
+  });
+  expect(await blobs!.getBytes!("media/space/a")).toEqual({
+    data,
+    contentType: "image/png",
+  });
+  expect(await blobs!.getBytes!("media/space/missing")).toBeNull();
+});

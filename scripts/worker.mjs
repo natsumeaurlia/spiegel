@@ -589,6 +589,7 @@ if (serve) {
         embedding: null,
         generation: null,
         decision: null,
+        vision: null,
         rerank: "external",
       });
       const readOnlyTok = (

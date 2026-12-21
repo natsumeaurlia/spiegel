@@ -52,6 +52,8 @@ const kinds = [
   "card",
   "digest",
 ] as const satisfies readonly MemoryKind[];
+const limit = z.int().min(1).max(50),
+  maxTokens = z.int().min(500).max(32000);
 // One schema per tool: tools/list publishes it and tools/call parses with it.
 const tool = <S extends z.ZodType>(
   input: S,
@@ -79,15 +81,36 @@ const tools = {
       timeZone: str.optional(),
       scope: strs.optional(),
       filter: filter.optional(),
-      limit: z.int().optional(),
-      fill: z.boolean().optional(),
+      limit: limit.optional(),
+      fill: z.union([z.boolean(), limit]).optional(),
       frame: z.boolean().optional(),
       frameTokens: z.int().min(1).max(4000).optional(),
+      maxTokens: maxTokens.optional(),
+      includeProfile: z.boolean().optional(),
+      drilldown: z.boolean().optional(),
+      spanPreserve: z.boolean().optional(),
       explain: z.boolean().optional(),
       focus: z.enum(["open", "named"]).optional(),
       audience: strs.optional(),
     }),
     (api, p, a) => api.recall(p, a),
+  ),
+  reflect: tool(
+    z.looseObject({
+      query: str,
+      scope: strs.optional(),
+      referenceTime: z.union([str, z.number()]).optional(),
+      timeZone: str.optional(),
+      filter: filter.optional(),
+      limit: limit.optional(),
+      maxTokens: maxTokens.optional(),
+      maxSubqueries: z.int().min(1).max(3).optional(),
+      synthesize: z.boolean().optional(),
+      includeProfile: z.boolean().optional(),
+      audience: strs.optional(),
+      explain: z.boolean().optional(),
+    }),
+    (api, p, a) => api.reflect(p, a),
   ),
   retain: tool(
     z.looseObject({
@@ -182,10 +205,6 @@ const listed = Object.entries(tools).map(([name, t]) => {
         delete schema.anyOf;
         schema.type = "string";
       }
-      if (path.at(-1) === "fill") {
-        delete schema.anyOf;
-        schema.type = "boolean";
-      }
       if (schema.anyOf && ["id", "version"].includes(String(path.at(-1)))) {
         delete schema.anyOf;
         schema.type = "integer";
@@ -195,8 +214,6 @@ const listed = Object.entries(tools).map(([name, t]) => {
       if (schema.type === "integer") {
         if (schema.minimum === Number.MIN_SAFE_INTEGER) delete schema.minimum;
         if (schema.maximum === Number.MAX_SAFE_INTEGER) delete schema.maximum;
-        if (path.at(-1) === "limit")
-          Object.assign(schema, { minimum: 1, maximum: 20 });
         if (path.at(-1) === "tokens") schema.minimum = 1;
       }
     },
@@ -208,11 +225,13 @@ const listed = Object.entries(tools).map(([name, t]) => {
       description:
         name === "recall"
           ? "recall in authorized scopes (optional fill adds ungrounded context, frame attaches adjacent chunks)"
-          : name === "audit_trajectory"
-            ? "audit an agent trajectory against recalled memories for grounding, rule violations and prompt injection"
-            : name === "distill"
-              ? "scan a session transcript and propose durable long-term memories for human review"
-              : name.replaceAll("_", " ") + " in authorized scopes",
+          : name === "reflect"
+            ? "two-step recall in authorized scopes: splits the question into subqueries, merges the evidence and lists missing aspects"
+            : name === "audit_trajectory"
+              ? "audit an agent trajectory against recalled memories for grounding, rule violations and prompt injection"
+              : name === "distill"
+                ? "scan a session transcript and propose durable long-term memories for human review"
+                : name.replaceAll("_", " ") + " in authorized scopes",
       inputSchema: { type: "object", properties, required },
     },
   };
