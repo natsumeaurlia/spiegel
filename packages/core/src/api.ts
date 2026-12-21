@@ -475,6 +475,13 @@ function admin(d: SpiegelDeps): AdminApi {
         changes.push(k + "=?");
         values.push(typeof v === "boolean" ? +v : v!);
       }
+      if (patch.auto_approve_agent_writes !== undefined) {
+        check(typeof patch.auto_approve_agent_writes === "boolean");
+        changes.push(
+          "config_json=json_set(config_json,'$.autoApproveAgentWrites',json(?))",
+        );
+        values.push(JSON.stringify(patch.auto_approve_agent_writes));
+      }
       const consent =
         patch.consent_at !== undefined ? !!patch.consent_at : !!prev.consent_at;
       const rotate =

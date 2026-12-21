@@ -28,6 +28,7 @@ export {
   defaults,
   freePreset,
   withPreset,
+  settings,
   timed,
   calibrationKey,
   logit,

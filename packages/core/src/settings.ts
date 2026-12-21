@@ -165,7 +165,10 @@ export const logit = (p: number) => {
   const x = Math.min(1 - 1e-6, Math.max(1e-6, p));
   return Math.log(x / (1 - x));
 };
-export type SettingsRow = Omit<Settings, "config"> & {
+export type SettingsRow = Omit<
+  Settings,
+  "config" | "auto_approve_agent_writes"
+> & {
   config_json: string;
   brief_epoch: number;
   brief_epoch_at: number;
@@ -174,6 +177,11 @@ export type SettingsRow = Omit<Settings, "config"> & {
 };
 export function unpack(r: SettingsRow, d: SpiegelDeps) {
   const { config_json, ...x } = r;
+  const stored = JSON.parse(config_json) as Record<string, unknown>;
+  const auto_approve_agent_writes =
+    typeof stored.autoApproveAgentWrites === "boolean"
+      ? stored.autoApproveAgentWrites
+      : !!d.config?.autoApproveAgentWrites;
   return {
     ...x,
     enabled: !!r.enabled,
@@ -181,10 +189,12 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
     vector_enabled: !!r.vector_enabled,
     blob_enabled: !!r.blob_enabled,
     agent_memory_enabled: !!r.agent_memory_enabled,
+    auto_approve_agent_writes,
     config: {
       ...defaults,
-      ...JSON.parse(config_json),
+      ...stored,
       ...d.config,
+      autoApproveAgentWrites: auto_approve_agent_writes,
     } as SpiegelConfig,
   };
 }

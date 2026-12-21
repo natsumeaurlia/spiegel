@@ -1371,6 +1371,7 @@ function Preferences({ reload }: Props) {
           submit={async (v) => {
             const patch: Record<string, unknown> = {
               rerank_mode: v.rerank_mode,
+              auto_approve_agent_writes: !!v.auto_approve_agent_writes,
             };
             for (const k of flags)
               patch[k] =
@@ -1391,6 +1392,23 @@ function Preferences({ reload }: Props) {
             ))}
           </div>
           <p>Removing consent queues deletion of existing copies.</p>
+          <div class="row">
+            <label>
+              <input
+                type="checkbox"
+                name="auto_approve_agent_writes"
+                defaultChecked={!!s.auto_approve_agent_writes}
+              />{" "}
+              Auto-approve clean MCP and agent writes
+            </label>
+          </div>
+          <p>
+            Applies to clean or redacted MCP retain/append_session, agent
+            retain, session flushes and distill. Privacy holds (held), prompt
+            injection detections and derived cards still require review.
+            Toggling this setting does not rotate consent or remove external
+            copies.
+          </p>
           <div class="row">
             {limits.map((k) => (
               <label>

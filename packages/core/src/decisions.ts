@@ -617,7 +617,7 @@ export async function distill(
         kind: candidate.kind,
         title: candidate.title,
         body: candidate.body,
-        status: "proposed",
+        status: s.auto_approve_agent_writes ? undefined : "proposed",
         source: req.source ? { ...req.source, seq: w.index } : undefined,
       });
       if (saved.memories[0]) {

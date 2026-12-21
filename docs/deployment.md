@@ -89,7 +89,7 @@ curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/tokens \
   --data '{"label":"laptop agent","grants":["read","write"],"scopeKeys":["space"]}'
 ```
 
-- `grants` is a subset of `read`, `write` and `write:approved`. Memories written with an agent token are always proposals; they reach recall after the owner approves them on the Review page.
+- `grants` is a subset of `read`, `write` and `write:approved`. By default, memories written with an agent token are proposals; they reach recall after the owner approves them on the Review page, or immediately when `auto_approve_agent_writes` is enabled on Settings (privacy holds, prompt-injection detections and derived records still require review).
 - `scopeKeys` must be scopes the owner can see. Each token also gets a private `agent:` scope.
 - Add `expiresAt` (a future time in milliseconds since the epoch, as an integer) to make the token expire. `label` is at most 128 characters and cannot be `dashboard`, which marks dashboard sessions.
 
@@ -97,7 +97,7 @@ curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/tokens \
 
 ## Clients
 
-- MCP: `POST /mcp` with `Authorization: Bearer TOKEN`. Templates for common clients are in `AI_Instructions/`. Writes through MCP are always proposals, even with the owner token.
+- MCP: `POST /mcp` with `Authorization: Bearer TOKEN`. Templates for common clients are in `AI_Instructions/`. By default, writes through MCP (`spiegel_retain` and `spiegel_append_session` auto-flushes) are proposals even with the owner token; enabling `auto_approve_agent_writes` lets clean or redacted writes land approved immediately while keeping privacy holds and prompt-injection detections in review.
 - CLI: set `SPIEGEL_URL` and `SPIEGEL_TOKEN`, or write both to `~/.config/spiegel/config.json` with mode `0600`. `--token` also works but stays in shell history and process lists. The CLI refuses plain HTTP except for loopback hosts, and checks retained text and recall, reflect and brief questions with the privacy redactor before sending them. `spiegel health` reads the health and settings endpoints, which need the owner token.
 
 The CLI commands are `retain`, `recall`, `reflect`, `brief`, `dream`, `health`, `sync`, `sessions` and `deploy`. Three came with v3:
@@ -141,9 +141,9 @@ spiegel sessions flush build-42
 
 A session ID matches `^[a-zA-Z0-9._:@-]{1,128}$` and cannot be `.` or `..`; any other ID is refused with 400 before the grant check, and IDs matching an e-mail address, phone number (including hyphen- or underscore-prefixed forms) or server private term are rejected with 409 `PRIVACY_HOLD` on the server (the CLI checks e-mail and phone patterns locally before sending). One ID can exist in several scopes: single-session `GET`, `POST /flush` and `DELETE` without `scope` return 409 `CONFLICT`, whereas `POST /api/sessions/search` with omitted `scope` searches across all of the caller's readable scopes. Request bodies are limited to 256 KB (413). `POST /api/sessions/search` is a read route registered before the `:sessionId` routes: `POST` always searches, and `GET /api/sessions/search` opens a session named `search`.
 
-Every session flush (REST, CLI, dashboard Flush button, MCP `spiegel_append_session` and the idle cron flush) writes `status: "proposed"` so turns appended by an agent are never promoted to approved memories without review. Expired turns are filtered immediately on read, search and flush.
+By default, every session flush (REST, CLI, dashboard Flush button, MCP `spiegel_append_session` and the idle cron flush) writes `status: "proposed"` so turns appended by an agent are never promoted to approved memories without review. When `auto_approve_agent_writes` is enabled (and the caller does not pass `status: "proposed"`), clean or redacted flushes commit as approved immediately; privacy holds and prompt-injection detections still stay proposed. Expired turns are filtered immediately on read, search and flush.
 
-MCP adds `spiegel_list_sessions` (`scope`, `limit` 1–100, `cursor`), `spiegel_search_sessions` (`query` up to 1,024 non-whitespace characters, `scope`, `sessionId`, `role`, `after`, `before`, `limit` 1–50, `contextTurns` 0–5) and `spiegel_get_session` (`sessionId`, `scope`, `afterSeq`, `limit` 1–200) for the `read` grant, and `spiegel_append_session` (`scope`, `sessionId`, `messages`, `turnEnd`, `session`) for the `write` grant. MCP has no flush or delete tool, and `spiegel_append_session` always passes `status: "proposed"`. `spiegel_recall`, `spiegel_reflect` and `spiegel_search_sessions` share the unified 1,024-character query limit with the core library.
+MCP adds `spiegel_list_sessions` (`scope`, `limit` 1–100, `cursor`), `spiegel_search_sessions` (`query` up to 1,024 non-whitespace characters, `scope`, `sessionId`, `role`, `after`, `before`, `limit` 1–50, `contextTurns` 0–5) and `spiegel_get_session` (`sessionId`, `scope`, `afterSeq`, `limit` 1–200) for the `read` grant, and `spiegel_append_session` (`scope`, `sessionId`, `messages`, `turnEnd`, `session`) for the `write` grant. MCP has no flush or delete tool, and `spiegel_append_session` passes `status: "proposed"` unless `auto_approve_agent_writes` is enabled. `spiegel_recall`, `spiegel_reflect` and `spiegel_search_sessions` share the unified 1,024-character query limit with the core library.
 
 The dashboard's Sessions tab lists sessions with their mode (learning or search-only), chunking and flush progress, opens a session's turns 200 at a time with tool output folded, searches turns as you type and has a Flush button for learning sessions with unflushed turns.
 
@@ -179,6 +179,8 @@ Workers AI models are chosen with these variables. Leave them unset to use the d
 | `SPIEGEL_GENERATION_MODEL` | `@cf/google/gemma-4-26b-a4b-it` | Scope label extraction, atomic fact extraction, profile and timeline cards                                                     |
 | `SPIEGEL_DECISION_MODEL`   | `@cf/google/gemma-4-26b-a4b-it` | `/api/decide`, `/api/audit-trajectory`, `/api/distill`, the nightly relation judge and the `reflect` planner                   |
 | `SPIEGEL_VISION_MODEL`     | `@cf/google/gemma-4-26b-a4b-it` | Captions and OCR text of retained images                                                                                       |
+
+`SPIEGEL_AUTO_APPROVE_AGENT_WRITES` (`"true"` or `"1"`, default unset/`false`) sets the default for `auto_approve_agent_writes` when `sp_settings.config_json` does not store an explicit boolean. The Settings toggle (`PATCH /api/settings` with `{ "auto_approve_agent_writes": true|false }`) stores `$.autoApproveAgentWrites` in `config_json`, overrides the environment default, and never rotates `consent_generation` or revokes external copies.
 
 Generation, decision and vision calls use strict fixed-object JSON schemas (`chat_template_kwargs: { enable_thinking: false }` for `gemma-4` and `qwen3` models). Background generation, decision and vision calls reserve tokens against `daily_calls` and `daily_tokens` (each image reserves 1,500 tokens for its vision call), while `reflect`'s planner and synthesizer reserve tokens against the `search` budget (`search_daily_calls` and `search_daily_tokens`). When the budget runs out, fact extraction waits until a minute after the next UTC midnight without using up a retry, images are stored without a caption (`degraded_vision`) and reflect returns its first pass (`degraded.reflect`).
 

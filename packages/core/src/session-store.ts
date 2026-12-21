@@ -1,4 +1,5 @@
 import type {
+  MemoryStatus,
   Principal,
   PrivacyTerms,
   SpiegelDeps,
@@ -652,7 +653,7 @@ async function flushSession(
   p: Principal,
   s: SessionRow,
   force = false,
-  opts: { maxChunks?: number; d1Budget?: number } = {},
+  opts: { maxChunks?: number; d1Budget?: number; status?: "proposed" } = {},
   meta?: { calls: number; worked: boolean },
 ): Promise<SessionFlushResult> {
   const maxChunks = bounded(opts.maxChunks, 16, 100);
@@ -775,9 +776,14 @@ async function flushSession(
             ),
         )
       : allUnits;
-    const extractFacts = units.length
-      ? unpack(settingsRes.rows[0] as SettingsRow, fd).config.extract?.enabled
+    const flushSettings = units.length
+      ? unpack(settingsRes.rows[0] as SettingsRow, fd)
       : undefined;
+    const extractFacts = flushSettings?.config.extract?.enabled;
+    const flushStatus: MemoryStatus | undefined =
+      flushSettings?.auto_approve_agent_writes && opts.status !== "proposed"
+        ? undefined
+        : "proposed";
     const memories = store(fd);
     const nextBatch = fresh.flush_batch + 1;
     let curFlushedSeq = fresh.flushed_seq;
@@ -861,7 +867,7 @@ async function flushSession(
           },
           idempotencyKey,
           mentionedAt: u.start,
-          status: "proposed",
+          status: flushStatus,
           extractFacts,
         },
         {
@@ -1255,7 +1261,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       if (advanced.document_enabled && advanced.pending_turn_ends >= 10)
         try {
           result.retained = (
-            await flushSession(d, p, advanced, false)
+            await flushSession(d, p, advanced, false, { status: req.status })
           ).retained;
           result.flushed = true;
         } catch {
@@ -1402,6 +1408,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       return flushSession(d, p, s, opts.force, {
         maxChunks: opts.maxChunks,
         d1Budget: opts.d1Budget,
+        status: opts.status,
       });
     },
     async remove(p, sessionId, opts = {}) {

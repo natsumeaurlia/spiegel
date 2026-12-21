@@ -807,6 +807,7 @@ export interface Settings {
   vector_enabled: boolean;
   blob_enabled: boolean;
   agent_memory_enabled: boolean;
+  auto_approve_agent_writes: boolean;
   rerank_mode: "off" | "auto" | "on";
   consent_at: number | null;
   consent_by: string | null;
@@ -899,6 +900,8 @@ export interface SpiegelConfig {
   /** Work one cron run may do. The `free` preset fits the Workers Free plan. */
   runtime?: RuntimeConfig;
   vector?: VectorConfig;
+  /** Default value for auto-approving clean MCP/agent writes when unset in sp_settings.config_json. */
+  autoApproveAgentWrites?: boolean;
 }
 export interface RuntimeConfig {
   preset: "paid" | "free";

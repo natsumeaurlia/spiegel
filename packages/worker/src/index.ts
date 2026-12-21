@@ -14,6 +14,7 @@ import {
   internal,
   ensureSchema,
   hash,
+  settings,
   type PrincipalClaim,
   type SpiegelRpcStub,
   type RetainInput,
@@ -60,7 +61,7 @@ async function open(e: Env) {
 type P = Principal & { tokenId: number };
 type App = {
   Bindings: Env;
-  Variables: Omit<Awaited<ReturnType<typeof open>>, "deps"> & {
+  Variables: Awaited<ReturnType<typeof open>> & {
     ip: string;
     // Parsed JSON; core validates each request type.
     body: any;
@@ -229,9 +230,10 @@ app.use(async (c, next) => {
   check(!origin || origin === new URL(c.req.url).origin, "FORBIDDEN");
   if (path === "/mcp" && c.req.method !== "POST")
     return c.body(null, 405, { Allow: "POST", "Cache-Control": "no-store" });
-  const { db, api, externalRerank, models } = await open(c.env);
+  const { db, api, deps, externalRerank, models } = await open(c.env);
   c.set("db", db);
   c.set("api", api);
+  c.set("deps", deps);
   c.set("externalRerank", externalRerank);
   c.set("models", models);
   if (bodied(c))
@@ -317,7 +319,10 @@ app.post("/api/session", async (c) => {
 app.post("/mcp", (c) => {
   const version = c.req.header("MCP-Protocol-Version");
   check(!version || versions.includes(version));
-  return mcp(c.var.api, c.var.p, c.var.body);
+  return mcp(c.var.api, c.var.p, c.var.body, {
+    autoApprove: async () =>
+      (await settings(c.var.deps)).auto_approve_agent_writes,
+  });
 });
 // A resource path checks its id before the grant, so a malformed id is a 400 for every token.
 for (const path of [

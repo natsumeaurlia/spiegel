@@ -58,6 +58,7 @@ import { detectInstructionInjection } from "./poisoning";
 import { splitSession, chunkHeaders, extractContextHeader } from "./sessions";
 import { parseTimeIntent } from "./time";
 import { redactSourceRef } from "./redact";
+import { settings } from "./settings";
 export const now = (d: SpiegelDeps) => (d.clock ?? Date.now)();
 export const scopeClause = (scope?: string[]) =>
   scope ? sql`m.scope_key IN ${ids(scope)}` : raw("1");
@@ -491,12 +492,21 @@ export function store(d: SpiegelDeps) {
       state = "held";
       f.privacy_state = "held";
     }
-    const status: MemoryStatus =
+    let status: MemoryStatus =
       injection ||
       (state === "held" && (!i.confirmPrivacy || !terms)) ||
       isDerived
         ? "proposed"
         : decision.status;
+    if (
+      !injection &&
+      state !== "held" &&
+      !isDerived &&
+      i.status !== "proposed" &&
+      status === "proposed" &&
+      (await settings(d)).auto_approve_agent_writes
+    )
+      status = "approved";
     const content = await hash(JSON.stringify([f, tags]));
     const fp =
       derived?.fingerprint ??

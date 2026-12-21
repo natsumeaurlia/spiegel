@@ -55,6 +55,8 @@ export interface Env {
   SPIEGEL_TIER?: "paid" | "free";
   /** 128, 256, 512 or 768: the leading dimensions an embedding keeps. Must match the Vectorize index. */
   SPIEGEL_EMBEDDING_DIMS?: string;
+  /** `true` or `1` defaults clean MCP and agent writes to auto-approval unless overridden in Settings. */
+  SPIEGEL_AUTO_APPROVE_AGENT_WRITES?: string;
 }
 /**
  * Takes the leading `dims` Matryoshka components of an embedding.
@@ -264,8 +266,14 @@ export function service(e: Env) {
   const free = e.SPIEGEL_TIER === "free",
     dims = Number(e.SPIEGEL_EMBEDDING_DIMS ?? (free ? 256 : 768));
   check([128, 256, 512, 768].includes(dims), "SPIEGEL_EMBEDDING_DIMS");
+  const autoApproveEnv =
+    e.SPIEGEL_AUTO_APPROVE_AGENT_WRITES === "true" ||
+    e.SPIEGEL_AUTO_APPROVE_AGENT_WRITES === "1";
   const db = d1(e.DB),
-    config = withPreset(e.SPIEGEL_TIER),
+    config = withPreset(
+      e.SPIEGEL_TIER,
+      autoApproveEnv ? { autoApproveAgentWrites: true } : undefined,
+    ),
     d: SpiegelDeps = {
       db,
       privacy: defaultPrivacy(db),

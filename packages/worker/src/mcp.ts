@@ -90,15 +90,21 @@ const sessionConfig = z.looseObject({
   title: str.max(200).optional(),
   metadata: z.looseObject({}).optional(),
 });
+type ToolContext = { autoApprove: () => Promise<boolean> };
 // One schema per tool: tools/list publishes it and tools/call parses with it.
 const tool = <S extends z.ZodType>(
   input: S,
-  run: (api: Spiegel, p: Principal, a: z.infer<S>) => Promise<unknown>,
+  run: (
+    api: Spiegel,
+    p: Principal,
+    a: z.infer<S>,
+    ctx: ToolContext,
+  ) => Promise<unknown>,
   grant: "read" | "write" = "read",
 ) => ({
   input,
   grant,
-  call(api: Spiegel, p: Principal, raw: unknown) {
+  call(api: Spiegel, p: Principal, raw: unknown, ctx: ToolContext) {
     // Optional arguments sent by generators as null behave like omissions.
     // Required fields stay required, including identifiers that coerce null to zero.
     check(raw !== null && typeof raw === "object" && !Array.isArray(raw));
@@ -106,7 +112,7 @@ const tool = <S extends z.ZodType>(
       Object.fromEntries(Object.entries(raw).filter(([, v]) => v !== null)),
     );
     check(a.success);
-    return run(api, p, a.data);
+    return run(api, p, a.data, ctx);
   },
 });
 const tools = {
@@ -167,8 +173,12 @@ const tools = {
         })
         .optional(),
     }),
-    // An MCP client acts for the token holder unattended, so its writes wait for review even with an owner token.
-    (api, p, a) => api.retain(p, { ...a, status: "proposed" }),
+    // Unattended MCP writes wait for review unless the owner enabled auto_approve_agent_writes.
+    async (api, p, a, ctx) =>
+      api.retain(
+        p,
+        (await ctx.autoApprove()) ? a : { ...a, status: "proposed" },
+      ),
     "write",
   ),
   brief: tool(
@@ -269,8 +279,12 @@ const tools = {
       turnEnd: z.boolean().optional(),
       session: sessionConfig.optional(),
     }),
-    // An MCP client acts for the token holder unattended, so auto-flushed memories wait for review even with an owner token.
-    (api, p, a) => api.sessions.append(p, { ...a, status: "proposed" }),
+    // Unattended MCP session auto-flushes wait for review unless the owner enabled auto_approve_agent_writes.
+    async (api, p, a, ctx) =>
+      api.sessions.append(
+        p,
+        (await ctx.autoApprove()) ? a : { ...a, status: "proposed" },
+      ),
     "write",
   ),
 };
@@ -334,6 +348,9 @@ const listed = Object.entries(tools).map(([name, t]) => {
     },
   };
 });
+export interface McpOptions {
+  autoApprove?: boolean | (() => boolean | Promise<boolean>);
+}
 export async function mcp(
   api: Spiegel,
   p: Principal,
@@ -347,6 +364,7 @@ export async function mcp(
       arguments?: Record<string, unknown>;
     };
   },
+  opts: McpOptions = {},
 ) {
   const base = { jsonrpc: "2.0", id: b.id ?? null },
     ok = (result: unknown) => Response.json({ ...base, result }),
@@ -376,7 +394,20 @@ export async function mcp(
     : undefined;
   check(can(p, t?.grant ?? "read"), "FORBIDDEN");
   if (!t) return error(-32602, "Unknown tool");
-  const value = await t.call(api, p, b.params?.arguments ?? {});
+  let cachedAutoApprove: Promise<boolean> | undefined;
+  const ctx: ToolContext = {
+    autoApprove() {
+      if (!cachedAutoApprove) {
+        const source = opts.autoApprove;
+        cachedAutoApprove =
+          typeof source === "function"
+            ? Promise.resolve(source()).then(Boolean)
+            : Promise.resolve(!!source);
+      }
+      return cachedAutoApprove;
+    },
+  };
+  const value = await t.call(api, p, b.params?.arguments ?? {}, ctx);
   return ok({
     content: [
       { type: "text", text: boundary + "\n" + quote(JSON.stringify(value)) },
