@@ -576,8 +576,8 @@ test("MCP published schemas match real SQLite-backed core boundaries", async () 
   const acceptedQueries = [
     "a".repeat(1024),
     "あ".repeat(341),
-    // ENABLE_AFTER_S1_MERGE: "あ".repeat(342),
-    // ENABLE_AFTER_S1_MERGE: "あ".repeat(1024),
+    "あ".repeat(342),
+    "あ".repeat(1024),
   ];
   const rejectedQueries = ["a".repeat(1025), "あ".repeat(1025)];
   for (const toolName of [
