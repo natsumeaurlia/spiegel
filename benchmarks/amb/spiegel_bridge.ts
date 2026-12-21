@@ -187,6 +187,10 @@ async function search(
         vectors.push({ id, partition: m.scope_key, values: vs[idx] });
       });
     }
+  } else if (input.queries.some((q) => q.rerank !== "off")) {
+    h.exec(
+      "UPDATE sp_settings SET ai_enabled=1,vector_enabled=0,consent_at=1,search_daily_calls=10000000,search_daily_tokens=10000000000",
+    );
   }
   const result = [];
   for (const req of input.queries) {
