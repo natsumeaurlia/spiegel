@@ -153,10 +153,14 @@ export async function extractAtomicFactsBatch(
     budget?: true;
   } = { created: 0, skipped_held: 0, degraded: false };
   if (!d.generator || !s.enabled || !s.ai_enabled || !s.consent_at) return out;
+  const startTime = now(d);
   const open = items.filter(
     (m) =>
       m.status === "approved" &&
       !m.owner_suspended &&
+      m.lifecycle === "current" &&
+      (m.valid_until == null || m.valid_until > startTime) &&
+      (m.expires_at == null || m.expires_at > startTime) &&
       !["digest", "dream", "ai"].includes(m.origin) &&
       ["clean", "redacted"].includes(m.privacy_state),
   );
@@ -325,7 +329,7 @@ export async function extractAtomicFactsBatch(
             "fact.insert",
             sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,lifecycle,mentioned_at,valid_from,valid_until,expires_at,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(names.join(","))})
  SELECT ${marker},p.scope_key,p.is_internal,p.owner_ref,'ai',${status === "approved" ? m.authority : "candidate"},${status},${await hash(JSON.stringify([fields, kept]))},${fp},p.source_ref,p.source_seq,p.lifecycle,p.mentioned_at,p.valid_from,p.valid_until,p.expires_at,'system',${status === "approved" ? m.approved_by : null},${status === "approved" ? time : null},${time},${time},${raw(names.map(() => "?").join(","), ...Object.values(fields))}
- FROM sp_memories p WHERE p.id=${m.id} AND p.version=${m.version} AND p.scope_generation=${m.scope_generation} AND p.status='approved' AND p.privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id`,
+ FROM sp_memories p WHERE p.id=${m.id} AND p.version=${m.version} AND p.scope_generation=${m.scope_generation} AND p.status='approved' AND p.privacy_state IN ('clean','redacted') AND p.lifecycle='current' AND (p.valid_until IS NULL OR p.valid_until>${time}) AND (p.expires_at IS NULL OR p.expires_at>${time}) AND NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=p.owner_ref AND sp.state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id`,
           ),
           put(
             "fact.revision",
@@ -367,14 +371,16 @@ export async function extractAtomicFactsBatch(
     }
     if (out.budget) break;
   }
-  if (marked.length)
+  if (marked.length) {
+    const markTime = now(d);
     await d.db.batch(
       marked.map((m) =>
         stmt(
           "fact.extracted",
-          sql`INSERT INTO sp_memory_state(memory_id,extracted_version) SELECT id,version FROM sp_memories WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} ON CONFLICT(memory_id) DO UPDATE SET extracted_version=excluded.extracted_version`,
+          sql`INSERT INTO sp_memory_state(memory_id,extracted_version) SELECT id,version FROM sp_memories WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} AND status='approved' AND privacy_state IN ('clean','redacted') AND lifecycle='current' AND (valid_until IS NULL OR valid_until>${markTime}) AND (expires_at IS NULL OR expires_at>${markTime}) AND NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=sp_memories.owner_ref AND sp.state='suspended') ON CONFLICT(memory_id) DO UPDATE SET extracted_version=excluded.extracted_version`,
         ),
       ),
     );
+  }
   return out;
 }

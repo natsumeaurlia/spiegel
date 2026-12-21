@@ -1,4 +1,13 @@
-import type { SpiegelDeps, JobsApi, Settings, Statement } from "./types";
+import type {
+  SpiegelDeps,
+  JobsApi,
+  Settings,
+  Statement,
+  SqlDriver,
+  SqlValue,
+  PrivacyPolicy,
+  PrivacyTerms,
+} from "./types";
 import { sql, stmt, raw, read, write, day, bounded, check } from "./driver";
 import { columns, type Row, safeTerms, scrub } from "./policy";
 import { now, indexStatements } from "./store";
@@ -49,18 +58,32 @@ async function remove(d: SpiegelDeps, r: Removal) {
  * already holds a vector of its own.
  */
 const covered = sql`EXISTS(SELECT 1 FROM sp_memory_state x WHERE x.memory_id=p.id AND x.extracted_version=p.version) AND NOT EXISTS(SELECT 1 FROM sp_media_assets a WHERE a.memory_id=p.id) AND EXISTS(SELECT 1 FROM sp_edges e CROSS JOIN sp_memories f ON f.id=e.src_id WHERE e.dst_id=p.id AND e.dst_version=p.version AND e.relation='derived_from' AND f.status='approved' AND f.vector_id IS NOT NULL)`;
+const validAiParents = (memoryId: number, time: number) =>
+  sql`(EXISTS(SELECT 1 FROM sp_digest_members dm WHERE dm.digest_id=${memoryId}) AND NOT EXISTS(SELECT 1 FROM sp_digest_members dm LEFT JOIN sp_memories pm ON pm.id=dm.memory_id WHERE dm.digest_id=${memoryId} AND ((pm.id IS NULL OR pm.status<>'approved' OR pm.privacy_state NOT IN ('clean','redacted') OR pm.lifecycle<>'current') OR (pm.version<>dm.memory_version OR pm.expires_at<=${time} OR pm.valid_until<=${time} OR EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=pm.owner_ref AND sp.state='suspended')))))`;
 export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
   const target = await d.privacy.outbound(m, s);
+  const startTime = now(d);
   if (
     !target ||
     !s.enabled ||
     !s.consent_at ||
     m.status !== "approved" ||
     m.owner_suspended ||
+    (m.expires_at != null && m.expires_at <= startTime) ||
     !["clean", "redacted"].includes(m.privacy_state) ||
     ["digest", "dream"].includes(m.origin)
   )
     return;
+  if (m.origin === "ai") {
+    const ok = await read<{ ok: number }>(
+      d.db,
+      stmt(
+        "copy.parents",
+        sql`SELECT 1 ok FROM sp_memories m WHERE m.id=${m.id} AND m.version=${m.version} AND m.scope_generation=${m.scope_generation} AND m.status='approved' AND m.privacy_state IN ('clean','redacted') AND (m.expires_at IS NULL OR m.expires_at>${startTime}) AND ${validAiParents(m.id, startTime)} LIMIT 1`,
+      ),
+    );
+    if (!ok.length) return;
+  }
   const id = `sp-m${m.id}-v${m.version}-g${m.scope_generation}`,
     part = d.scope.partitionOf(m.scope_key);
   const body = [target.title, target.body].filter(Boolean).join("\n");
@@ -89,25 +112,30 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
     try {
       await operation();
       const col = raw(field);
+      const commitTime = now(d);
+      const aiGuard =
+        m.origin === "ai"
+          ? sql` AND ${validAiParents(m.id, commitTime)}`
+          : raw("");
       const res = await d.db.batch([
         stmt(
           "copy.commit",
-          sql`UPDATE sp_memories SET ${col}=${ref},sync_state='synced' WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} AND status='approved' AND privacy_state IN ('clean','redacted') AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=sp_memories.owner_ref AND state='suspended') AND EXISTS(SELECT 1 FROM sp_settings WHERE enabled=1 AND consent_generation=${s.consent_generation} AND consent_at IS NOT NULL AND ${raw(kind + "_enabled")}=1)`,
+          sql`UPDATE sp_memories SET ${col}=${ref},sync_state='synced' WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} AND status='approved' AND privacy_state IN ('clean','redacted') AND (expires_at IS NULL OR expires_at>${commitTime}) AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=sp_memories.owner_ref AND state='suspended') AND EXISTS(SELECT 1 FROM sp_settings WHERE enabled=1 AND consent_generation=${s.consent_generation} AND consent_at IS NOT NULL AND ${raw(kind + "_enabled")}=1)${aiGuard}`,
         ),
         stmt(
           "copy.release",
           sql`DELETE FROM sp_external_deletes WHERE ${intent} AND EXISTS(SELECT 1 FROM sp_memories WHERE id=${m.id} AND ${col}=${ref})`,
         ),
+        ...(kind === "blob"
+          ? [
+              stmt(
+                "blob.written",
+                sql`UPDATE sp_blob_intents SET state='written' WHERE blob_key=${ref} AND EXISTS(SELECT 1 FROM sp_memories WHERE id=${m.id} AND blob_key=${ref})`,
+              ),
+            ]
+          : []),
       ]);
       if (!res[0].changes) throw Error("STALE_COPY");
-      if (kind === "blob")
-        await write(
-          d.db,
-          stmt(
-            "blob.written",
-            sql`UPDATE sp_blob_intents SET state='written' WHERE blob_key=${ref}`,
-          ),
-        );
     } catch (error) {
       await write(
         d.db,
@@ -284,16 +312,17 @@ export async function reindex(d: SpiegelDeps, m: Row, s: Settings) {
 }
 export function jobs(d: SpiegelDeps): JobsApi {
   const db = d.db;
-  async function expire(opts: { limit?: number } = {}) {
+  async function expireWith(deps: SpiegelDeps, opts: { limit?: number } = {}) {
     const r = await write(
-      db,
+      deps.db,
       stmt(
         "expire",
-        sql`DELETE FROM sp_memories WHERE id IN (SELECT id FROM sp_memories WHERE expires_at<=${now(d)} ORDER BY expires_at LIMIT ${bounded(opts.limit, 15, 100)})`,
+        sql`DELETE FROM sp_memories WHERE id IN (SELECT id FROM sp_memories WHERE expires_at<=${now(deps)} ORDER BY expires_at LIMIT ${bounded(opts.limit, 15, 100)})`,
       ),
     );
     return { expired: r.changes };
   }
+  const expire = (opts: { limit?: number } = {}) => expireWith(d, opts);
   return {
     expire,
     nightly(opts) {
@@ -307,21 +336,59 @@ export function jobs(d: SpiegelDeps): JobsApi {
       });
     },
     async queue(opts = {}) {
+      let used = 0;
+      const countedDb: SqlDriver = {
+        all<T>(s: string, v?: readonly SqlValue[]) {
+          used++;
+          return db.all<T>(s, v);
+        },
+        run(s, v) {
+          used++;
+          return db.run(s, v);
+        },
+        batch(ss) {
+          if (ss.length) used++;
+          return db.batch(ss);
+        },
+      };
+      let termsCache: Promise<PrivacyTerms> | undefined;
+      const countedPrivacy: PrivacyPolicy = {
+        terms() {
+          if (!termsCache) {
+            used++;
+            termsCache = d.privacy.terms().catch((error) => {
+              termsCache = undefined;
+              throw error;
+            });
+          }
+          return termsCache;
+        },
+        redact: (text, terms) => d.privacy.redact(text, terms),
+        outbound(m, s) {
+          return d.privacy.outbound.call(countedPrivacy, m, s);
+        },
+      };
+      const qd: SpiegelDeps = { ...d, db: countedDb, privacy: countedPrivacy };
       return lease(
-        d,
+        qd,
         "queue",
         60000,
         async () => {
-          const s = await settings(d),
+          const s = await settings(qd),
             rt = { ...defaults.runtime!, ...s.config.runtime },
-            time = now(d),
+            maxD1 = Math.max(
+              12,
+              rt.d1Budget ?? (rt.preset === "free" ? 44 : 400),
+            ),
+            remaining = () => maxD1 - used,
+            time = now(qd),
             end = time + Math.min(opts.budgetMs ?? 20000, 20000),
             limit = bounded(opts.limit, rt.queueLimit, 100);
           let done = 0,
             failed = 0;
           if (opts.retryExhausted)
             await write(
-              db,
+              qd.db,
               stmt(
                 "delete.revive",
                 raw(
@@ -330,35 +397,44 @@ export function jobs(d: SpiegelDeps): JobsApi {
               ),
             );
           for (const task of [
-            () => expire({ limit }),
-            () => settleAccepting(d),
-            () => sweep(d, time, rt.sweepLimit),
-            () => purge(d, s, limit),
-            () => flushDueSessions(d, { limit: rt.preset === "free" ? 1 : 20 }),
-            () => sweepExpiredSessionTurns(d, { limit: rt.sweepLimit }),
+            () => expireWith(qd, { limit }),
+            () => settleAccepting(qd),
+            () => sweep(qd, time, rt.sweepLimit),
+            () => purge(qd, s, limit),
+            () =>
+              flushDueSessions(qd, {
+                limit: rt.preset === "free" ? 1 : 20,
+                maxChunks: rt.preset === "free" ? 2 : 16,
+                d1Budget: Math.max(0, maxD1 - used - 8),
+              }),
+            () => sweepExpiredSessionTurns(qd, { limit: rt.sweepLimit }),
           ]) {
+            if (remaining() <= 4) break;
             try {
               await task();
             } catch {
               failed++;
             }
           }
-          const deletes = await read<Removal>(
-            db,
-            stmt(
-              "delete.due",
-              sql`SELECT * FROM sp_external_deletes WHERE state='pending' AND run_after<=${time} ORDER BY run_after,id LIMIT ${limit}`,
-            ),
-          );
+          const deletes =
+            remaining() > 4
+              ? await read<Removal>(
+                  qd.db,
+                  stmt(
+                    "delete.due",
+                    sql`SELECT * FROM sp_external_deletes WHERE state='pending' AND run_after<=${time} ORDER BY run_after,id LIMIT ${limit}`,
+                  ),
+                )
+              : [];
           for (const r of deletes) {
-            if (now(d) >= end) break;
+            if (now(qd) >= end || remaining() <= 4) break;
             try {
-              await remove(d, r);
+              await remove(qd, r);
               done++;
             } catch {
               failed++;
               await write(
-                db,
+                qd.db,
                 stmt(
                   "delete.retry",
                   sql`UPDATE sp_external_deletes SET attempts=attempts+1,state=iif(attempts>=9,'exhausted','pending'),run_after=${retry(time, r.attempts)} WHERE id=${r.id}`,
@@ -366,31 +442,44 @@ export function jobs(d: SpiegelDeps): JobsApi {
               );
             }
           }
-          const pending = await read<Pending>(
-            db,
-            stmt(
-              "queue.due",
-              sql`SELECT * FROM sp_queue WHERE state='pending' AND run_after<=${time} ORDER BY run_after,id LIMIT ${Math.max(0, limit - deletes.length)}`,
-            ),
-          );
+          const pending =
+            remaining() > 8
+              ? await read<Pending>(
+                  qd.db,
+                  stmt(
+                    "queue.due",
+                    sql`SELECT * FROM sp_queue WHERE state='pending' AND run_after<=${time} ORDER BY run_after,id LIMIT ${Math.max(0, limit - deletes.length)}`,
+                  ),
+                )
+              : [];
           const targets = new Map(
-            (
-              await read<Row & { source_keys: string | null }>(
-                db,
-                stmt(
-                  "queue.target",
-                  sql`SELECT ${columns},(SELECT json_group_array(DISTINCT s.visibility_key ORDER BY s.visibility_key) FROM sp_memory_sources s WHERE s.memory_id=m.id AND s.visibility_key IS NOT NULL) source_keys FROM json_each(${JSON.stringify(pending.map((x) => Number(x.target_id)))}) j CROSS JOIN sp_memories m ON m.id=j.value WHERE m.status='approved' AND m.privacy_state IN ('clean','redacted') LIMIT 100`,
-                ),
-              )
+            (pending.length
+              ? await read<Row & { source_keys: string | null }>(
+                  qd.db,
+                  stmt(
+                    "queue.target",
+                    sql`SELECT ${columns},(SELECT json_group_array(DISTINCT s.visibility_key ORDER BY s.visibility_key) FROM sp_memory_sources s WHERE s.memory_id=m.id AND s.visibility_key IS NOT NULL) source_keys FROM json_each(${JSON.stringify(pending.map((x) => Number(x.target_id)))}) j CROSS JOIN sp_memories m ON m.id=j.value WHERE m.status='approved' AND m.privacy_state IN ('clean','redacted') LIMIT 100`,
+                  ),
+                )
+              : []
             ).map((m) => [String(m.id), m]),
           );
           const target = (x: Pending) => {
             const m = targets.get(x.target_id);
-            return m &&
-              m.scope_generation === x.generation &&
-              !m.owner_suspended
-              ? m
-              : undefined;
+            if (
+              !m ||
+              m.scope_generation !== x.generation ||
+              m.owner_suspended ||
+              (m.expires_at != null && m.expires_at <= time)
+            )
+              return undefined;
+            if (
+              x.task === "extract_facts" &&
+              (m.lifecycle !== "current" ||
+                (m.valid_until != null && m.valid_until <= time))
+            )
+              return undefined;
+            return m;
           };
           // Up to four chunks (two on Free) of one source and audience go to the model in one call, so a misnumbered fact keeps its readers.
           const maxPack = rt.preset === "free" ? 2 : 4;
@@ -426,10 +515,12 @@ export function jobs(d: SpiegelDeps): JobsApi {
           }
           let calls = 0;
           for (const x of pending) {
-            if (now(d) >= end) break;
+            if (now(qd) >= end || remaining() <= 8) break;
             if (joined.has(x)) continue;
             const batch = groups.get(x) ?? [x],
               items = batch.flatMap((y) => target(y) ?? []);
+            if ((x.task === "extract_facts" || items[0]) && remaining() < 10)
+              break;
             const guard = (y: Pending) =>
               sql`id=${y.id} AND generation=${y.generation}`;
             try {
@@ -442,10 +533,10 @@ export function jobs(d: SpiegelDeps): JobsApi {
                   if (calls >= rt.extractLimit) continue;
                   calls++;
                 }
-                const r = await extractAtomicFactsBatch(d, items, s);
+                const r = await extractAtomicFactsBatch(qd, items, s);
                 // A spent day budget waits for the next UTC day without using up an attempt.
                 if (r.budget) {
-                  await db.batch(
+                  await qd.db.batch(
                     batch.map((y) =>
                       stmt(
                         "queue.defer",
@@ -458,10 +549,10 @@ export function jobs(d: SpiegelDeps): JobsApi {
                 // An unavailable model is retried later instead of dropping the extraction.
                 check(!r.degraded, "DEGRADED");
               } else if (items[0]) {
-                if (x.task === "ingest") await reindex(d, items[0], s);
-                await syncCopies(d, items[0], s);
+                if (x.task === "ingest") await reindex(qd, items[0], s);
+                await syncCopies(qd, items[0], s);
               }
-              await db.batch(
+              await qd.db.batch(
                 batch.map((y) =>
                   stmt(
                     "queue.done",
@@ -472,7 +563,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
               done += batch.length;
             } catch (error) {
               if (error instanceof Error && error.message === "BUDGET") {
-                await db.batch(
+                await qd.db.batch(
                   batch.map((y) =>
                     stmt(
                       "queue.defer",
@@ -483,7 +574,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
                 continue;
               }
               failed += batch.length;
-              await db.batch(
+              await qd.db.batch(
                 batch.map((y) =>
                   stmt(
                     "queue.retry",
@@ -494,17 +585,26 @@ export function jobs(d: SpiegelDeps): JobsApi {
             }
           }
           // The Free plan has no time for a separate consolidation run, so an idle queue tick runs it within the remaining budget.
-          if (rt.nightlyInCron && done === 0 && end - now(d) > 2000)
+          if (
+            rt.nightlyInCron &&
+            done === 0 &&
+            end - now(qd) > 2000 &&
+            remaining() >= 12
+          )
             try {
               await lease(
-                d,
+                qd,
                 "nightly",
                 120000,
                 () =>
-                  nightly(d, {
-                    scopes: rt.nightlyScopes,
-                    budgetMs: Math.max(2000, end - now(d)),
-                  }),
+                  nightly(
+                    qd,
+                    {
+                      scopes: rt.nightlyScopes,
+                      budgetMs: Math.max(2000, end - now(qd)),
+                    },
+                    () => remaining() <= 8,
+                  ),
                 null,
               );
             } catch {
@@ -520,7 +620,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
               sql`DELETE FROM sp_auth_failures WHERE window_start<${time - 86400000}`,
             ),
           ];
-          await db.batch(log);
+          await qd.db.batch(log);
           return { done, failed };
         },
         { done: 0, failed: 0 },

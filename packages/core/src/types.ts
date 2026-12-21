@@ -912,6 +912,8 @@ export interface RuntimeConfig {
   nightlyScopes: number;
   /** Run the daily consolidation from the queue cron once its work is done. */
   nightlyInCron: boolean;
+  /** Maximum D1 calls one queue invocation may spend before yielding. */
+  d1Budget?: number;
 }
 export interface VectorConfig {
   /** Drop the vector of a memory whose extracted facts carry its content. */

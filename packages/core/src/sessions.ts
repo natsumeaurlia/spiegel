@@ -56,6 +56,10 @@ const useful = (s?: string) =>
   s && !toc.test(s.replace(/^\[|[\]:：\s]+$/g, "")) ? s : undefined;
 const heading = (line: string) =>
   useful(/^#{1,6}\s+(.+?)[\s#]*$/.exec(line.trim())?.[1]);
+const clip = (s: string, n: number) =>
+  s.length <= n ? s : s.slice(0, n).replace(/[\uD800-\uDBFF]$/, "");
+const clipTail = (s: string, n: number) =>
+  s.length <= n ? s : s.slice(-n).replace(/^[\uDC00-\uDFFF]/, "");
 function compact(parts: (string | null | undefined)[]) {
   const seen = new Set<string>();
   const kept = parts.flatMap((p) =>
@@ -66,12 +70,7 @@ function compact(parts: (string | null | undefined)[]) {
       return [s];
     }),
   );
-  return (
-    kept
-      .join(" | ")
-      .slice(0, 320)
-      .replace(/[\uD800-\uDBFF]$/, "") || null
-  );
+  return clip(kept.join(" | "), 320) || null;
 }
 /** Title, opening heading or party line, source name and date that place a chunk in its document. */
 export function extractContextHeader(
@@ -95,7 +94,7 @@ export function extractContextHeader(
   return compact([
     title,
     lines.map(heading).find(Boolean),
-    parties?.slice(0, 160),
+    parties ? clip(parties, 160) : undefined,
     stem && /\p{L}/u.test(stem) && !uuid.test(stem) ? stem : null,
     mentionedAt != null && Math.abs(mentionedAt) <= 8.64e15
       ? new Date(mentionedAt).toISOString().slice(0, 10)
@@ -112,7 +111,11 @@ export function chunkHeaders(parts: string[], header: string | null) {
   });
 }
 export function frameTurn(current: string, previous?: string, next?: string) {
-  return [previous?.slice(-160), current, next?.slice(0, 160)]
+  return [
+    previous ? clipTail(previous, 160) : undefined,
+    current,
+    next ? clip(next, 160) : undefined,
+  ]
     .filter(Boolean)
     .join("\n");
 }
