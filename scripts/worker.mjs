@@ -11,13 +11,17 @@ if (serve && !existsSync("packages/dashboard/dist/index.html"))
 let script = readFileSync("packages/worker/dist/index.js", "utf8");
 if (!serve && process.env.SQL_CAPTURE) {
   const target = script.match(/(\w+) as default\s*}/)?.[1];
-  assert(target);
+  // The bundler renames the statement registry when a dependency also has one.
+  const registry = script.match(/var (\w+) = new Map;\s*function stmt\(/)?.[1];
+  assert(target && registry);
   script +=
     "\nconst originalFetch=" +
     target +
     ".fetch;" +
     target +
-    '.fetch=(r,e,c)=>new URL(r.url).pathname==="/__registry"?Response.json([...registry]):originalFetch(r,e,c)';
+    '.fetch=(r,e,c)=>new URL(r.url).pathname==="/__registry"?Response.json([...' +
+    registry +
+    "]):originalFetch(r,e,c)";
 }
 const mf = new Miniflare(
   convertV4MiniflareOptions({
