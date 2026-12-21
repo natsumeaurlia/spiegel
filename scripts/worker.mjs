@@ -77,6 +77,7 @@ if (serve) {
     const header = login.headers.get("set-cookie");
     assert.match(header, /HttpOnly; Secure; SameSite=Strict/);
     const Cookie = header.split(";")[0];
+    assert.notEqual(Cookie, "spiegel=" + token);
     assert.equal(
       (
         await request("/api/retain", { scope: "space", body: "test" }, null, {
@@ -145,6 +146,57 @@ if (serve) {
       "proposed",
     );
     assert.equal((await request("/api/settings", null, agent)).status, 403);
+    assert.equal(
+      (await request("/api/tokens", { expiresAt: "2099-01-01" }, token)).status,
+      400,
+    );
+    const held = await request(
+      "/api/retain",
+      { scope: "space", body: "ID: 1234567890" },
+      token,
+    );
+    assert.equal(held.status, 409);
+    const heldBody = await held.json();
+    assert.equal(heldBody.error.code, "PRIVACY_HOLD");
+    assert.ok(heldBody.memory.memories[0].id > 0);
+    await call(
+      "/api/retain",
+      {
+        scope: "space",
+        body: "Release checklist owner",
+        source: { ref: "doc:7", seq: 2, visibilityKey: "user:owner" },
+      },
+      token,
+    );
+    const exported = await (await request("/api/export", null, token)).text();
+    const line = exported
+      .trim()
+      .split("\n")
+      .map((x) => JSON.parse(x))
+      .find((x) => x.source?.ref === "doc:7");
+    assert.deepEqual(
+      [line.source.seq, line.source.visibilityKey],
+      [2, "user:owner"],
+    );
+    const imported = await mf.dispatchFetch(url + "/api/import", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-ndjson",
+        Authorization: "Bearer " + token,
+      },
+      body: JSON.stringify({
+        ...line,
+        idempotencyKey: "copy",
+        body: line.body + " copy",
+      }),
+    });
+    assert.equal(imported.status, 200);
+    const copy = (await (await request("/api/export", null, token)).text())
+      .trim()
+      .split("\n")
+      .map((x) => JSON.parse(x))
+      .find((x) => x.body === line.body + " copy");
+    assert.equal(copy.source.visibilityKey, "user:owner");
     assert.equal((await request("/mcp", null, token)).status, 405);
     const rpc = {
       jsonrpc: "2.0",
@@ -171,8 +223,40 @@ if (serve) {
       ).status,
       202,
     );
+    await call(
+      "/api/settings/terms",
+      { names: ["Hanako Example"], private: ["Project Kestrel"] },
+      token,
+      {},
+      "PUT",
+    );
+    assert.equal((await call("/api/settings/terms", null, token)).length, 2);
+    const written = await call(
+      "/api/retain",
+      { scope: "space", body: "Hanako Example leads Project Kestrel" },
+      token,
+    );
+    assert.equal(
+      (await call("/api/memories/" + written.memories[0].id, null, token)).body,
+      "[メンバー] leads [非公開語]",
+    );
+    const viaMcp = await call(
+      "/mcp",
+      {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "spiegel_retain",
+          arguments: { scope: "space", body: "Owner note through MCP" },
+        },
+      },
+      token,
+    );
+    assert.match(viaMcp.result.content[0].text, /"status":"proposed"/);
     const recovered = await call("/api/setup/recover", { setup_token: secret });
     assert.equal((await request("/api/settings", null, token)).status, 401);
+    assert.equal((await request("/api/graph", null, agent)).status, 401);
     await call("/api/settings", null, recovered.token);
     for (let i = 0; i < 12; i++) {
       const res = await request("/api/graph", null, "invalid");

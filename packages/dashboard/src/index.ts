@@ -249,7 +249,7 @@ async function render() {
       break;
     }
     case "Recall": {
-      root.innerHTML = `<article><form id="query"><label>Question<input name="query" required maxlength="1024" autofocus></label><div class="row"><label>Reference time<input type="datetime-local" name="ref"></label><label>Time zone<input name="tz" value="${esc(Intl.DateTimeFormat().resolvedOptions().timeZone)}"></label><label>Focus<select name="focus"><option>open</option><option>named</option></select></label><label>Rerank<select name="rerank"><option>auto</option><option>off</option><option>on</option></select></label></div>
+      root.innerHTML = `<article><form id="query"><label>Question<input name="query" required maxlength="1024" autofocus></label><div class="row"><label>Reference time<input type="datetime-local" name="ref"></label><label>Time zone<input name="tz" value="${esc(Intl.DateTimeFormat().resolvedOptions().timeZone)}"></label><label>Focus<select name="focus"><option>open</option><option>named</option></select></label><label>Rerank<select name="rerank"><option value="">saved setting</option><option>auto</option><option>off</option><option>on</option></select></label></div>
  <details><summary>Tag filters</summary><div class="row">${["all", "any", "none", "narrow_any"].map((k) => `<label>${k}<input name="${k}" placeholder="key:value, …"></label>`).join("")}</div></details>
  <button class="primary" type="submit">Run recall</button></form></article><div id="response" aria-live="polite"></div>`;
       form("#query", async (v) => {
@@ -273,7 +273,7 @@ async function render() {
           scope: current(),
           filter,
           focus: v.focus,
-          rerank: v.rerank,
+          rerank: v.rerank || undefined,
           explain: true,
         });
         if (ticket !== epoch) return;
@@ -404,6 +404,15 @@ async function render() {
         bindings: Record<string, string>;
         last_cron: object;
       }>("settings");
+      const terms =
+        await api<{ term: string; kind: string }[]>("settings/terms");
+      const words = (kind: string) =>
+        esc(
+          terms
+            .filter((t) => t.kind === kind)
+            .map((t) => t.term)
+            .join("\n"),
+        );
       const s = data.settings,
         flags = [
           "enabled",
@@ -426,6 +435,7 @@ async function render() {
         .join(
           "",
         )}</div>${info("Last scheduled runs", data.last_cron)}<p>Enable optional bindings using spiegel deploy --with vectorize,r2,agent-memory.</p></article><article><h3>Data processing</h3><form id="prefs"><div class="row">${flags.map((k) => `<label><input type="checkbox" name="${k}" ${s[k] ? "checked" : ""}> ${k === "consent_at" ? "Allow external processing and copies" : k.replaceAll("_", " ")}</label>`).join("")}</div><p>Removing consent queues deletion of existing copies.</p><div class="row">${limits.map((k) => `<label>${k.replaceAll("_", " ")}<input type="number" min="0" name="${k}" value="${s[k]}"></label>`).join("")}<label>Rerank<select name="rerank_mode">${["auto", "on", "off"].map((k) => option(k, k, s.rerank_mode === k)).join("")}</select></label></div><button class="primary" type="submit">Save settings</button></form></article>
+ <article><h3>Private terms</h3><form id="terms"><p>One per line, up to 64 characters. New writes replace them with a placeholder.</p><div class="row"><label>Member names<textarea name="names" rows="6">${words("name")}</textarea></label><label>Other private words<textarea name="private" rows="6">${words("private")}</textarea></label></div><button class="primary" type="submit">Save terms</button></form></article>
  <article><h3>Connect</h3><pre>MCP   ${esc(location.origin)}/mcp
 Authorization: Bearer $SPIEGEL_TOKEN
 CLI   SPIEGEL_URL=${esc(location.origin)} spiegel health
@@ -437,6 +447,19 @@ Tasklog RPC   createTasklogRemote({ binding, host })</pre></article>`;
           patch[k] = k === "consent_at" ? (v[k] ? Date.now() : null) : !!v[k];
         for (const k of limits) patch[k] = Number(v[k]);
         await api("settings", patch, "PATCH");
+        await render();
+      });
+      form("#terms", async (v) => {
+        const lines = (k: string) =>
+          v[k]
+            .split("\n")
+            .map((t) => t.trim())
+            .filter(Boolean);
+        await api(
+          "settings/terms",
+          { names: lines("names"), private: lines("private") },
+          "PUT",
+        );
         await render();
       });
     }

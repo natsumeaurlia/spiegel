@@ -106,7 +106,11 @@ export async function mcp(
       value = await api.recall(p, args as unknown as RecallRequest);
       break;
     case "spiegel_retain":
-      value = await api.retain(p, args as unknown as RetainInput);
+      // An MCP client acts for the token holder unattended, so its writes wait for review even with an owner token.
+      value = await api.retain(p, {
+        ...(args as unknown as RetainInput),
+        status: "proposed",
+      });
       break;
     case "spiegel_brief":
       value = await api.brief(p, args as BriefRequest);

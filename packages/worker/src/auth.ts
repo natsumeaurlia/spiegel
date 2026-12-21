@@ -18,22 +18,52 @@ export function token(kind: string) {
       if (n < 248 && s.length < 43) s += alphabet[n % 62];
   return "sp_" + kind + "_" + s;
 }
+export const audit = (actor: string, action: string, target: unknown) =>
+  stmt(
+    "audit." + action,
+    sql`INSERT INTO sp_audit_log(actor_ref,action,target) VALUES(${actor},${action},${String(target)})`,
+    "write",
+  );
 function equal(a: string, b: string) {
   let diff = a.length ^ b.length;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
 }
-export async function limit(db: SqlDriver, bucket: string, max: number) {
+/** Adds `step` to a one-minute bucket and fails once it passes `max`. */
+export async function limit(
+  db: SqlDriver,
+  bucket: string,
+  max: number,
+  step = 1,
+) {
   const time = Date.now();
   const rows = await read<{ count: number }>(
     db,
     stmt(
       "auth.count",
-      sql`INSERT INTO sp_auth_failures(bucket,window_start,count) VALUES(${bucket},${time},1) ON CONFLICT(bucket) DO UPDATE SET count=iif(window_start<=${time - 60000},1,count+1),window_start=iif(window_start<=${time - 60000},${time},window_start) RETURNING count`,
+      sql`INSERT INTO sp_auth_failures(bucket,window_start,count) VALUES(${bucket},${time},${step}) ON CONFLICT(bucket) DO UPDATE SET count=iif(window_start<=${time - 60000},${step},count+${step}),window_start=iif(window_start<=${time - 60000},${time},window_start) RETURNING count`,
     ),
   );
   check(rows[0].count <= max, "RATE_LIMIT");
 }
+/** Refuses before any comparison when a bucket is already over its limit, so a correct guess cannot follow a flood. */
+async function open(db: SqlDriver, buckets: [string, number][]) {
+  const rows = await read<{ bucket: string; count: number }>(
+    db,
+    stmt(
+      "auth.open",
+      sql`SELECT bucket,count FROM sp_auth_failures WHERE bucket IN (${buckets[0][0]},${buckets.at(-1)![0]}) AND window_start>${Date.now() - 60000}`,
+    ),
+  );
+  for (const [bucket, max] of buckets)
+    check(
+      (rows.find((x) => x.bucket === bucket)?.count ?? 0) < max,
+      "RATE_LIMIT",
+    );
+}
+const SECRET_FAILURES = 6,
+  TOKEN_FAILURES = 10,
+  ALL_FAILURES = 60;
 export async function initialized(db: SqlDriver) {
   return !!(
     await read(
@@ -55,12 +85,18 @@ export async function setup(
   const ready = await initialized(db);
   if (!recover && ready) throw Error("GONE");
   if (recover && !ready) throw Error("NOT_FOUND");
+  // A short setup secret could be guessed, so the Worker refuses to use it.
+  check(typeof secret === "string" && secret.length >= 32, "FORBIDDEN");
+  await open(db, [
+    [ip, SECRET_FAILURES],
+    ["secret", ALL_FAILURES],
+  ]);
   if (
-    !secret ||
     typeof input !== "string" ||
     !equal(await hash(secret), await hash(input))
   ) {
-    await limit(db, ip, 6);
+    await limit(db, "secret", ALL_FAILURES);
+    await limit(db, ip, SECRET_FAILURES);
     throw Error("UNAUTHORIZED");
   }
   const value = token("owner"),
@@ -71,11 +107,12 @@ export async function setup(
       sql`INSERT OR IGNORE INTO sp_principals(ref,kind) VALUES('owner','owner')`,
     ),
   ];
+  // Recovery assumes the owner token leaked, so every token it could have created goes too.
   if (recover)
     list.push(
       stmt(
         "auth.revoke",
-        sql`UPDATE sp_tokens SET revoked_at=${time} WHERE principal_id=(SELECT id FROM sp_principals WHERE ref='owner')`,
+        sql`UPDATE sp_tokens SET revoked_at=${time} WHERE revoked_at IS NULL`,
       ),
     );
   else
@@ -107,7 +144,8 @@ export async function verifyToken(
   db: SqlDriver,
   value: string,
   ip: string,
-): Promise<Principal> {
+): Promise<Principal & { tokenId: number }> {
+  await open(db, [[ip, TOKEN_FAILURES]]);
   const digest = await hash(value);
   const r = (
     await read<{
@@ -126,16 +164,31 @@ export async function verifyToken(
     )
   )[0];
   if (!r || !equal(digest, r.token_hash)) {
-    await limit(db, ip, 10);
+    await limit(db, ip, TOKEN_FAILURES);
     throw Error("UNAUTHORIZED");
   }
-  await limit(db, "token:" + r.id, 120);
+  await spend(db, r.id);
   return {
+    tokenId: r.id,
     ref: r.ref,
     kind: r.kind,
     scopeKeys: JSON.parse(r.scope_keys),
     grants: JSON.parse(r.grants),
   };
+}
+const used = new Map<number, { window: number; count: number }>();
+/**
+ * Counts authenticated requests in memory and adds them to D1 thirty at a time, so most requests write nothing.
+ * The limit of 120 a minute per token is shared across isolates in those steps.
+ */
+async function spend(db: SqlDriver, id: number) {
+  const window = Math.floor(Date.now() / 60000),
+    u = used.get(id),
+    count = u?.window === window ? u.count + 1 : 1;
+  if (used.size > 1000) used.clear();
+  used.set(id, { window, count });
+  check(count <= 120, "RATE_LIMIT");
+  if (count % 30 === 0) await limit(db, "token:" + id, 120, 30);
 }
 export async function issue(
   db: SqlDriver,
@@ -151,6 +204,16 @@ export async function issue(
     ref = "token:" + crypto.randomUUID();
   const grants = input.grants ?? ["read"],
     scope = input.scopeKeys ?? ["space"];
+  check(
+    (input.expiresAt === undefined ||
+      input.expiresAt === null ||
+      (Number.isSafeInteger(input.expiresAt) &&
+        input.expiresAt > Date.now())) &&
+      (input.label === undefined ||
+        (typeof input.label === "string" && input.label.length <= 128)) &&
+      Array.isArray(grants) &&
+      Array.isArray(scope),
+  );
   check(
     grants.every((x) => ["read", "write", "write:approved"].includes(x)) &&
       scope.every(
@@ -174,15 +237,38 @@ export async function issue(
       "agent.token",
       sql`INSERT INTO sp_tokens(principal_id,token_hash,grants,scope_keys,label,expires_at) SELECT id,${await hash(value)},${JSON.stringify(grants)},${JSON.stringify([...scope, "agent:" + ref])},${input.label ?? ""},${input.expiresAt ?? null} FROM sp_principals WHERE ref=${ref} RETURNING id`,
     ),
+    audit(p.ref, "token.create", ref),
   ]);
   return { token: value, id: (created.rows[0] as { id: number }).id };
 }
-export async function revoke(db: SqlDriver, id: number) {
-  return write(
-    db,
+export async function revoke(db: SqlDriver, p: Principal, id: number) {
+  const [r] = await db.batch([
     stmt(
       "agent.revoke",
       sql`UPDATE sp_tokens SET revoked_at=${Date.now()} WHERE id=${id} AND revoked_at IS NULL`,
+    ),
+    audit(p.ref, "token.revoke", id),
+  ]);
+  return r;
+}
+/** A short-lived token for the dashboard cookie, revoked when the user signs out. */
+export async function session(db: SqlDriver, tokenId: number) {
+  const value = token("session");
+  await write(
+    db,
+    stmt(
+      "session.issue",
+      sql`INSERT INTO sp_tokens(principal_id,token_hash,grants,scope_keys,label,expires_at) SELECT principal_id,${await hash(value)},grants,scope_keys,'dashboard',min(coalesce(expires_at,${Date.now() + 43200000}),${Date.now() + 43200000}) FROM sp_tokens WHERE id=${tokenId}`,
+    ),
+  );
+  return value;
+}
+export async function signOut(db: SqlDriver, value: string) {
+  await write(
+    db,
+    stmt(
+      "session.revoke",
+      sql`UPDATE sp_tokens SET revoked_at=${Date.now()} WHERE token_hash=${await hash(value)} AND label='dashboard' AND revoked_at IS NULL`,
     ),
   );
 }

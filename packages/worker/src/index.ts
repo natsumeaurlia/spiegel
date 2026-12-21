@@ -21,7 +21,16 @@ import {
   type Settings,
 } from "@natsumeaurlia/spiegel-core";
 import { service, type Env } from "./ports";
-import { setup, initialized, verifyToken, issue, revoke } from "./auth";
+import {
+  setup,
+  initialized,
+  verifyToken,
+  issue,
+  revoke,
+  session as signIn,
+  signOut,
+  audit,
+} from "./auth";
 import { mcp } from "./mcp";
 const versions = new WeakMap<Env["DB"], Promise<void>>();
 async function open(e: Env) {
@@ -147,11 +156,13 @@ async function route(r: Request, e: Env) {
       "FORBIDDEN",
     );
   const p = await verifyToken(db, typeof value === "string" ? value : "", ip);
+  // The cookie holds its own short-lived token, so signing out revokes it without touching the pasted one.
+  if (session && method === "DELETE" && cookie) await signOut(db, cookie);
   if (session && ["POST", "DELETE"].includes(method))
     return json(
       { ok: true },
       {
-        "Set-Cookie": `spiegel=${method === "POST" ? value : ""}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${method === "POST" ? 43200 : 0}`,
+        "Set-Cookie": `spiegel=${method === "POST" ? await signIn(db, p.tokenId) : ""}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${method === "POST" ? 43200 : 0}`,
       },
     );
   if (path === "/mcp") {
@@ -178,8 +189,15 @@ async function route(r: Request, e: Env) {
   switch (key) {
     case "POST /api/retain": {
       const result = await api.retain(p, b);
+      // The held candidate is already saved, so the caller gets its ID to review or forget it.
       if (result.privacy_state === "held" && !b.confirmPrivacy)
-        throw Error("PRIVACY_HOLD");
+        return Response.json(
+          {
+            error: { code: "PRIVACY_HOLD", message: "PRIVACY_HOLD" },
+            memory: result,
+          },
+          { status: 409, headers: { "Cache-Control": "no-store" } },
+        );
       return json(result);
     }
     case "POST /api/recall":
@@ -285,6 +303,44 @@ async function route(r: Request, e: Env) {
         },
       });
     }
+    case "GET /api/settings/terms":
+      admin();
+      return json(
+        await read(
+          db,
+          stmt(
+            "terms.list",
+            sql`SELECT term,kind FROM sp_private_terms ORDER BY kind,term LIMIT 4096`,
+          ),
+        ),
+      );
+    case "PUT /api/settings/terms": {
+      admin();
+      // Same limits as the privacy policy reads: 4096 terms of up to 64 characters.
+      const list = (x: unknown = []) => {
+        check(
+          Array.isArray(x) &&
+            x.every((t) => typeof t === "string" && t.trim() && t.length <= 64),
+        );
+        return JSON.stringify((x as string[]).map((t) => t.trim()));
+      };
+      const names = list(b.names),
+        terms = list(b.private);
+      check((b.names?.length ?? 0) + (b.private?.length ?? 0) <= 4096);
+      await db.batch([
+        stmt("terms.clear", sql`DELETE FROM sp_private_terms`),
+        stmt(
+          "terms.names",
+          sql`INSERT OR IGNORE INTO sp_private_terms(term,kind) SELECT value,'name' FROM json_each(${names})`,
+        ),
+        stmt(
+          "terms.private",
+          sql`INSERT OR IGNORE INTO sp_private_terms(term,kind) SELECT value,'private' FROM json_each(${terms})`,
+        ),
+        audit(p.ref, "settings.terms", ""),
+      ]);
+      return json({ ok: true });
+    }
     case "PATCH /api/settings":
       return json(await api.admin.updateSettings(p, b as Partial<Settings>));
     case "GET /api/tokens":
@@ -303,7 +359,7 @@ async function route(r: Request, e: Env) {
       return json(await issue(db, p, b));
     case "DELETE /api/tokens/:id":
       admin();
-      return json(await revoke(db, id));
+      return json(await revoke(db, p, id));
     case "POST /api/sync":
       admin();
       return json(
@@ -313,12 +369,27 @@ async function route(r: Request, e: Env) {
       );
     case "GET /api/export": {
       admin();
-      const page = await api.list(p, { scope, cursor, limit: 100 });
+      const page = await api.list(p, { scope, cursor, limit: 100 }),
+        items = page.items.filter((x) => x.privacy_state !== "held");
+      const sources = await read<{
+        memory_id: number;
+        source_type: string;
+        source_ref: string;
+        source_version: string | null;
+        visibility_key: string | null;
+      }>(
+        db,
+        stmt(
+          "export.sources",
+          sql`SELECT memory_id,source_type,source_ref,source_version,visibility_key FROM sp_memory_sources WHERE cited=1 AND memory_id IN (SELECT value FROM json_each(${JSON.stringify(items.map((m) => m.id))}))`,
+        ),
+      );
+      await write(db, audit(p.ref, "export", items.length));
       return new Response(
-        page.items
-          .filter((x) => x.privacy_state !== "held")
-          .map(
-            (m) =>
+        items
+          .map((m) => {
+            const s = sources.find((x) => x.memory_id === m.id);
+            return (
               JSON.stringify({
                 scope: m.scope,
                 title: m.title,
@@ -332,9 +403,18 @@ async function route(r: Request, e: Env) {
                 valid: { from: m.valid_from, until: m.valid_until },
                 lifecycle:
                   m.lifecycle === "superseded" ? "historical" : m.lifecycle,
+                // The source keeps its visibility key, so an import stays as narrow as the original.
+                source: s && {
+                  ref: s.source_ref,
+                  seq: m.source_seq ?? undefined,
+                  type: s.source_type,
+                  version: s.source_version ?? undefined,
+                  visibilityKey: s.visibility_key,
+                },
                 idempotencyKey: "export:" + m.id + ":" + m.version,
-              }) + "\n",
-          )
+              }) + "\n"
+            );
+          })
           .join(""),
         {
           headers: {
@@ -350,6 +430,7 @@ async function route(r: Request, e: Env) {
       check(Array.isArray(b) && b.length <= 100);
       const results = [];
       for (const i of b) results.push(await api.retain(p, i));
+      await write(db, audit(p.ref, "import", results.length));
       return json(results);
     }
     default:
@@ -384,8 +465,11 @@ export default {
 function claim(p: PrincipalClaim): Principal {
   check(
     ["owner", "member", "agent", "link"].includes(p.kind) &&
+      typeof p.ref === "string" &&
       Array.isArray(p.scopeKeys) &&
-      p.scopeKeys.every((k) => typeof k === "string" && !k.startsWith("!")),
+      p.scopeKeys.every((k) => typeof k === "string" && !k.startsWith("!")) &&
+      Array.isArray(p.grants) &&
+      p.grants.every((g) => typeof g === "string"),
     "FORBIDDEN",
   );
   return p;
@@ -412,14 +496,16 @@ export class SpiegelRpc
     await db.batch(api.protect.source(c));
   }
   async protectPrincipal(ref: string, a: "suspend" | "resume") {
+    check(typeof ref === "string");
     await (await open(this.env)).api.protect.principal(ref, a);
   }
   async forgetSource(ref: string) {
+    check(typeof ref === "string" && ref.length > 0);
     const { db } = await open(this.env);
-    const r = await write(
-      db,
+    const [r] = await db.batch([
       stmt("rpc.forget", sql`DELETE FROM sp_memories WHERE source_ref=${ref}`),
-    );
+      audit("host", "memory.forget", ref),
+    ]);
     return { removed: r.changes };
   }
 }
