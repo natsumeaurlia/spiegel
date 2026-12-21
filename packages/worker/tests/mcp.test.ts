@@ -573,4 +573,33 @@ test("MCP published schemas match real SQLite-backed core boundaries", async () 
       "INVALID_INPUT",
     );
   }
+  const acceptedQueries = [
+    "a".repeat(1024),
+    "あ".repeat(341),
+    // ENABLE_AFTER_S1_MERGE: "あ".repeat(342),
+    // ENABLE_AFTER_S1_MERGE: "あ".repeat(1024),
+  ];
+  const rejectedQueries = ["a".repeat(1025), "あ".repeat(1025)];
+  for (const toolName of [
+    "spiegel_search_sessions",
+    "spiegel_recall",
+    "spiegel_reflect",
+  ] as const) {
+    const toolSchema = schemaOf(toolName);
+    for (const query of acceptedQueries) {
+      expect(fits(toolSchema, { query })).toBe(true);
+      const res = await invoke(toolName, { query });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        result: { content: { text: string }[] };
+      };
+      expect(typeof body.result.content[0].text).toBe("string");
+    }
+    for (const query of rejectedQueries) {
+      expect(fits(toolSchema, { query })).toBe(false);
+      await expect(invoke(toolName, { query })).rejects.toThrow(
+        "INVALID_INPUT",
+      );
+    }
+  }
 });

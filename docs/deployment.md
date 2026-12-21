@@ -25,7 +25,7 @@ bun packages/cli/src/index.ts deploy --name my-spiegel --free
 
 1. creates or reuses the D1 database named after the deployment,
 2. creates the optional resources given with `--with` (`vectorize`, `r2`, `agent-memory`); `--free` always adds Vectorize,
-3. applies the D1 migrations (`0001_init.sql` to `0007_efficiency.sql`),
+3. applies the D1 migrations (`0001_init.sql` to `0008_sessions_hardening.sql`),
 4. stores a fresh random `SETUP_TOKEN` secret and prints it once,
 5. deploys the Worker and checks `/api/status`.
 
@@ -33,13 +33,14 @@ The generated Wrangler configuration lives in a temporary directory and is remov
 
 ## Upgrading to v3
 
-v3 adds three migrations and no required binding:
+v3 adds four migrations and no required binding:
 
 - `0005_v3.sql`: `sp_memory_context` (context headers), an index on scope, source and sequence for drilldown, `sp_media_assets` for retained images, and triggers that queue deletion of an image's R2 copy when the asset is deleted or its memory is unapproved, held, moved or given a new scope generation.
 - `0006_sessions.sql`: `sp_sessions`, `sp_session_turns` and the `sp_session_turns_fts` index for agent sessions.
-- `0007_efficiency.sql`: `sp_media_thumbs` (image previews of at most 32 KB) with the `sp_media_thumbs_stale` trigger, `sp_session_seen` (retry deduplication across `dropSavedTurns`), `sp_session_progress` (sub-turn chunk cursor for bounded D1 flushes), the `sp_fact_vector_dropped`, `sp_fact_vector_deleted`, `sp_digest_member_lifecycle` and `sp_principal_suspended_media` triggers, and partial indexes on memories that hold a vector (by scope and status, and superseded or historical ones).
+- `0007_efficiency.sql`: `sp_media_thumbs` (image previews of at most 32 KB) with the `sp_media_thumbs_stale` trigger, the `sp_fact_vector_dropped`, `sp_fact_vector_deleted`, `sp_digest_member_lifecycle` and `sp_principal_suspended_media` triggers, and partial indexes on memories that hold a vector (by scope and status, and superseded or historical ones).
+- `0008_sessions_hardening.sql`: `sp_session_seen` (retry deduplication across `dropSavedTurns`, backfilling existing un-dropped turns on upgrade) and `sp_session_progress` (sub-turn chunk cursor for bounded D1 flushes).
 
-All three are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
+All four are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
 
 ## Free and paid plans
 
@@ -49,7 +50,7 @@ All three are additive and idempotent. Running `spiegel deploy` again, or `wrang
 | ----------------------------------------------------------------- | -------------------------- | --------------------------------------------------------------------------- |
 | Embedding dimensions (`SPIEGEL_EMBEDDING_DIMS`)                   | 768                        | 256                                                                         |
 | Queue items per cron run (`runtime.queueLimit`)                   | 15                         | 4                                                                           |
-| Fact extraction calls per run (`runtime.extractLimit`)            | 5 (pack up to 4)           | 2 (pack up to 2)                                                            |
+| Fact extraction calls per run (`runtime.extractLimit`)            | 5 (pack up to 4)           | 2 (pack up to 2; batched fact writes with D1 budget deferral)               |
 | Digests, proposals and expired turns per sweep (`sweepLimit`)     | 200                        | 100                                                                         |
 | Idle sessions flushed per cron run                                | 20                         | 1 (incremental cursor + `sp_session_progress`)                              |
 | D1 call budget guard per cron run (`d1Budget`)                    | 400                        | 44 (reserves trailing calls for deletes/state/lease)                        |
@@ -125,7 +126,7 @@ spiegel sessions flush build-42
 | `GET /api/memories/:id/media` | read  | List the image assets of a memory the caller can see or manage.                                                                                                                                                                                                 |
 | `GET /api/media/:id`          | read  | The stored bytes of a synced image, or its preview when there is no R2 copy, with `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.                                                                          |
 
-`POST /api/recall` accepts the new recall options: `limit` and `fill` up to 50, `maxTokens`, `spanPreserve`, `includeProfile` and `drilldown`. `POST /api/retain` accepts `contextHeader` and `extractFacts`. A JSON `media` entry of `/api/retain/media` may carry `thumbnailBase64`, a preview of at most 32 KB that is served when no R2 copy exists.
+`POST /api/recall` accepts the new recall options: `limit` and `fill` up to 50, `maxTokens`, `spanPreserve`, `includeProfile` and `drilldown`. `POST /api/retain` accepts `contextHeader` and `extractFacts`. A JSON `media` entry of `/api/retain/media` may carry `thumbnailBase64`, a preview of at most 32 KB that is served when no R2 copy exists. Query strings (`query`) are capped uniformly at 1,024 characters across MCP and core (`recall`, `reflect`, and `search_sessions`, with `search_sessions` also requiring at least one non-whitespace character).
 
 ### Sessions
 
@@ -142,7 +143,7 @@ A session ID matches `^[a-zA-Z0-9._:@-]{1,128}$` and cannot be `.` or `..`; any 
 
 Every session flush (REST, CLI, dashboard Flush button, MCP `spiegel_append_session` and the idle cron flush) writes `status: "proposed"` so turns appended by an agent are never promoted to approved memories without review. Expired turns are filtered immediately on read, search and flush.
 
-MCP adds `spiegel_list_sessions` (`scope`, `limit` 1–100, `cursor`), `spiegel_search_sessions` (`query`, `scope`, `sessionId`, `role`, `after`, `before`, `limit` 1–50, `contextTurns` 0–5) and `spiegel_get_session` (`sessionId`, `scope`, `afterSeq`, `limit` 1–200) for the `read` grant, and `spiegel_append_session` (`scope`, `sessionId`, `messages`, `turnEnd`, `session`) for the `write` grant. MCP has no flush or delete tool, and `spiegel_append_session` always passes `status: "proposed"`.
+MCP adds `spiegel_list_sessions` (`scope`, `limit` 1–100, `cursor`), `spiegel_search_sessions` (`query` up to 1,024 non-whitespace characters, `scope`, `sessionId`, `role`, `after`, `before`, `limit` 1–50, `contextTurns` 0–5) and `spiegel_get_session` (`sessionId`, `scope`, `afterSeq`, `limit` 1–200) for the `read` grant, and `spiegel_append_session` (`scope`, `sessionId`, `messages`, `turnEnd`, `session`) for the `write` grant. MCP has no flush or delete tool, and `spiegel_append_session` always passes `status: "proposed"`. `spiegel_recall`, `spiegel_reflect` and `spiegel_search_sessions` share the unified 1,024-character query limit with the core library.
 
 The dashboard's Sessions tab lists sessions with their mode (learning or search-only), chunking and flush progress, opens a session's turns 200 at a time with tool output folded, searches turns as you type and has a Flush button for learning sessions with unflushed turns.
 
@@ -152,7 +153,7 @@ The dashboard's Sessions tab lists sessions with their mode (learning or search-
 
 ## Scheduled work
 
-`wrangler.jsonc` registers two cron triggers. The five-minute trigger drains up to `runtime.queueLimit` items of the copy queue (vector sync with semantic neighbour links, R2 and Agent Memory copies, and queued fact extraction with at most `runtime.extractLimit` model calls), retries pending work, sweeps stale summaries, cards and extracted facts and orphaned task proposals `runtime.sweepLimit` at a time, drops the vectors of superseded and historical memories when `vector.purgeInactive` is set, flushes idle agent sessions (up to 20 per run on Paid, 1 per run on Free, advancing the incremental flush cursor and `sp_session_progress` within the `d1Budget` call guard of 44 on Free / 400 on Paid), deletes up to `runtime.sweepLimit` expired session turns (200 on Paid, 100 on Free), and deletes ended dashboard sessions. Each run stops starting new queue items after 20 seconds or when the remaining `d1Budget` reaches the trailing reserve. The daily trigger runs nightly consolidation, including profile and timeline cards, for `night.scopes` scopes (4 by default; `runtime.nightlyScopes` under the free tier, where the five-minute trigger runs it at the tail of an idle tick when `done === 0` and more than 2 seconds remain). Consolidation runs at most once per UTC day and reads `limit + 1` scopes so the cursor wraps on the last real page without wasting an empty UTC day. `GET /api/health` reports `night_cycle_days`, the days one pass over all scopes takes.
+`wrangler.jsonc` registers two cron triggers. The five-minute trigger drains up to `runtime.queueLimit` items of the copy queue (vector sync with semantic neighbour links, R2 and Agent Memory copies, and queued fact extraction with at most `runtime.extractLimit` model calls, batching fact writes on Free and deferring cleanly on tight D1 budgets while leaving pending queue rows untouched without burning attempts, leaking locks or marking parents extracted prematurely), retries pending work, sweeps stale summaries, cards and extracted facts and orphaned task proposals `runtime.sweepLimit` at a time, drops the vectors of superseded and historical memories when `vector.purgeInactive` is set, flushes idle agent sessions (up to 20 per run on Paid, 1 per run on Free, advancing the incremental flush cursor and `sp_session_progress` within the `d1Budget` call guard of 44 on Free / 400 on Paid), deletes up to `runtime.sweepLimit` expired session turns (200 on Paid, 100 on Free), and deletes ended dashboard sessions. Each run stops starting new queue items after 20 seconds or when the remaining `d1Budget` reaches the trailing reserve. The daily trigger runs nightly consolidation, including profile and timeline cards, for `night.scopes` scopes (4 by default; `runtime.nightlyScopes` under the free tier, where the five-minute trigger runs it at the tail of an idle tick when `done === 0` and more than 2 seconds remain). Consolidation runs at most once per UTC day and reads `limit + 1` scopes so the cursor wraps on the last real page without wasting an empty UTC day. `GET /api/health` reports `night_cycle_days`, the days one pass over all scopes takes.
 
 An external copy whose deletion failed ten times is marked exhausted and shown in health. Retry those with `POST /api/sync` and `{"retryExhausted": true}`.
 
