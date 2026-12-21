@@ -2,36 +2,93 @@
 
 ## D1 storage
 
-D1 holds the authoritative memory, revisions, sources and scope keys. A batch either records the new revision and its derived indexes or rolls back. The SQLite adapter uses savepoints for equivalent local behavior. Migrations are additive and idempotent.
+D1 holds the authoritative memory, revisions, sources and scope keys. A batch either records the new revision and its derived indexes or rolls back. The SQLite adapter uses savepoints for equivalent local behavior. Migrations are additive and idempotent: `0005_v3.sql` adds context headers, the source-sequence index and image assets, and `0006_sessions.sql` adds the sessions tables.
 
 ## Full-text retrieval
 
 FTS5 keeps identifiers separate from prose. The identifier index preserves spelling, repeats canonical forms and folds aliases. Body terms include Latin words, conservative stems and CJK bigrams. SQLite ranks matches with BM25. The optional vocabulary table supplies document frequencies.
 
+## Context headers
+
+Every write gets a short header that places it in its document, built without a model call: the title, the first Markdown heading or party line (`Between … and …`, `以下「甲」…以下「乙」`), the source file name without its extension, and the mention date, at most 320 characters. A body split with `chunk: "auto"` gives each chunk the document header plus the nearest heading above where the chunk starts. A caller can pass its own `contextHeader`.
+
+The header goes through the same privacy scrub and injection check as the body. A held or injected header is dropped, and a held memory gets none. It is stored in `sp_memory_context`, never in `sp_memories.body`, so the body stays verbatim. Header parts the body lacks (dates excepted) are added to the identifier and body tokens, the header is prepended to the text sent to the embedder and quoted to fact extraction, and memory views return it as `context_header`.
+
 ## Graph retrieval
 
-The bipartite graph joins memories to entities. Indexed lookups fetch mentions and typed connections in two statements. Personalized PageRank distributes restart mass over seed memories and matched entities. Common entities receive less weight. The graph inspector displays the authorized neighborhood.
+The bipartite graph joins memories to entities. Indexed lookups fetch mentions and typed connections in two statements. Personalized PageRank distributes restart mass over seed memories and matched entities. Common entities receive less weight. The walk follows accepted edges whose pinned versions still match, including the semantic neighbours below. The graph inspector displays the authorized neighborhood.
+
+### Semantic neighbours
+
+When the copy queue writes a memory's vector, it asks Vectorize for the `knn.topK` nearest vectors in the same partition (default 6, at most 12) and keeps those scoring at least `knn.minScore` (0.78). Each pair becomes an accepted `related` edge with `origin='semantic_knn'`, stored from the lower id and pinning both versions, only when both memories are approved, clean or redacted, in the same scope with the same internal flag, and neither is a digest or dream card. An edit deletes the memory's stale pairs and the next sync links it again. `knn.enabled: false` in the configuration stops linking.
 
 ## Hybrid ranking
 
-The ranking stage combines reciprocal rank fusion and normalized scores across identifier, body, tag, temporal, dense and bipartite-graph legs. Scope and per-memory statistics (`sp_scope_stats`, `sp_memory_stats`, migration `0004_profile`) supply length-aware chance expectation (`lnChance`) over independent matched units, with visible-only document frequencies (`recall.profile`, df cap 2,000, row limit 60,000).
+The ranking stage combines reciprocal rank fusion and normalized scores across identifier, body, tag, temporal, dense, IMPRINT, Agent Memory and bipartite-graph legs. Scope and per-memory statistics (`sp_scope_stats`, `sp_memory_stats`, migration `0004_profile`) supply length-aware chance expectation (`lnChance`) over independent matched units, with visible-only document frequencies (`recall.profile`, df cap 2,000, row limit 60,000).
+
+### IMPRINT leg
+
+IMPRINT ranks memories by the rare query units they contain, with no model call and no length penalty. It reuses the `recall.profile` rows (query unit, memory, source) that the gate already reads, so it costs no extra D1 round trip; the rows are aggregated in the Worker (`recall/imprint.ts`). A unit weighs its IDF times its source specificity, `idf * (1 + spec) / 2`, where `spec = 1 - ln(1 + sources with the unit) / ln(1 + sources in scope)`, so a unit confined to a few sources outweighs one spread across many. A memory scores the sum of its matched unit weights plus `0.15 * avg weight` for each query unit that only other chunks of its source contain. The leg is skipped when a tag filter, an as-of time or a hard time window applies, or when the profile reached its 60,000-row limit. Its fusion weights are `rrf.w.imprint` 0.9 and `fusion.a.imprint` 0.15.
+
+### Leg-protected pools
+
+With `interleave` on (default `{ enabled: true, perLeg: 2 }`), the candidate pool (`select.pool`, 60) and the reranker window (`rerank.max`, 40) always keep the top two hits of each active identifier, dense, IMPRINT, graph, tag and strict-body leg, then fill the rest in fused order. A leg that finds the answer alone is not crowded out by candidates that several weaker legs agree on.
+
+### Within-source drilldown
+
+After fusion, one D1 batch rechecks the pool against the visibility predicate (`recall.recheck`), reads companion edges and, unless the request sets `drilldown: false`, runs `recall.drilldown`: up to `rerank.drilldown.maxExtra` (24) other visible chunks of the `topSources` (3) best-ranked sources, ordered by how many query units they contain and then by distance from the matched chunk. These chunks can reach the reranker even when no leg found them. With drilldown on and `dedupe: "none"`, the per-source cap on reranker candidates rises from `select.perSource` (8) to `rerank.drilldown.perSource` (16).
+
+### Evidence gate
 
 The evidence gate separates strict admission from background context:
 
 - `memories` keeps only admitted candidates: identity tags (`R1`, with non-destructive exact-vs-fuzzy tie-breaking inside `narrow_any` that re-evaluates demoted items under non-tag rules), chance-expectation or full-coverage lexical hits (`R2`), dense outliers (`R3`), margin or joint hits (`R4`), graph rescues (`R5`), and calibrated reranker admissions (`R6`).
-- Opt-in `fill` returns non-admitted, non-floor candidates in a separate `context` tier (`evidence: "context"`), excluded from `grounded` and `match_confidence`.
+- Opt-in `fill` (`true` for up to `limit`, or a count from 1 to 50) returns non-admitted, non-floor candidates in a separate `context` tier (`evidence: "context"`), excluded from `grounded` and `match_confidence`.
 - Opt-in `frame` (`frameTokens`, default 1,200, max 4,000) attaches adjacent visible clean/redacted non-dream/non-digest chunks in the same scope and source through a single indexed `recall.frame` query, inheriting caller lifecycle and `all`/`any`/`none` filters and skipping already-emitted or injection-flagged chunks.
 - `abstain: "off"` returns ungrounded rows with `evidence: "context"` without marking `grounded: true`.
 
+`limit` defaults to 8 and accepts 1 to 50. `maxTokens` (clamped to 200–32,000) caps the estimated tokens (characters / 4) of the memories, open questions, supporting excerpts and context returned. An item that does not fit is left out whole; the first admitted memory is always kept. With `spanPreserve: false`, the last item that would overflow is cut to a query-centered excerpt instead, if at least 200 characters remain. `includeProfile: true` adds up to two current `card:profile` and `card:timeline` cards from the requested scopes with `evidence: "context"` and `match_legs: ["profile"]`. A card never grounds an answer: it joins `memories` only when something else was admitted, and otherwise `context`, which exists only with `fill`.
+
 When the reranker runs (either Workers AI `@cf/baai/bge-reranker-base` or an optional external endpoint via `SPIEGEL_RERANK_URL`), each candidate's score becomes `(1 - w) * fused / max(fused) + w * P`, with `w = rerank.weight` (0.7). `P` is the calibrated probability `1 / (1 + exp((shift - logit) / temp))` from the model's calibration; a candidate the reranker did not read gets the median probability. The gate uses calibrated logits only when the model has a calibration and declares `logit` or `probability` (probabilities outside `[0, 1]` mark `degraded.rerank`). Without a dense leg, calibrated reranking still keeps margin candidates read at `near` or above. Otherwise the reranker only reorders. An empty result is valid. Recall can return the scores, cutoffs and selected windows for inspection.
 
-## Query time
+## Reflect
 
-A reference time anchors relative dates. A record can separately describe the date of an event, the time it was mentioned and its validity interval. Historical questions can include earlier decisions. An explicit as-of query tests the validity interval.
+`reflect` (`recall/reflect.ts`) answers questions that need several lookups. The first pass is an ordinary recall with `fill`, `drilldown`, `dedupe: "none"`, `includeProfile` (default `true`), `limit` (default 20, at most 50) and `maxTokens` (default 8,000, 500–32,000). When Workers AI is enabled with consent and the question is not held, the decision model (`SPIEGEL_DECISION_MODEL`) reads the scrubbed first-pass records (300 characters each, skipping held and injection-flagged ones) and returns whether they suffice, the missing aspects and up to `maxSubqueries` (default 2, at most 3) new queries of under 256 characters. Each follow-up runs as a recall with the same options and only the query swapped. The passes are merged by best score per memory and packed within `maxTokens`.
+
+`synthesize: true` asks for a short answer citing `[m<id>]` records. It runs only when a pass was grounded; an answer that cites nothing or cites a record that was not sent is dropped. Without AI, reflect returns the first pass with `degraded.reflect: true`. The result carries `subqueries`, `missing_aspects`, `synthesis`, `grounded`, `abstained`, `match_confidence` and `degraded`.
+
+## Atomic facts
+
+Fact extraction (`extract.ts`) is off by default. A write opts in with `extractFacts: true`, and all writes do when `extract.enabled` is set in the configuration. Configuration keys such as `extract`, `knn` and `profiles` are read from `sp_settings.config_json` or from the core `config` of a host that embeds Spiegel; the Settings API does not change them yet. An approved, non-held write then queues an `extract_facts` task, which the five-minute cron runs when Workers AI is enabled with consent. Facts, digests and dream cards are never extracted from, and `sp_memory_state.extracted_version` keeps a version from being extracted twice. A spent budget or a failed model call leaves the task for a later run.
+
+The generation model (`SPIEGEL_GENERATION_MODEL`) splits the scrubbed record, with its context header and mention date, into at most `extract.maxFacts` facts (default 12, at most 24) of 15 to 40 words. Pronouns become names, relative dates become ISO dates, and negative or contradictory statements stay separate facts. Each fact is scrubbed again; a fact with any held part is skipped, and one that trips the injection rules is stored as a proposal.
+
+A fact is a memory with `origin='ai'` in its parent's scope with the parent's internal flag, owner, source reference, lifecycle and validity. It copies every `sp_memory_sources` row of the parent, keeping their `visibility_key`, adds a `memory` source pointing to the parent, pins the parent version in `sp_digest_members` and gets an accepted `derived_from` edge to it. Revising, revoking, moving or deleting the parent turns its facts back into proposals in the same statement (the digest triggers of `0001_init.sql`), and the five-minute sweep deletes them. A source change, restriction or deletion reaches facts through their copied sources.
 
 ## Nightly review
 
-Nightly consolidation proposes links, summaries, project cards and follow-up tasks. When Workers AI is enabled, the relation judge (`d.decider ?? d.generator`, up to 4 pairs per nightly run) uses a strict fixed-object JSON schema returning `relation` (`extends`, `contradicts`, `duplicates`, `updates` or `none`), `confidence` and a concise `evidence` note; pairs classified as `none` are recorded in `sp_pair_reads` without adding noise edges. A card pins its supporting revisions. Updating or removing a member invalidates the card. Reviewers can accept or dismiss proposed work. The queue reconciles interrupted acceptance with the proposal sink.
+Nightly consolidation proposes links, summaries, project cards, profile and timeline cards and follow-up tasks. When Workers AI is enabled, the relation judge (`d.decider ?? d.generator`, up to 4 pairs per nightly run) uses a strict fixed-object JSON schema returning `relation` (`extends`, `contradicts`, `duplicates`, `updates` or `none`), `confidence` and a concise `evidence` note; pairs classified as `none` are recorded in `sp_pair_reads` without adding noise edges. A card pins its supporting revisions. Updating or removing a member invalidates the card. Reviewers can accept or dismiss proposed work. The queue reconciles interrupted acceptance with the proposal sink.
+
+Profile and timeline cards (`profiles.ts`) summarise up to `profiles.maxMembers` (default 20, at most 40) approved, non-held members of a scope. The generation model lists preferences, key traits, active constraints, ideas already tried or rejected, and a dated timeline; without a model, the cards group the members by kind and date with `[m<id> v<version>]` markers. Both are proposed `card` memories tagged `card:profile` and `card:timeline`, pinned to their member versions like digests. A card is written again only when its pinned member set changes, and a dismissed card does not return for the same members. `profiles.enabled: false` in the configuration skips them.
+
+## Images
+
+`POST /api/retain/media` stores a memory with one to four images, sent as base64 JSON (`media: [{ dataBase64, mimeType, pageNumber?, width?, height? }]`) or as a form with a `payload` JSON field and `image` or `file` parts. Only PNG, JPEG, WebP and GIF of at most 5 MB are accepted, the leading bytes must match the declared type, and the request body is limited to 8 MiB. URLs are never fetched.
+
+The vision model (`SPIEGEL_VISION_MODEL`, default `@cf/google/gemma-4-26b-a4b-it`) returns a caption, verbatim OCR text, entities and topic tags through a strict JSON schema. Each image reserves 1,500 tokens of the daily budget and runs only with Workers AI enabled and consent. If it is unavailable, the memory is still stored and the response sets `degraded_vision`. The memory body is the given text followed by `[Image caption]` and `[Image OCR]` sections (or `[Image attachment]`), stored without chunking; clean entities and topics become `entity:` and `image:` tags.
+
+Each image gets an `sp_media_assets` row with its scrubbed caption and OCR text, SHA-256, size, optional dimensions and page number, an R2 key `media/<partition>/<sha256>-<memory>-<index>` and a status (`pending`, `synced`, `deleted`). R2 is optional. The bytes are uploaded only when the memory is approved and not held, external processing and copies are enabled, and the `R2` binding exists; otherwise the asset stays `pending`, no bytes are kept, and the caption and OCR text remain searchable in the memory. Bytes are uploaded only while the write is handled: an image memory approved later from review, or edited afterwards, keeps its text but no stored image. With Vectorize and vector copies enabled, the first image and the memory text are embedded together by the multimodal embedding model (`SPIEGEL_EMBEDDING_MODEL`, default `@cf/google/embeddinggemma-2`, 768 dimensions) under the vector ID the text sync uses; a failure sets `degraded_embed`. `GET /api/memories/:id/media` lists a memory's assets and `GET /api/media/:id` returns stored bytes.
+
+## Sessions
+
+`api.sessions` (`session-store.ts`, migration `0006_sessions.sql`) keeps raw agent turns apart from memories. It is part of the core API; the Worker does not expose it over REST, MCP or the CLI yet.
+
+- `sp_sessions` holds one row per scope and session ID with its settings and counters, `sp_session_turns` one row per message, and `sp_session_turns_fts` the content and tool tokens of non-held turns.
+- `append` takes 1 to 100 messages (`user`, `assistant`, `system`, `tool`, `developer`) with a client message ID each. A repeated ID is skipped, so retries are idempotent, and sequence numbers come from the row the batch advances. Every field is scrubbed; a message with any held field is stored as held, with its tool calls blanked, and never indexed.
+- Settings apply when the session is created: `document` (default `true`), `indexToolOutput` (`true`), `dropSavedTurns` (`false`), `retentionDays` (7; 0 keeps turns), `chunking` (`fixed` or `scan`), `title` and `metadata`.
+- `search` ranks turns with BM25 and no model call, filtered by session, role and time, and returns up to 50 hits (default 20) with up to five neighbouring turns each (default 1). `list` and `get` page through sessions and turns.
+- Flushing turns them into memories with source `session:<id>`. Each turn renders as `role: content`; a tool call becomes one line, `[tool: name target]`, and tool results never enter memory text. `fixed` chunking splits at speaker changes into about 1,200 characters; `scan` starts a new chunk at a 30-minute pause, a user turn that opens a new task, or 4,000 characters. One flush reads at most 500 turns and 16,000 characters.
+- An append flushes once ten `turnEnd` appends are pending, as the appending principal. The five-minute cron flushes sessions idle for ten minutes, 20 per run, and those memories are always proposals. `document: false` keeps a session search-only: it flushes only on an explicit forced flush. `dropSavedTurns` deletes flushed turns, and the cron deletes expired turns 200 at a time.
 
 ## Structured decisions
 
@@ -43,7 +100,7 @@ Spiegel provides a Cloudflare-native structured decision engine (`packages/core/
 
 ## Optional copies
 
-Vectorize, R2 and Agent Memory hold disposable copies. The queue stages a deletion before a remote write. It publishes the reference in D1 only if consent, scope generation and revision still match. Revocation invalidates existing references and schedules cleanup.
+Vectorize, R2 and Agent Memory hold disposable copies, and R2 also holds the bytes of retained images. The queue stages a deletion before a remote write. It publishes the reference in D1 only if consent, scope generation and revision still match. Revocation invalidates existing references and schedules cleanup.
 
 ## Access boundaries
 
