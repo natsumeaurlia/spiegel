@@ -51,6 +51,7 @@ import { review, decideEdge, decideProposal } from "./dreaming";
 import { decisions } from "./decisions";
 import { settings } from "./settings";
 import { recall } from "./recall/pipeline";
+import { reflect } from "./recall/reflect";
 export function skills(d: SpiegelDeps): SkillsApi {
   const db = d.db;
   async function list(
@@ -682,31 +683,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
       }
     },
     brief: (p, r) => brief(d, narrowed(p, r.audience), r),
-    async reflect(p, r) {
-      const res = await recall(d, narrowed(p, r.audience), {
-        query: r.query,
-        scope: r.scope,
-        referenceTime: r.referenceTime,
-        timeZone: r.timeZone,
-        filter: r.filter,
-        limit: r.limit,
-        maxTokens: r.maxTokens,
-        includeProfile: r.includeProfile,
-        explain: r.explain,
-        fill: true,
-      });
-      return {
-        memories: res.memories,
-        context: res.context,
-        subqueries: [r.query],
-        missing_aspects: [],
-        synthesis: null,
-        grounded: res.grounded,
-        abstained: res.abstained,
-        match_confidence: res.match_confidence,
-        degraded: { ...res.degraded, reflect: true },
-      };
-    },
+    reflect: (p, r) => reflect(d, narrowed(p, r.audience), r),
     media: {
       retainWithMedia: async () => {
         throw Error("UNSUPPORTED");

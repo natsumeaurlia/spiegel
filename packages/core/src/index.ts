@@ -36,6 +36,7 @@ export {
   extractLabels,
 } from "./text";
 export { personalizedPageRank, buildGraph } from "./recall/graph";
+export { reflect } from "./recall/reflect";
 export {
   classifyDense,
   excerpt,
