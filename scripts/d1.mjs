@@ -6,6 +6,7 @@ import {
   hardeningSchema,
   indexSchema,
   profileSchema,
+  v3Schema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -41,15 +42,21 @@ try {
     profileSchema.join("").replace(/\s/g, ""),
     file("0004_profile.sql"),
   );
+  assert.equal(v3Schema.join("").replace(/\s/g, ""), file("0005_v3.sql"));
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
-  for (const s of [...hardeningSchema, ...indexSchema, ...profileSchema])
+  for (const s of [
+    ...hardeningSchema,
+    ...indexSchema,
+    ...profileSchema,
+    ...v3Schema,
+  ])
     await db.run(s);
   const migrations = await db.all(
     "SELECT name FROM sp_migrations ORDER BY name",
   );
   assert.deepEqual(
     migrations.map((x) => x.name),
-    ["0001_init", "0002_hardening", "0003_indexes", "0004_profile"],
+    ["0001_init", "0002_hardening", "0003_indexes", "0004_profile", "0005_v3"],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));
   await assert.rejects(

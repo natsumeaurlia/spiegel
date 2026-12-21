@@ -55,6 +55,7 @@ try {
     "0002_hardening.sql",
     "0003_indexes.sql",
     "0004_profile.sql",
+    "0005_v3.sql",
   ]
     .map((f) => readFileSync("packages/core/migrations/" + f, "utf8"))
     .join("\n");

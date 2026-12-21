@@ -118,3 +118,13 @@ export const profileSchema = [
   "CREATE TRIGGER IF NOT EXISTS sp_stale_stats AFTER UPDATE OF status, privacy_state, scope_key, version ON sp_memories\nWHEN NEW.status <> 'approved' OR NEW.privacy_state NOT IN ('clean','redacted') OR NEW.scope_key <> OLD.scope_key OR OLD.version <> NEW.version\nBEGIN\n  DELETE FROM sp_memory_stats WHERE memory_id = NEW.id;\nEND;",
   "CREATE TRIGGER IF NOT EXISTS sp_memories_stats_cleanup AFTER DELETE ON sp_memories\nBEGIN\n  DELETE FROM sp_memory_stats WHERE memory_id = OLD.id;\nEND;",
 ];
+// Generated from migrations/0005_v3.sql.
+export const v3Schema = [
+  "CREATE TABLE IF NOT EXISTS sp_memory_context (\n  memory_id INTEGER PRIMARY KEY REFERENCES sp_memories(id) ON DELETE CASCADE,\n  context_header TEXT NOT NULL\n);",
+  "CREATE INDEX IF NOT EXISTS idx_sp_memories_scope_source_seq\n  ON sp_memories(scope_key, source_ref, source_seq) WHERE source_ref IS NOT NULL;",
+  "CREATE TABLE IF NOT EXISTS sp_media_assets (\n  id INTEGER PRIMARY KEY AUTOINCREMENT,\n  memory_id INTEGER NOT NULL REFERENCES sp_memories(id) ON DELETE CASCADE,\n  scope_key TEXT NOT NULL,\n  mime_type TEXT NOT NULL CHECK (mime_type IN ('image/png','image/jpeg','image/webp','image/gif')),\n  sha256 TEXT NOT NULL,\n  byte_size INTEGER NOT NULL CHECK (byte_size > 0 AND byte_size <= 5242880),\n  r2_key TEXT NOT NULL UNIQUE,\n  width INTEGER,\n  height INTEGER,\n  page_number INTEGER,\n  caption TEXT NOT NULL DEFAULT '',\n  ocr_text TEXT NOT NULL DEFAULT '',\n  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','synced','deleted')),\n  created_at INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER) * 1000)\n);",
+  "CREATE INDEX IF NOT EXISTS idx_sp_media_assets_memory ON sp_media_assets(memory_id);",
+  "CREATE INDEX IF NOT EXISTS idx_sp_media_assets_scope ON sp_media_assets(scope_key, memory_id);",
+  "CREATE TRIGGER IF NOT EXISTS sp_media_assets_cleanup AFTER DELETE ON sp_media_assets\nBEGIN\n  INSERT OR IGNORE INTO sp_external_deletes (target, ref, part, run_after)\n    VALUES ('blob', OLD.r2_key, OLD.scope_key, 0);\nEND;",
+  "CREATE TRIGGER IF NOT EXISTS sp_media_assets_stale\nAFTER UPDATE OF status, privacy_state, scope_key ON sp_memories\nWHEN (OLD.status = 'approved' AND NEW.status <> 'approved')\n  OR NEW.privacy_state NOT IN ('clean','redacted')\n  OR NEW.scope_key <> OLD.scope_key\nBEGIN\n  INSERT OR IGNORE INTO sp_external_deletes (target, ref, part, run_after)\n    SELECT 'blob', a.r2_key, a.scope_key, 0\n    FROM sp_media_assets a\n    WHERE a.memory_id = NEW.id AND a.status = 'synced';\n  UPDATE sp_media_assets\n    SET status = 'deleted'\n    WHERE memory_id = NEW.id AND status = 'synced';\nEND;",
+];

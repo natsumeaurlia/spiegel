@@ -179,7 +179,8 @@ export type Row = MemoryRow & {
   body_tokens?: string;
 };
 export const columns =
-  raw(`m.*, (SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json,
+  raw(`m.*, (SELECT c.context_header FROM sp_memory_context c WHERE c.memory_id=m.id) context_header,
+ (SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json,
  (SELECT json_group_array(json_object('type',source_type,'ref',source_ref,'version',source_version,'cited',json(iif(cited,'true','false')))) FROM sp_memory_sources s WHERE s.memory_id=m.id) sources_json,
  EXISTS(SELECT 1 FROM sp_principals p WHERE p.ref=m.owner_ref AND p.state='suspended') owner_suspended`);
 export function view(m: Row): MemoryView & { injection_warning: boolean } {
@@ -236,6 +237,7 @@ export function view(m: Row): MemoryView & { injection_warning: boolean } {
     expires_at,
     source_ref,
     source_seq,
+    context_header: m.context_header ?? null,
     sources: JSON.parse(m.sources_json ?? "[]"),
     privacy_state,
     pinned: !!m.pinned,

@@ -15,7 +15,7 @@ for key, limit in (
     db.setlimit(key, limit)
     assert db.getlimit(key) == limit
 db.execute("PRAGMA foreign_keys=ON")
-for name in ("0001_init.sql", "0002_hardening.sql", "0003_indexes.sql", "0004_profile.sql"):
+for name in ("0001_init.sql", "0002_hardening.sql", "0003_indexes.sql", "0004_profile.sql", "0005_v3.sql"):
     db.executescript(Path("packages/core/migrations", name).read_text())
 db.execute(
     "CREATE VIRTUAL TABLE IF NOT EXISTS sp_memory_fts_vocab USING fts5vocab(sp_memory_fts,'row')"

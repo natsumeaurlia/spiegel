@@ -8,6 +8,7 @@ export interface SpiegelDeps {
   reranker?: Reranker;
   generator?: Generator;
   decider?: Generator;
+  vision?: VisionAnalyzer;
   blobs?: BlobStore;
   agentMemory?: AgentMemoryPort;
   proposals?: ProposalSink;
@@ -42,6 +43,7 @@ export interface Spiegel {
     input: { ids: number[]; event: "viewed" | "used" },
   ): Promise<void>;
   recall(p: Principal, req: RecallRequest): Promise<RecallResult>;
+  reflect(p: Principal, req: ReflectRequest): Promise<ReflectResult>;
   brief(p: Principal, req: BriefRequest): Promise<BriefResult>;
   graph(p: Principal, req: GraphRequest): Promise<GraphView>;
   review(p: Principal, req: ReviewRequest): Promise<ReviewQueue>;
@@ -55,6 +57,7 @@ export interface Spiegel {
     id: number,
     action: "accept" | "dismiss",
   ): Promise<ProposalView>;
+  media: MediaApi;
   skills: SkillsApi;
   decisions: DecisionsApi;
   admin: AdminApi;
@@ -110,6 +113,12 @@ export interface PrivacyPolicy {
   ): Promise<{ title: string; body: string } | null>;
 }
 
+export interface MultimodalEmbedInput {
+  text?: string;
+  title?: string;
+  imageDataUri?: string;
+  mimeType?: string;
+}
 export interface Embedder {
   model: string;
   dims: number;
@@ -118,6 +127,23 @@ export interface Embedder {
     role: "query" | "document",
     opts?: { titles?: string[] },
   ): Promise<Float32Array[]>;
+  embedMultimodal?(items: MultimodalEmbedInput[]): Promise<Float32Array[]>;
+}
+export interface VisionAnalysisResult {
+  caption: string;
+  ocr_text: string;
+  entities: string[];
+  dates: string[];
+  tags: string[];
+}
+export interface VisionAnalyzer {
+  model: string;
+  analyzeImage(input: {
+    dataUri: string;
+    mimeType: string;
+    prompt?: string;
+    maxTokens?: number;
+  }): Promise<VisionAnalysisResult>;
 }
 export interface VectorIndex {
   upsert(items: VectorItem[]): Promise<void>;
@@ -143,6 +169,15 @@ export interface Generator {
 export interface BlobStore {
   put(key: string, body: string, meta: Record<string, string>): Promise<void>;
   delete(key: string): Promise<void>;
+  putBytes?(
+    key: string,
+    data: Uint8Array,
+    contentType: string,
+    meta: Record<string, string>,
+  ): Promise<void>;
+  getBytes?(
+    key: string,
+  ): Promise<{ data: Uint8Array; contentType: string } | null>;
 }
 export interface ProposalSink {
   create(
@@ -152,10 +187,53 @@ export interface ProposalSink {
   find(idempotencyKey: string): Promise<{ ref: string } | null>;
 }
 
+export type MediaMimeType =
+  "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+export interface MediaAttachmentInput {
+  dataBase64: string;
+  mimeType: MediaMimeType;
+  filename?: string;
+  pageNumber?: number;
+  width?: number;
+  height?: number;
+}
+export interface MediaAssetView {
+  id: number;
+  memory_id: number;
+  scope: string;
+  mime_type: MediaMimeType;
+  sha256: string;
+  byte_size: number;
+  r2_key: string;
+  width: number | null;
+  height: number | null;
+  page_number: number | null;
+  caption: string;
+  ocr_text: string;
+  status: "pending" | "synced" | "deleted";
+  created_at: number;
+}
+export interface MediaRetainResult extends RetainResult {
+  media: MediaAssetView[];
+  degraded_vision: boolean;
+  degraded_embed: boolean;
+}
+export interface MediaApi {
+  retainWithMedia(p: Principal, input: RetainInput): Promise<MediaRetainResult>;
+  list(p: Principal, memoryId: number): Promise<MediaAssetView[]>;
+  getAsset(p: Principal, assetId: number): Promise<MediaAssetView | null>;
+  getBytes(
+    p: Principal,
+    assetId: number,
+  ): Promise<{ data: Uint8Array; mimeType: MediaMimeType } | null>;
+}
 export interface RetainInput {
   scope: string;
   body: string;
   title?: string;
+  contextHeader?: string;
+  extractFacts?: boolean;
+  media?: MediaAttachmentInput[];
   kind?: MemoryKind;
   canonicalName?: string;
   aliases?: string[];
@@ -198,9 +276,42 @@ export interface RecallRequest {
   frame?: boolean;
   /** Approximate token budget for attached frames (default 1200, max 4000). */
   frameTokens?: number;
+  /** Approximate token budget for emitted memories + context (optional; preserves whole bodies when spanPreserve is true). */
+  maxTokens?: number;
+  /** Include valid current profile and timeline cards (`card:profile`, `card:timeline`) in scope. */
+  includeProfile?: boolean;
+  /** Enable 2-stage within-source chunk drilldown before reranking (default true). */
+  drilldown?: boolean;
+  /** Preserve verbatim bodies without truncation when enforcing token budgets. */
+  spanPreserve?: boolean;
   explain?: boolean;
   /** Keys of the user a shared token acts for. They narrow the token's keys and never add to them. */
   audience?: string[];
+}
+export interface ReflectRequest {
+  query: string;
+  scope?: string[];
+  referenceTime?: TimeInput;
+  timeZone?: string;
+  filter?: TagFilter;
+  limit?: number;
+  maxTokens?: number;
+  maxSubqueries?: number;
+  synthesize?: boolean;
+  includeProfile?: boolean;
+  audience?: string[];
+  explain?: boolean;
+}
+export interface ReflectResult {
+  memories: RecalledMemory[];
+  context?: RecalledMemory[];
+  subqueries: string[];
+  missing_aspects: string[];
+  synthesis?: string | null;
+  grounded: boolean;
+  abstained: RecallResult["abstained"];
+  match_confidence: RecallResult["match_confidence"];
+  degraded: RecallResult["degraded"] & { reflect: boolean };
 }
 
 export interface RecallResult {
@@ -307,6 +418,7 @@ export interface MemoryView {
   expires_at: number | null;
   source_ref: string | null;
   source_seq: number | null;
+  context_header?: string | null;
   sources: {
     type: string;
     ref: string;
@@ -606,6 +718,8 @@ export interface JobsApi {
     digests: number;
     cards: number;
     proposals: number;
+    profiles?: number;
+    timelines?: number;
   }>;
   expire(opts?: { limit?: number }): Promise<{ expired: number }>;
 }
@@ -749,7 +863,17 @@ export interface SpiegelConfig {
     /** Share of the final score taken from the reranker's probability; the rest is the normalized fused score. */
     weight: number;
     breaker: number;
+    drilldown?: {
+      enabled: boolean;
+      topSources: number;
+      perSource: number;
+      maxExtra: number;
+    };
   };
+  interleave?: { enabled: boolean; perLeg: number };
+  knn?: { enabled: boolean; topK: number; minScore: number };
+  extract?: { enabled: boolean; maxFacts: number };
+  profiles?: { enabled: boolean; maxMembers: number };
   decay: Record<string, number>;
   time: {
     soft: {
