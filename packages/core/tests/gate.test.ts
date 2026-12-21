@@ -693,3 +693,195 @@ test("frame excludes injected, superseded and filter.none neighbors (V2-7) and h
   expect(noTag.abstained).toBe("no_tag_match");
   expect(noTag.context).toEqual([]);
 });
+
+test("lazyDense never skips dense on tag match, negation, history or asOf, and reserves lazily", async () => {
+  const db = sqlite(new Database(":memory:"));
+  await ensureSchema(db);
+  const vectors = new Map<string, string>();
+  let embedCalls = 0;
+  const api = createSpiegel({
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+    config: {
+      vector: {
+        skipExtractedParent: false,
+        purgeInactive: false,
+        lazyDense: true,
+        partitionMode: "scope",
+      },
+    },
+    embedder: {
+      model: "local",
+      dims: 2,
+      async embed(texts) {
+        embedCalls++;
+        return texts.map(() => new Float32Array([1, 0]));
+      },
+    },
+    vectors: {
+      async upsert(xs) {
+        for (const x of xs) vectors.set(x.id, x.partition);
+      },
+      async delete(ids) {
+        for (const id of ids) vectors.delete(id);
+      },
+      async query(_, { partition, topK }) {
+        return [...vectors]
+          .filter(([, p]) => p === partition)
+          .map(([id], i) => ({ id, score: 0.95 - i * 0.01 }))
+          .slice(0, topK);
+      },
+    },
+  });
+  await api.admin.updateSettings(owner, {
+    enabled: true,
+    ai_enabled: true,
+    vector_enabled: true,
+    consent_at: 1,
+    daily_calls: 1000,
+    daily_tokens: 1000000,
+    search_daily_calls: 1000,
+    search_daily_tokens: 1000000,
+  });
+  await api.retain(owner, {
+    scope: "space",
+    canonicalName: "Alice",
+    body: "Alice joined the platform team in 2023.",
+  });
+  const commute = (
+    await api.retain(owner, {
+      scope: "space",
+      body: "The lead engineer rides a bicycle to the office every morning.",
+    })
+  ).memories[0].id;
+  await api.retain(owner, {
+    scope: "space",
+    body: "Zebra quokka narwhal axolotl calibration log.",
+  });
+  for (let i = 0; i < 40; i++)
+    await api.retain(owner, {
+      scope: "space",
+      body: `Weekly harbor meeting archive ${i}.`,
+    });
+  await api.jobs.queue({ limit: 100 });
+  const budgetRow = async () =>
+    (
+      await db.all<{ search_calls: number; search_tokens: number }>(
+        "SELECT coalesce(sum(search_calls),0) search_calls,coalesce(sum(search_tokens),0) search_tokens FROM sp_budget",
+      )
+    )[0];
+
+  // Settled lexical single-winner skips dense AND consumes zero search budget.
+  embedCalls = 0;
+  const settled = await api.recall(owner, {
+    scope: ["space"],
+    query: "zebra quokka narwhal axolotl",
+  });
+  expect(settled.memories[0].body).toContain("Zebra quokka");
+  expect(embedCalls).toBe(0);
+  expect(await budgetRow()).toEqual({ search_calls: 0, search_tokens: 0 });
+
+  // Negation cues disable lazyDense even on an otherwise settled rare match.
+  embedCalls = 0;
+  await api.recall(owner, {
+    scope: ["space"],
+    query: "not zebra quokka narwhal axolotl",
+  });
+  expect(embedCalls).toBe(1);
+
+  embedCalls = 0;
+  await api.recall(owner, {
+    scope: ["space"],
+    query: "zebra quokka narwhal axolotl ない",
+  });
+  expect(embedCalls).toBe(1);
+
+  // asOf and history intent disable lazyDense.
+  embedCalls = 0;
+  await api.recall(owner, {
+    scope: ["space"],
+    query: "zebra quokka narwhal axolotl",
+    asOf: Date.now(),
+  });
+  expect(embedCalls).toBe(1);
+
+  embedCalls = 0;
+  await api.recall(owner, {
+    scope: ["space"],
+    query: "history of zebra quokka narwhal axolotl",
+  });
+  expect(embedCalls).toBe(1);
+
+  // Standalone tag hit (name:Alice) must NOT bypass dense retrieval.
+  embedCalls = 0;
+  const tagHit = await api.recall(owner, {
+    scope: ["space"],
+    query: "How does Alice commute to work?",
+    abstain: "off",
+  });
+  expect(embedCalls).toBe(1);
+  expect(tagHit.memories.map((m) => m.id)).toContain(commute);
+  expect((await budgetRow()).search_calls).toBe(5);
+});
+
+test("fallback minScore abstention removes profileCard from memories and resets confidence", async () => {
+  const db = sqlite(new Database(":memory:"));
+  await ensureSchema(db);
+  const api = createSpiegel({
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+  });
+  await api.retain(owner, {
+    scope: "space",
+    kind: "card",
+    body: "Profile: prefers quiet mornings.",
+    tags: ["card:profile"],
+  });
+  await api.retain(owner, {
+    scope: "space",
+    body: "Beacon relay calibration checklist.",
+  });
+  for (let i = 0; i < 6; i++)
+    await api.retain(owner, {
+      scope: "space",
+      body: `Unrelated storage note ${i}.`,
+    });
+
+  // Without fill: profile card is dropped and abstention invariants hold.
+  const noFill = await api.recall(owner, {
+    scope: ["space"],
+    query: "beacon relay calibration",
+    includeProfile: true,
+    filter: {
+      narrow: ["name:missing-entity"],
+      fallback: { widen: true, minScore: 10 },
+    },
+  });
+  expect(noFill.grounded).toBe(false);
+  expect(noFill.memories).toEqual([]);
+  expect(noFill.abstained).toBe("gate");
+  expect(noFill.match_confidence).toBe("none");
+  expect(noFill.independent_evidence_count).toBe(0);
+
+  // With fill: profile card moves from memories to context and abstention invariants hold.
+  const withFill = await api.recall(owner, {
+    scope: ["space"],
+    query: "beacon relay calibration",
+    includeProfile: true,
+    fill: true,
+    filter: {
+      narrow: ["name:missing-entity"],
+      fallback: { widen: true, minScore: 10 },
+    },
+  });
+  expect(withFill.grounded).toBe(false);
+  expect(withFill.memories).toEqual([]);
+  expect(withFill.abstained).toBe("gate");
+  expect(withFill.match_confidence).toBe("none");
+  expect(withFill.independent_evidence_count).toBe(0);
+  expect(
+    (withFill.context ?? []).some((m) => m.match_legs.includes("profile")),
+  ).toBe(true);
+});

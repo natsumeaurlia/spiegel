@@ -427,11 +427,21 @@ export function redactText(text: string, terms?: PrivacyTerms): PrivacyResult {
   }
 }
 
+// Phone rules for source references allow identifier delimiters (`-`, `_`, `:`, `/`) around numbers.
+const REF_PHONE: Rule = [
+  "phone",
+  new RegExp(
+    String.raw`(?<![A-Za-z0-9])(?:\+\d{1,3}${GAP}?\d{1,4}|\(?0\d{1,4}\)?)${GAP}?\d{1,4}${GAP}?\d{3,4}(?![A-Za-z0-9])`,
+    "g",
+  ),
+  phone,
+];
+
 // Digits in three delimited groups ending in four, ten or eleven in all, such as `212.555.1234`.
 const PHONE_GROUPS: Rule = [
   "phone",
   new RegExp(
-    String.raw`(?<![\w-])\(?\d{2,4}\)?${GAP}\d{2,4}${GAP}\d{4}(?![\w-])`,
+    String.raw`(?<![A-Za-z0-9])\(?\d{2,4}\)?${GAP}\d{2,4}${GAP}\d{4}(?![A-Za-z0-9])`,
     "g",
   ),
   (m) => {
@@ -454,7 +464,7 @@ export function redactSourceRef(
       fold(ref),
       [
         EMAIL,
-        PHONE,
+        REF_PHONE,
         PHONE_GROUPS,
         ...termRules({ members: terms?.names, private: terms?.privateTerms }),
       ],

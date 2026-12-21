@@ -42,6 +42,7 @@ import {
   mmr,
   enoughShare,
   excerptWindows,
+  safeSpan,
   interleaveTop,
   type Legs,
   type Hit,
@@ -52,6 +53,8 @@ import { lnChance, admit, byMargin, confirm } from "./gate";
 const PROFILE_DF_CAP = 2000;
 const PROFILE_ROW_LIMIT = 60000;
 const ARMS = ["ident", "dense", "imprint", "graph", "tag", "body_strict"];
+const NEGATION =
+  /\b(?:no|not|never|don't|didn't|without|except)\b|ない|禁止|不|没/i;
 const profileCard = (x: RecalledMemory) => x.match_legs.includes("profile");
 const ruleEvidence = {
   R1: "identity",
@@ -348,6 +351,21 @@ export async function recall(
           x.score >= (req.filter?.fallback?.minScore ?? 0) || profileCard(x),
       );
       result.grounded = result.memories.some((x) => !profileCard(x));
+      if (!result.grounded) {
+        const moved = result.memories.filter(profileCard);
+        result.memories = result.memories.filter((x) => !profileCard(x));
+        if (req.fill && moved.length) {
+          const seen = new Set((result.context ?? []).map((x) => x.id));
+          result.context = [
+            ...(result.context ?? []),
+            ...moved.filter((x) => !seen.has(x.id)),
+          ];
+        }
+        result.abstained = "gate";
+        if (result.explain) result.explain.gate.abstained = "gate";
+        result.match_confidence = "none";
+        result.independent_evidence_count = 0;
+      }
       return result;
     }
     return finish("no_tag_match");
@@ -419,7 +437,13 @@ export async function recall(
     agent = !!(s.agent_memory_enabled && d.agentMemory);
   // The dense leg waits for the lexical legs, which may already hold an unambiguous answer.
   const lazy =
-    dense && !!c.vector?.lazyDense && !window && req.focus !== "open";
+    dense &&
+    !!c.vector?.lazyDense &&
+    !window &&
+    !intent.history &&
+    asOf === null &&
+    req.focus !== "open" &&
+    !NEGATION.test(req.query);
   for (const [leg, ft] of [
     ["ident", match("ident_tokens", ident)],
     ["body_strict", match("body_tokens", body, true)],
@@ -457,21 +481,16 @@ export async function recall(
       time >= (s.rerank_paused_until ?? 0)
     );
   // The reranker's tokens are reserved only when it runs, from what is actually sent.
+  const upfront = Number(dense && !lazy) + Number(rerank) + Number(agent);
   const budget =
-    (dense || agent || rerank) &&
-    (await reserve(
-      db,
-      s,
-      time,
-      true,
-      q.length,
-      Number(dense) + Number(rerank) + Number(agent),
-    ));
-  if (dense || agent || rerank) explain.d1_round_trips++;
-  if (!budget) {
-    out.degraded.dense = dense;
-    out.degraded.rerank = rerank;
-    out.degraded.agent_memory = agent;
+    upfront > 0 && (await reserve(db, s, time, true, q.length, upfront));
+  if (upfront > 0) {
+    explain.d1_round_trips++;
+    if (!budget) {
+      out.degraded.dense = dense && !lazy;
+      out.degraded.rerank = rerank;
+      out.degraded.agent_memory = agent;
+    }
   }
   // Agent Memory reads every scope; the dense leg only scopes that hold a vector. Coarse partitions are shared.
   const spread = (all: boolean) =>
@@ -559,13 +578,14 @@ export async function recall(
     !(intent.hard && window && !options.soft)
   )
     queries.push(
-      imprintQuery(profiled, unitRows, scopeStats, readable, c.gate.listK),
+      imprintQuery(profiled, unitRows, scopeStats, where, c.gate.listK),
     );
+  const cardAt = asOf ?? time;
   if (req.includeProfile === true)
     queries.push(
       stmt(
         "recall.profile_cards",
-        sql`SELECT ${columns} FROM sp_tag_vocab v CROSS JOIN sp_memory_tags t ON t.vocab_id=v.id CROSS JOIN sp_memories m ON m.id=t.memory_id WHERE v.key='card' AND v.norm IN ('profile','timeline') AND v.scope_key IN ${ids(scopeKeys)} AND m.kind='card' AND m.lifecycle='current' AND (m.valid_from IS NULL OR m.valid_from<=${time}) AND (m.valid_until IS NULL OR m.valid_until>${time}) AND ${and(visible(d, p), scopeClause(req.scope), clean)} GROUP BY m.id ORDER BY m.updated_at DESC,m.id DESC LIMIT 2`,
+        sql`SELECT ${columns},max(v.norm='profile') is_profile,max(v.norm='timeline') is_timeline FROM sp_tag_vocab v CROSS JOIN sp_memory_tags t ON t.vocab_id=v.id CROSS JOIN sp_memories m ON m.id=t.memory_id WHERE v.key='card' AND v.norm IN ('profile','timeline') AND v.scope_key IN ${ids(scopeKeys)} AND m.kind='card' AND m.lifecycle='current' AND (m.valid_from IS NULL OR m.valid_from<=${cardAt}) AND (m.valid_until IS NULL OR m.valid_until>${cardAt}) AND ${and(visible(d, p), scopeClause(req.scope), clean)} GROUP BY m.id ORDER BY m.updated_at DESC,m.id DESC LIMIT 4`,
         "visible",
       ),
     );
@@ -587,8 +607,23 @@ export async function recall(
   mark("retrieve");
   explain.d1_round_trips++;
   for (const [i, r] of lex.entries()) {
-    if (queries[i].name === "recall.profile_cards") cards = r.rows as Row[];
-    else if (queries[i].name === "recall.imprint")
+    if (queries[i].name === "recall.profile_cards") {
+      let gotProfile = false,
+        gotTimeline = false;
+      cards = [];
+      for (const row of r.rows as (Row & {
+        is_profile?: number;
+        is_timeline?: number;
+      })[]) {
+        const wantP = !!row.is_profile && !gotProfile;
+        const wantT = !!row.is_timeline && !gotTimeline;
+        if (!wantP && !wantT) continue;
+        cards.push(row);
+        if (wantP) gotProfile = true;
+        if (wantT) gotTimeline = true;
+        if (gotProfile && gotTimeline) break;
+      }
+    } else if (queries[i].name === "recall.imprint")
       legs.imprint = r.rows as Hit[];
     else collect(queries[i].name.slice(4), r.rows as Hit[]);
   }
@@ -627,9 +662,8 @@ export async function recall(
       ),
     };
   };
-  // An exact tag, or a match far rarer than chance with a clear lead over the next one, leaves dense nothing to add.
+  // A match far rarer than chance with a clear lead over the next one leaves dense nothing to add.
   const settled = () => {
-    if (legs.tag?.some((x) => x.score >= 0.85)) return true;
     const [a, b] = [...lexical.values()]
       .map(measure)
       .sort((x, y) => x.lnE - y.lnE);
@@ -641,11 +675,16 @@ export async function recall(
       (b?.lnE ?? Infinity) - a.lnE >= 3
     );
   };
-  if (lazy && budget && !settled()) {
-    const leg = await remote("dense", vectorLeg);
-    if (leg) {
-      collect("dense", (await db.batch([leg]))[0].rows as Hit[]);
-      explain.d1_round_trips++;
+  if (lazy && !settled()) {
+    const denseBudget = await reserve(db, s, time, true, q.length, 1);
+    explain.d1_round_trips++;
+    if (!denseBudget) out.degraded.dense = true;
+    else {
+      const leg = await remote("dense", vectorLeg);
+      if (leg) {
+        collect("dense", (await db.batch([leg]))[0].rows as Hit[]);
+        explain.d1_round_trips++;
+      }
     }
   }
   const gap = classifyDense(
@@ -732,7 +771,7 @@ export async function recall(
       ? [
           stmt(
             "recall.drilldown",
-            sql`SELECT ${columns},f.ident_tokens,f.body_tokens,j.aid FROM (SELECT a.value aid,s.scope_key k,s.source_ref r,s.source_seq q,min(a.key) o FROM json_each(${rankedIds}) a CROSS JOIN sp_memories s ON s.id=a.value WHERE s.source_ref IS NOT NULL GROUP BY s.scope_key,s.source_ref ORDER BY o LIMIT ${dd.topSources}) j CROSS JOIN sp_memories m ON m.scope_key=j.k AND m.source_ref=j.r LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.source_ref IS NOT NULL AND m.id NOT IN ${pool} AND ${where} ORDER BY (SELECT count(*) FROM json_each(${JSON.stringify(scored)}) u WHERE instr(' '||f.ident_tokens||' '||f.body_tokens||' ',' '||u.value||' ')>0) DESC,abs(coalesce(m.source_seq,0)-coalesce(j.q,0)),m.id LIMIT ${dd.maxExtra}`,
+            sql`SELECT ${columns},f.ident_tokens,f.body_tokens,j.aid FROM (SELECT a.value aid,s.scope_key k,s.source_ref r,s.source_seq q,min(a.key) o FROM json_each(${rankedIds}) a CROSS JOIN sp_memories s ON s.id=a.value WHERE s.source_ref IS NOT NULL AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=s.id AND ${where}) GROUP BY s.scope_key,s.source_ref ORDER BY o LIMIT ${dd.topSources}) j CROSS JOIN sp_memories m ON m.scope_key=j.k AND m.source_ref=j.r LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.source_ref IS NOT NULL AND (j.q IS NULL OR m.source_seq BETWEEN j.q-32 AND j.q+32) AND m.id NOT IN ${pool} AND ${where} ORDER BY (SELECT count(*) FROM json_each(${JSON.stringify(scored)}) u WHERE instr(' '||f.ident_tokens||' '||f.body_tokens||' ',' '||u.value||' ')>0) DESC,abs(coalesce(m.source_seq,0)-coalesce(j.q,0)),m.id LIMIT ${dd.maxExtra}`,
             "visible",
           ),
         ]
@@ -1125,7 +1164,7 @@ export async function recall(
   const support = (item: RecalledMemory, id: number, body: string) => {
     const s =
       item.supporting.length < 2 &&
-      fits({ title: "", body: body.slice(0, 300) });
+      fits({ title: "", body: body.slice(...safeSpan(body, 0, 300)) });
     if (s) item.supporting.push({ id, excerpt: s.body });
   };
   for (const x of selected) {
@@ -1138,7 +1177,10 @@ export async function recall(
       continue;
     }
     if (out.memories.length + out.open_questions.length >= limit) continue;
-    const v = fits(full, !!x.rule && !admittedCount);
+    const v = fits(
+      full,
+      (!!x.rule && !admittedCount) || (req.abstain === "off" && !sources.size),
+    );
     if (!v) continue;
     const companions = links
       .filter((e) => e.a === x.id || e.b === x.id)

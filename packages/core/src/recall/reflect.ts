@@ -7,7 +7,7 @@ import type {
   RecallResult,
   RecalledMemory,
 } from "../types";
-import { bounded, check } from "../driver";
+import { bounded, check, read, sql, stmt } from "../driver";
 import { boundary, keys, quote, safeTerms, scrub } from "../policy";
 import { now } from "../store";
 import { reserve, settings } from "../settings";
@@ -70,7 +70,17 @@ export async function reflect(
   let missing: string[] = [],
     synthesis: string | null = null,
     degraded = true;
-  const [s, t] = await Promise.all([settings(d), safeTerms(d.privacy)]);
+  const [s, t, susp] = await Promise.all([
+    settings(d),
+    safeTerms(d.privacy),
+    read<{ n: number }>(
+      d.db,
+      stmt(
+        "reflect.principal",
+        sql`SELECT 1 n FROM sp_principals WHERE ref=${p.ref} AND state='suspended' LIMIT 1`,
+      ),
+    ),
+  ]);
   const model = d.decider ?? d.generator,
     question = scrub(d.privacy, t, req.query);
   const ai =
@@ -79,6 +89,8 @@ export async function reflect(
     !!s.consent_at &&
     !!model &&
     question.state !== "held" &&
+    !!question.text.trim() &&
+    !susp.length &&
     keys(p).some((k) => !req.scope || req.scope.includes(k));
   function records(list: RecalledMemory[], chars: number) {
     const sent = new Set<number>(),
@@ -101,7 +113,7 @@ export async function reflect(
     out: number,
   ) {
     const est = Math.ceil((boundary.length + system.length + user.length) / 3);
-    check(await reserve(d.db, s, now(d), false, est + out), "BUDGET");
+    check(await reserve(d.db, s, now(d), true, est + out), "BUDGET");
     return model!.json<T>(boundary + "\n" + system, user, {
       schema,
       maxTokens: out,
@@ -162,11 +174,21 @@ export async function reflect(
     budget -= cost;
     return true;
   };
-  const memories = ranked.filter((m, i) => fits(m, grounded && i === 0)),
-    context = best(
-      passes.map((x) => x.context ?? []),
-      new Set(ranked.map((m) => m.id)),
-    ).filter((m) => fits(m));
+  let mCount = 0;
+  const memories = ranked.filter((m, i) => {
+    if (mCount >= limit || !fits(m, grounded && i === 0)) return false;
+    mCount++;
+    return true;
+  });
+  let cCount = 0;
+  const context = best(
+    passes.map((x) => x.context ?? []),
+    new Set(ranked.map((m) => m.id)),
+  ).filter((m) => {
+    if (cCount >= limit || !fits(m)) return false;
+    cCount++;
+    return true;
+  });
   // Without AI `degraded` is already set; an ungrounded answer is never synthesized.
   if (req.synthesize && grounded && ai)
     try {
@@ -198,7 +220,7 @@ export async function reflect(
     missing_aspects: missing,
     synthesis,
     grounded,
-    abstained: grounded ? null : first.abstained,
+    abstained: grounded ? null : (first.abstained ?? "gate"),
     match_confidence: passes.some((x) => x.match_confidence === "strong")
       ? "strong"
       : grounded

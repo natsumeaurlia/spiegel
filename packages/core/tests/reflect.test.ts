@@ -126,9 +126,12 @@ test("pass 2 finds an exception the first recall misses and keeps it grounded", 
   expect(plan.user).toContain(`[m${rule}] <memory>`);
   expect(plan.opts.temperature).toBe(0);
 
-  // A full first pass does not crowd out what the follow-up found.
+  // Merged memories strictly obey the caller's limit.
   const full = await api.reflect(owner, { query, limit: 1 });
-  expect(full.memories.map((m) => m.id).sort()).toEqual(
+  expect(full.memories).toHaveLength(1);
+  expect([rule, exception]).toContain(full.memories[0].id);
+  const both = await api.reflect(owner, { query, limit: 2 });
+  expect(both.memories.map((m) => m.id).sort()).toEqual(
     [rule, exception].sort(),
   );
 });
@@ -339,9 +342,11 @@ test("reflect falls back to the first pass when AI is off, fails or is over budg
   await fallsBack(0);
   await db.run("UPDATE sp_settings SET ai_enabled=1,consent_at=NULL");
   await fallsBack(0);
-  await db.run("UPDATE sp_settings SET consent_at=1765999999000,daily_calls=0");
+  await db.run(
+    "UPDATE sp_settings SET consent_at=1765999999000,search_daily_calls=0",
+  );
   await fallsBack(0);
-  await db.run("UPDATE sp_settings SET daily_calls=100");
+  await db.run("UPDATE sp_settings SET search_daily_calls=500");
 
   const broken = fake(Error("model down"));
   const b = await setup(broken.decider);
@@ -461,4 +466,86 @@ test("text that holds or redacts at reflect time never reaches the model", async
   expect(q.abstained).toBe("privacy_hold");
   expect(q.degraded.reflect).toBe(true);
   expect(f.calls.length).toBe(before);
+});
+
+test("reflect skips blank queries and suspended principals, charges search budget, caps context and abstains on empty memories", async () => {
+  const f = fake(
+    asks(["HarborPay billing rules", "HarborPay SLA"]),
+    (u) => `Covered [m${/\[m(\d+)\]/.exec(u)![1]}].`,
+  );
+  const { api, add, db } = await setup(f.decider);
+  await add({
+    scope: "space",
+    kind: "rule",
+    canonicalName: "HarborPay",
+    body: "HarborPay refund window is 30 days.",
+  });
+  await add({
+    scope: "space",
+    kind: "fact",
+    body: "HarborPay billing rules apply to invoices.",
+  });
+  await add({
+    scope: "space",
+    kind: "fact",
+    body: "HarborPay SLA promises 99.9 percent uptime.",
+  });
+
+  // Blank / whitespace-only query must not invoke the planner LLM.
+  const blank = await api.reflect(owner, { query: "   " });
+  expect(blank.grounded).toBe(false);
+  expect(blank.abstained).toBe("no_candidates");
+  expect(f.calls).toHaveLength(0);
+
+  // Reflect charges search_calls/search_tokens, not background daily_calls.
+  await db.run("UPDATE sp_settings SET daily_calls=0,search_daily_calls=50");
+  const ok = await api.reflect(owner, {
+    query: "HarborPay refund",
+    synthesize: true,
+    limit: 2,
+  });
+  expect(ok.degraded.reflect).toBe(false);
+  expect(ok.memories.length).toBeLessThanOrEqual(2);
+  expect((ok.context ?? []).length).toBeLessThanOrEqual(2);
+  const [b] = await db.all<{
+    calls: number;
+    tokens: number;
+    search_calls: number;
+    search_tokens: number;
+  }>("SELECT calls,tokens,search_calls,search_tokens FROM sp_budget LIMIT 1");
+  expect(b.calls).toBe(0);
+  expect(b.tokens).toBe(0);
+  expect(b.search_calls).toBeGreaterThanOrEqual(2);
+  expect(b.search_tokens).toBeGreaterThan(0);
+
+  // Suspended principal must not invoke planner or synthesizer LLM.
+  await db.run(
+    "INSERT INTO sp_principals(ref,kind,state) VALUES('owner:1','owner','suspended')",
+  );
+  const beforeSusp = f.calls.length;
+  const suspRes = await api.reflect(owner, {
+    query: "HarborPay refund",
+    synthesize: true,
+  });
+  expect(f.calls.length).toBe(beforeSusp);
+  expect(suspRes.degraded.reflect).toBe(true);
+  await db.run("DELETE FROM sp_principals WHERE ref='owner:1'");
+
+  // When Pass 1 is grounded solely on open_questions (memories: []), reflect returns abstained: "gate".
+  const openOnly = fake({
+    sufficient: true,
+    missing_aspects: [],
+    follow_up_queries: [],
+  });
+  const o = await setup(openOnly.decider);
+  await o.add({
+    scope: "space",
+    lifecycle: "open_question",
+    canonicalName: "QuasarOpen",
+    body: "Should QuasarOpen migrate to regional buckets?",
+  });
+  const oq = await o.api.reflect(owner, { query: "QuasarOpen" });
+  expect(oq.grounded).toBe(false);
+  expect(oq.memories).toEqual([]);
+  expect(oq.abstained).toBe("gate");
 });

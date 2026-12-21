@@ -115,9 +115,12 @@ export function imprintQuery(
   const weights = unitWeights(df, stats),
     avg =
       [...weights.values()].reduce((a, b) => a + b, 0) / (weights.size || 1);
+  const active = phrases(units).flatMap((x, k) =>
+    weights.has(k) ? [[x[0], weights.get(k)!]] : [],
+  );
   return stmt(
     "recall.imprint",
-    sql`WITH r AS (SELECT CAST(j.value->>1 AS REAL) w,j.key k,m.id id,coalesce(m.source_ref,'#'||m.id) src FROM json_each(${JSON.stringify(phrases(units).map((x, k) => [...x, weights.get(k) ?? 0]))}) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value->>0 AND ${where}),u AS (SELECT src,count(DISTINCT k) n FROM r GROUP BY src) SELECT r.id,sum(r.w)+0.15*max(0,u.n-count(*))*${avg} score FROM r CROSS JOIN u ON u.src=r.src GROUP BY r.id HAVING score>0 ORDER BY score DESC,r.id LIMIT ${limit}`,
+    sql`WITH r AS MATERIALIZED (SELECT CAST(j.value->>1 AS REAL) w,j.key k,m.id id,coalesce(m.source_ref,'#'||m.id) src FROM json_each(${JSON.stringify(active)}) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value->>0 AND ${where}),u AS (SELECT src,count(DISTINCT k) n FROM r GROUP BY src) SELECT r.id,sum(r.w)+0.15*max(0,u.n-count(*))*${avg} score FROM r CROSS JOIN u ON u.src=r.src GROUP BY r.id HAVING score>0 ORDER BY score DESC,r.id LIMIT ${limit}`,
     "visible",
   );
 }
