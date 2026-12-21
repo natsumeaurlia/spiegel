@@ -1,5 +1,14 @@
+import { Database } from "bun:sqlite";
 import { test, expect } from "bun:test";
-import type { Principal, Spiegel } from "@natsumeaurlia/spiegel-core";
+import {
+  createSpiegel,
+  defaultPrivacy,
+  ensureSchema,
+  keysetPolicy,
+  type Principal,
+  type Spiegel,
+} from "@natsumeaurlia/spiegel-core";
+import { sqlite } from "../../core/src/drivers/sqlite";
 import { mcp } from "../src/mcp";
 const p: Principal = { kind: "owner", ref: "owner", scopeKeys: ["s"] };
 const echo = async (_: Principal, input: unknown) => input;
@@ -189,6 +198,10 @@ type Schema = {
   enum?: unknown[];
   minimum?: number;
   maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
   pattern?: string;
   items?: Schema;
   properties?: Record<string, Schema>;
@@ -212,10 +225,18 @@ function fits(s: Schema, v: unknown): boolean {
       return typeof v === "boolean";
     case "string":
       return (
-        typeof v === "string" && (!s.pattern || new RegExp(s.pattern).test(v))
+        typeof v === "string" &&
+        (s.minLength === undefined || v.length >= s.minLength) &&
+        (s.maxLength === undefined || v.length <= s.maxLength) &&
+        (!s.pattern || new RegExp(s.pattern).test(v))
       );
     case "array":
-      return Array.isArray(v) && v.every((x) => fits(s.items!, x));
+      return (
+        Array.isArray(v) &&
+        (s.minItems === undefined || v.length >= s.minItems) &&
+        (s.maxItems === undefined || v.length <= s.maxItems) &&
+        v.every((x) => fits(s.items!, x))
+      );
     case "object": {
       if (!v || typeof v !== "object" || Array.isArray(v)) return false;
       const o = v as Record<string, unknown>;
@@ -276,6 +297,9 @@ test("every tool accepts exactly what tools/list publishes, at every depth", asy
   const pool: unknown[] = [
     true,
     false,
+    "",
+    " ",
+    "!bad",
     "x",
     "a b",
     ".",
@@ -283,6 +307,10 @@ test("every tool accepts exactly what tools/list publishes, at every depth", asy
     "1",
     "true",
     "open",
+    "x".repeat(65),
+    "x".repeat(129),
+    "x".repeat(201),
+    "x".repeat(1025),
   ];
   pool.push("named", "fact", "viewed", "exact", "user", "tool", "scan");
   pool.push(0, 1, 2, 3, 4, 5, 6, 20, 21, 50, 51, 100, 101, 200, 201);
@@ -448,4 +476,101 @@ test("MCP reflect passes its options on and rejects out-of-range budgets", async
   expect(
     (await reader.json()).result.tools.map((t: { name: string }) => t.name),
   ).toContain("spiegel_reflect");
+});
+test("MCP published schemas match real SQLite-backed core boundaries", async () => {
+  const db = sqlite(new Database(":memory:"));
+  await ensureSchema(db);
+  const realApi = createSpiegel({
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+  });
+  const owner: Principal = { kind: "owner", ref: "owner", scopeKeys: ["s"] };
+  const listed = (await (
+    await mcp(realApi, owner, { jsonrpc: "2.0", method: "tools/list" })
+  ).json()) as {
+    result: { tools: { name: string; inputSchema: Schema }[] };
+  };
+  const schemaOf = (name: string) =>
+    listed.result.tools.find((t) => t.name === name)!.inputSchema;
+  const appendSchema = schemaOf("spiegel_append_session");
+  const searchSchema = schemaOf("spiegel_search_sessions");
+  const recallSchema = schemaOf("spiegel_recall");
+  const reflectSchema = schemaOf("spiegel_reflect");
+  expect(appendSchema.properties!.messages).toMatchObject({
+    type: "array",
+    minItems: 1,
+    maxItems: 100,
+  });
+  expect(searchSchema.properties!.query).toMatchObject({
+    type: "string",
+    minLength: 1,
+    maxLength: 1024,
+    pattern: "\\S",
+  });
+  expect(recallSchema.properties!.query).toMatchObject({
+    type: "string",
+    maxLength: 1024,
+  });
+  expect(reflectSchema.properties!.query).toMatchObject({
+    type: "string",
+    maxLength: 1024,
+  });
+  const invoke = (name: string, args: Record<string, unknown>) =>
+    mcp(realApi, owner, {
+      jsonrpc: "2.0",
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+  const emptyAppend = { scope: "s", sessionId: "chat.1", messages: [] };
+  expect(fits(appendSchema, emptyAppend)).toBe(false);
+  await expect(invoke("spiegel_append_session", emptyAppend)).rejects.toThrow(
+    "INVALID_INPUT",
+  );
+  const overAppend = {
+    scope: "s",
+    sessionId: "chat.1",
+    messages: Array.from({ length: 101 }, (_, i) => ({
+      id: "m" + i,
+      role: "user",
+      content: "hi",
+    })),
+  };
+  expect(fits(appendSchema, overAppend)).toBe(false);
+  await expect(invoke("spiegel_append_session", overAppend)).rejects.toThrow(
+    "INVALID_INPUT",
+  );
+  for (const badQuery of ["", " ", "\t\n", "x".repeat(1025)]) {
+    const args = { query: badQuery };
+    expect(fits(searchSchema, args)).toBe(false);
+    await expect(invoke("spiegel_search_sessions", args)).rejects.toThrow(
+      "INVALID_INPUT",
+    );
+  }
+  const okAppend = {
+    scope: "s",
+    sessionId: "chat.1",
+    messages: [{ id: "m1", role: "user", content: "orchard release note" }],
+  };
+  expect(fits(appendSchema, okAppend)).toBe(true);
+  expect(await text(invoke("spiegel_append_session", okAppend))).toContain(
+    '"inserted":1',
+  );
+  const okSearch = { query: "orchard" };
+  expect(fits(searchSchema, okSearch)).toBe(true);
+  expect(await text(invoke("spiegel_search_sessions", okSearch))).toContain(
+    '"sessionId":"chat.1"',
+  );
+  // recall and reflect abstain on whitespace queries (core behavior) and reject >1024 chars.
+  for (const toolName of ["spiegel_recall", "spiegel_reflect"] as const) {
+    const toolSchema = schemaOf(toolName);
+    expect(fits(toolSchema, { query: " " })).toBe(true);
+    expect(await text(invoke(toolName, { query: " " }))).toContain(
+      '"abstained":"no_candidates"',
+    );
+    expect(fits(toolSchema, { query: "x".repeat(1025) })).toBe(false);
+    await expect(invoke(toolName, { query: "x".repeat(1025) })).rejects.toThrow(
+      "INVALID_INPUT",
+    );
+  }
 });

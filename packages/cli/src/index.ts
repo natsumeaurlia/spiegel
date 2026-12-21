@@ -15,7 +15,7 @@ const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|reflect|brief|dream|health|sync|sessions|deploy [--free] [--url URL] [--json]\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+  "spiegel retain|recall|reflect|brief|dream|health|sync|sessions|deploy [--free] [--url URL] [--json]\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
 /** The raster type named by the leading bytes, which the server checks again. */
 function rasterType(b: Uint8Array): MediaMimeType | undefined {
   const head = Buffer.from(b.subarray(0, 12)).toString("latin1");

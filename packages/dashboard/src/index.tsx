@@ -1028,10 +1028,11 @@ function Trace({ s, close }: { s: Ref; close: () => void }) {
 function SessionSearch(props: { scope: string; open: (s: Ref) => void }) {
   const [query, setQuery] = useState(""),
     [role, setRole] = useState(""),
-    [hits, setHits] = useState<SessionSearchResult["hits"]>();
+    [hits, setHits] = useState<SessionSearchResult["hits"] | null>(null);
   // Searches after a pause in typing and drops an answer that arrives after the next keystroke.
   useEffect(() => {
-    if (!query.trim()) return setHits(undefined);
+    setHits(null);
+    if (!query.trim()) return;
     let live = true;
     const wait = setTimeout(() => {
       void (async () => {
@@ -1044,7 +1045,10 @@ function SessionSearch(props: { scope: string; open: (s: Ref) => void }) {
           });
           if (live) setHits(r.hits);
         } catch (e) {
-          if (live) report(e instanceof Error ? e.message : String(e));
+          if (live) {
+            setHits(null);
+            report(e instanceof Error ? e.message : String(e));
+          }
         }
       })();
     }, 300);
@@ -1052,7 +1056,7 @@ function SessionSearch(props: { scope: string; open: (s: Ref) => void }) {
       live = false;
       clearTimeout(wait);
     };
-  }, [query, role]);
+  }, [query, role, props.scope]);
   return (
     <article>
       <form role="search" onSubmit={(e) => e.preventDefault()}>

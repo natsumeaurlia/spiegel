@@ -56,23 +56,29 @@ const limit = z.int().min(1).max(50),
   maxTokens = z.int().min(500).max(32000),
   time = z.union([str, z.number()]),
   sessionId = str.regex(/^(?!\.{1,2}$)[a-zA-Z0-9._:@-]{1,128}$/),
+  msgName = str.min(1).max(128),
+  sessionScope = str
+    .min(1)
+    .max(64)
+    .regex(/^(?!!)/),
   roles = z.enum(["user", "assistant", "system", "tool", "developer"]);
 const message = z.looseObject({
-  id: str,
+  id: msgName,
   role: roles,
-  content: str.optional(),
+  content: str.max(20000).optional(),
   toolCalls: z
     .array(
       z.looseObject({
-        id: str.optional(),
-        name: str,
+        id: msgName.optional(),
+        name: msgName,
         arguments: z.union([str, z.looseObject({})]).optional(),
       }),
     )
+    .max(32)
     .optional(),
-  toolCallId: str.optional(),
-  toolName: str.optional(),
-  toolOutput: str.optional(),
+  toolCallId: msgName.optional(),
+  toolName: msgName.optional(),
+  toolOutput: str.max(20000).optional(),
   createdAt: time.optional(),
 });
 const sessionConfig = z.looseObject({
@@ -81,7 +87,7 @@ const sessionConfig = z.looseObject({
   dropSavedTurns: z.boolean().optional(),
   retentionDays: z.int().min(0).max(36500).optional(),
   chunking: z.enum(["fixed", "scan"]).optional(),
-  title: str.optional(),
+  title: str.max(200).optional(),
   metadata: z.looseObject({}).optional(),
 });
 // One schema per tool: tools/list publishes it and tools/call parses with it.
@@ -106,7 +112,7 @@ const tool = <S extends z.ZodType>(
 const tools = {
   recall: tool(
     z.looseObject({
-      query: str,
+      query: str.max(1024),
       referenceTime: z.union([str, z.number()]).optional(),
       timeZone: str.optional(),
       scope: strs.optional(),
@@ -127,7 +133,7 @@ const tools = {
   ),
   reflect: tool(
     z.looseObject({
-      query: str,
+      query: str.max(1024),
       scope: strs.optional(),
       referenceTime: z.union([str, z.number()]).optional(),
       timeZone: str.optional(),
@@ -235,7 +241,7 @@ const tools = {
   ),
   search_sessions: tool(
     z.looseObject({
-      query: str,
+      query: str.min(1).max(1024).regex(/\S/),
       scope: strs.optional(),
       sessionId: sessionId.optional(),
       role: roles.optional(),
@@ -257,9 +263,9 @@ const tools = {
   ),
   append_session: tool(
     z.looseObject({
-      scope: str,
+      scope: sessionScope,
       sessionId,
-      messages: z.array(message),
+      messages: z.array(message).min(1).max(100),
       turnEnd: z.boolean().optional(),
       session: sessionConfig.optional(),
     }),
@@ -290,7 +296,9 @@ const listed = Object.entries(tools).map(([name, t]) => {
   // MCP clients get a plain object schema: no draft marker and no open-object flag.
   const { properties, required = [] } = z.toJSONSchema(t.input, {
     override({ jsonSchema: schema, path }) {
-      // Publish the string form of timestamps and visibility keys for simple clients.
+      // Intentional compatibility inputs omitted from published schemas for simple clients:
+      // timestamps (referenceTime, after, before, createdAt) also accept numeric epoch ms,
+      // visibilityKey also accepts null, and integer IDs (id, version) also accept positive decimal strings.
       if (
         [
           "referenceTime",
