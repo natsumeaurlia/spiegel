@@ -332,22 +332,43 @@ export const today = (d: SpiegelDeps) => day(now(d));
  * members changed is removed; a proposal is removed once none of its source memories remain.
  */
 async function sweep(d: SpiegelDeps, time: number) {
-  const [at] = await read<{ digest: number | null; proposal: number | null }>(
+  const [at] = await read<{
+    digest: number | null;
+    proposal: number | null;
+    stats: number | null;
+  }>(
     d.db,
     stmt(
       "sweep.cursor",
       raw(
-        "SELECT health_json->>'$.digest_cursor' digest,health_json->>'$.proposal_cursor' proposal FROM sp_consolidation_state WHERE id=1",
+        "SELECT health_json->>'$.digest_cursor' digest,health_json->>'$.proposal_cursor' proposal,health_json->>'$.stats_cursor' stats FROM sp_consolidation_state WHERE id=1",
       ),
     ),
   );
+  const statsLo = at?.stats ?? 0;
+  const [nextStats] = await read<{ hi: number | null }>(
+    d.db,
+    stmt(
+      "stats.backfill.next",
+      sql`SELECT max(id) hi FROM (SELECT id FROM sp_memories WHERE id>${statsLo} ORDER BY id LIMIT 500)`,
+    ),
+  );
+  const statsHi = nextStats?.hi ?? 0;
   const digests = sql`SELECT DISTINCT g.digest_id id FROM sp_digest_members g WHERE g.digest_id>${at?.digest ?? 0} ORDER BY g.digest_id LIMIT 200`,
     proposals = sql`SELECT q.id,q.state FROM sp_proposals q WHERE q.id>${at?.proposal ?? 0} ORDER BY q.id LIMIT 200`;
   await d.db.batch([
     stmt(
       "sweep.next",
-      sql`UPDATE sp_consolidation_state SET health_json=json_set(health_json,'$.digest_cursor',(SELECT iif(count(*)=200,max(id),0) FROM (${digests})),'$.proposal_cursor',(SELECT iif(count(*)=200,max(id),0) FROM (${proposals}))) WHERE id=1`,
+      sql`UPDATE sp_consolidation_state SET health_json=json_set(health_json,'$.digest_cursor',(SELECT iif(count(*)=200,max(id),0) FROM (${digests})),'$.proposal_cursor',(SELECT iif(count(*)=200,max(id),0) FROM (${proposals})),'$.stats_cursor',${statsHi}) WHERE id=1`,
     ),
+    ...(statsHi > statsLo
+      ? [
+          stmt(
+            "stats.backfill",
+            sql`INSERT INTO sp_memory_stats(memory_id,scope_key,source_key,tokens) SELECT m.id,m.scope_key,coalesce(m.source_ref,'#'||m.id),iif(f.ident_tokens='',0,length(f.ident_tokens)-length(replace(f.ident_tokens,' ',''))+1)+iif(f.body_tokens='',0,length(f.body_tokens)-length(replace(f.body_tokens,' ',''))+1) FROM sp_memories m CROSS JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.id>${statsLo} AND m.id<=${statsHi} AND +m.status='approved' AND m.privacy_state IN ('clean','redacted') AND NOT EXISTS (SELECT 1 FROM sp_memory_stats s WHERE s.memory_id=m.id)`,
+          ),
+        ]
+      : []),
     stmt(
       "digest.stale",
       sql`DELETE FROM sp_memories WHERE id IN (SELECT w.id FROM (${digests}) w WHERE EXISTS(SELECT 1 FROM sp_digest_members b LEFT JOIN sp_memories m ON m.id=b.memory_id WHERE b.digest_id=w.id AND (m.id IS NULL OR m.status<>'approved' OR m.version<>b.memory_version OR m.expires_at<=${time} OR m.valid_until<=${time})))`,

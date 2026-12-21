@@ -290,11 +290,18 @@ test("calibrated reranking admits near ties of an admitted answer", async () => 
     "Printers live on floor two.",
   ])
     await api.retain(p, { scope: "user:7", body });
-  const r = await api.recall(p, { query: "Quokka ferry timetable" });
+  const r = await api.recall(p, {
+    query: "Quokka ferry timetable",
+    fill: true,
+  });
   expect(r.memories.map((m) => [m.body, m.evidence])).toEqual([
     ["Quokka ferry timetable moved to Pier 4.", "lexical"],
-    ["The ferry leaves at noon on weekdays.", "rerank"],
   ]);
+  expect(r.context?.map((m) => [m.body, m.evidence])).toEqual([
+    ["The ferry leaves at noon on weekdays.", "context"],
+    ["The ferry kiosk sells snacks.", "context"],
+  ]);
+  expect(r.grounded).toBe(true);
 });
 test("stale remote writes and retries leave durable compensation", async () => {
   const { db, api, deps, tick } = await base();

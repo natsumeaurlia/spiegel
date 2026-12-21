@@ -195,7 +195,7 @@ test("the reranker gate needs a declared scale and reserves only what it sends",
   });
   deps.config = {
     calibration: {
-      local: { accept: 50, floor: -50, band: 2, near: -6, shift: 0, temp: 1 },
+      local: { accept: 2, floor: -50, band: 2, near: -6, shift: 0, temp: 1 },
     },
   };
   await api.admin.updateSettings(owner, budget);

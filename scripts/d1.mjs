@@ -5,6 +5,7 @@ import {
   initialSchema,
   hardeningSchema,
   indexSchema,
+  profileSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -36,14 +37,19 @@ try {
     indexSchema.join("").replace(/\s/g, ""),
     file("0003_indexes.sql"),
   );
+  assert.equal(
+    profileSchema.join("").replace(/\s/g, ""),
+    file("0004_profile.sql"),
+  );
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
-  for (const s of [...hardeningSchema, ...indexSchema]) await db.run(s);
+  for (const s of [...hardeningSchema, ...indexSchema, ...profileSchema])
+    await db.run(s);
   const migrations = await db.all(
     "SELECT name FROM sp_migrations ORDER BY name",
   );
   assert.deepEqual(
     migrations.map((x) => x.name),
-    ["0001_init", "0002_hardening", "0003_indexes"],
+    ["0001_init", "0002_hardening", "0003_indexes", "0004_profile"],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));
   await assert.rejects(
@@ -92,6 +98,10 @@ try {
       "proposal.orphaned": "SEARCH q",
       "budget.expire": "SEARCH sp_auth_failures",
       expire: "SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target",
+      "scope.stats": "SEARCH sp_scope_stats USING PRIMARY KEY",
+      "stats.clear": "SEARCH sp_memory_stats USING INTEGER PRIMARY KEY",
+      "stats.store": "SEARCH m USING",
+      "stats.backfill": "SEARCH m USING INTEGER PRIMARY KEY",
     };
     const checked = new Set();
     for (const [sql, { name }] of JSON.parse(
@@ -103,13 +113,13 @@ try {
       const steps = real
         .map((x) => x.detail)
         .filter((x) =>
-          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|n|b|g|q|sp_auth_failures|sp_pair_reads) /.test(
+          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_memory_stats|sp_scope_stats) /.test(
             x,
           ),
         );
       assert(
         !steps.some((x) =>
-          /^SCAN (?:m|ma|mb|em|e|x|n|b|g|q|sp_auth_failures|sp_pair_reads)\b/.test(
+          /^SCAN (?:m|ma|mb|em|e|x|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_memory_stats|sp_scope_stats)\b/.test(
             x,
           ),
         ),

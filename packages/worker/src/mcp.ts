@@ -73,6 +73,7 @@ const tools = {
       scope: strs.optional(),
       filter: filter.optional(),
       limit: z.int().optional(),
+      fill: z.union([z.boolean(), z.int().min(1).max(20)]).optional(),
       explain: z.boolean().optional(),
       focus: z.enum(["open", "named"]).optional(),
       audience: strs.optional(),
@@ -138,6 +139,10 @@ const listed = Object.entries(tools).map(([name, t]) => {
       if (["referenceTime", "visibilityKey"].includes(String(path.at(-1)))) {
         delete schema.anyOf;
         schema.type = "string";
+      }
+      if (path.at(-1) === "fill") {
+        delete schema.anyOf;
+        schema.type = "boolean";
       }
       if (schema.type === "object") delete schema.additionalProperties;
       if (schema.type === "integer") {

@@ -223,21 +223,40 @@ def run(corpus, qs, docs, scorer=None, structured=False, top=20, fields=False):
         grouped[i].append(r)
     for i, q in enumerate(qs):
         group = grouped[i]
-        mem_order, ctx_order, frame_map = {}, {}, {}
+        frame_map = {}
         for r in group:
-            for di, ci, score in r["hits"]:
-                mem_order[(int(di), ci)] = max(mem_order.get((int(di), ci), 0), score)
-            for di, ci, score in r.get("context") or []:
-                ctx_order[(int(di), ci)] = max(ctx_order.get((int(di), ci), 0), score)
             for di, ci, fr in r.get("frames") or []:
                 if di is not None:
                     frame_map[(int(di), ci)] = fr
-        mem_pairs = sorted(mem_order, key=mem_order.get, reverse=True)[:top]
-        ctx_pairs = [
-            p
-            for p in sorted(ctx_order, key=ctx_order.get, reverse=True)
-            if p not in mem_order
-        ]
+        if len(group) == 1:
+            seen_mem = set()
+            mem_pairs = []
+            for di, ci, _ in group[0]["hits"]:
+                p = (int(di), ci)
+                if p not in seen_mem:
+                    seen_mem.add(p)
+                    mem_pairs.append(p)
+            mem_pairs = mem_pairs[:top]
+            seen_ctx = set(seen_mem)
+            ctx_pairs = []
+            for di, ci, _ in group[0].get("context") or []:
+                p = (int(di), ci)
+                if p not in seen_ctx:
+                    seen_ctx.add(p)
+                    ctx_pairs.append(p)
+        else:
+            mem_order, ctx_order = {}, {}
+            for r in group:
+                for di, ci, score in r["hits"]:
+                    mem_order[(int(di), ci)] = max(mem_order.get((int(di), ci), 0), score)
+                for di, ci, score in r.get("context") or []:
+                    ctx_order[(int(di), ci)] = max(ctx_order.get((int(di), ci), 0), score)
+            mem_pairs = sorted(mem_order, key=mem_order.get, reverse=True)[:top]
+            ctx_pairs = [
+                p
+                for p in sorted(ctx_order, key=ctx_order.get, reverse=True)
+                if p not in mem_order
+            ]
         pairs = (mem_pairs + ctx_pairs)[:top] if ranking else mem_pairs
 
         def mk_doc(di, ci):

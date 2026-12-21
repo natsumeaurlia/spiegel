@@ -108,3 +108,13 @@ export const indexSchema = [
   "CREATE INDEX IF NOT EXISTS idx_sp_pair_reads_target ON sp_pair_reads(target_id);",
   "UPDATE sp_tokens SET revoked_at = CAST(strftime('%s','now') AS INTEGER) * 1000\nWHERE expires_at IS NOT NULL AND typeof(expires_at) <> 'integer' AND revoked_at IS NULL;",
 ];
+// Generated from migrations/0004_profile.sql.
+export const profileSchema = [
+  "CREATE TABLE IF NOT EXISTS sp_memory_stats (\n  memory_id INTEGER PRIMARY KEY,\n  scope_key TEXT NOT NULL,\n  source_key TEXT NOT NULL,\n  tokens INTEGER NOT NULL CHECK (tokens >= 0)\n);",
+  "CREATE INDEX IF NOT EXISTS idx_sp_memory_stats_source ON sp_memory_stats(scope_key, source_key);",
+  "CREATE TABLE IF NOT EXISTS sp_scope_stats (\n  scope_key TEXT PRIMARY KEY,\n  docs INTEGER NOT NULL DEFAULT 0,\n  tokens INTEGER NOT NULL DEFAULT 0,\n  sources INTEGER NOT NULL DEFAULT 0\n) WITHOUT ROWID;",
+  "CREATE TRIGGER IF NOT EXISTS sp_memory_stats_ins AFTER INSERT ON sp_memory_stats\nBEGIN\n  INSERT INTO sp_scope_stats (scope_key)\n    SELECT NEW.scope_key WHERE NOT EXISTS (SELECT 1 FROM sp_scope_stats WHERE scope_key = NEW.scope_key);\n  UPDATE sp_scope_stats SET\n    docs = docs + 1,\n    tokens = tokens + NEW.tokens,\n    sources = sources + NOT EXISTS (\n      SELECT 1 FROM sp_memory_stats\n      WHERE scope_key = NEW.scope_key AND source_key = NEW.source_key AND memory_id <> NEW.memory_id)\n  WHERE scope_key = NEW.scope_key;\nEND;",
+  "CREATE TRIGGER IF NOT EXISTS sp_memory_stats_del AFTER DELETE ON sp_memory_stats\nBEGIN\n  UPDATE sp_scope_stats SET\n    docs = docs - 1,\n    tokens = tokens - OLD.tokens,\n    sources = sources - NOT EXISTS (\n      SELECT 1 FROM sp_memory_stats WHERE scope_key = OLD.scope_key AND source_key = OLD.source_key)\n  WHERE scope_key = OLD.scope_key;\nEND;",
+  "CREATE TRIGGER IF NOT EXISTS sp_stale_stats AFTER UPDATE OF status, privacy_state, scope_key, version ON sp_memories\nWHEN NEW.status <> 'approved' OR NEW.privacy_state NOT IN ('clean','redacted') OR NEW.scope_key <> OLD.scope_key OR OLD.version <> NEW.version\nBEGIN\n  DELETE FROM sp_memory_stats WHERE memory_id = NEW.id;\nEND;",
+  "CREATE TRIGGER IF NOT EXISTS sp_memories_stats_cleanup AFTER DELETE ON sp_memories\nBEGIN\n  DELETE FROM sp_memory_stats WHERE memory_id = OLD.id;\nEND;",
+];

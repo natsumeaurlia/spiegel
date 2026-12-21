@@ -202,15 +202,17 @@ export function indexStatements(
   const canonical = [m.canonical_name || given.canonical].filter(safe),
     aliases = unique([...JSON.parse(m.aliases), ...given.aliases]).filter(safe);
   const names = identifiers(text).filter(safe);
-  const ident = identTokens([
+  const identTokensList = identTokens([
     ...canonical,
     ...canonical,
     ...canonical,
     ...aliases,
     ...aliases,
     ...names,
-  ]).join(" ");
+  ]);
+  const ident = identTokensList.join(" ");
   const body = bodyTokens(text, m.lang ?? undefined);
+  const tokenCount = identTokensList.length + body.length;
   const items = new Map<string, unknown>();
   function add(tag: string, role = "value", origin = "system") {
     if (!normTag(tag.slice(tag.indexOf(":") + 1))) return;
@@ -268,6 +270,15 @@ export function indexStatements(
     put(
       "fts.store",
       sql`INSERT OR REPLACE INTO sp_memory_fts(rowid,ident_tokens,body_tokens) SELECT m.id,${ident},${body.join(" ")} FROM sp_memories m WHERE ${valid}`,
+    ),
+    // Delete then insert so AFTER DELETE and AFTER INSERT triggers both run without recursive triggers.
+    put(
+      "stats.clear",
+      sql`DELETE FROM sp_memory_stats WHERE memory_id IN (SELECT m.id FROM sp_memories m WHERE ${where})`,
+    ),
+    put(
+      "stats.store",
+      sql`INSERT INTO sp_memory_stats(memory_id,scope_key,source_key,tokens) SELECT m.id,m.scope_key,coalesce(m.source_ref,'#'||m.id),${tokenCount} FROM sp_memories m WHERE ${valid}`,
     ),
     put(
       "vocab.store",

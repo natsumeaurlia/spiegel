@@ -57,5 +57,17 @@ test("MCP schemas omit unconstrained object flags and implementation limits", as
     minimum: 1,
     maximum: 20,
   });
+  expect(props("spiegel_recall").fill.type).toBe("boolean");
   expect(props("spiegel_get_skill").id.minimum).toBe(1);
+});
+test("MCP accepts boolean or integer fill and omits null fill", async () => {
+  for (const fill of [true, false, 5, null]) {
+    const res = await call("recall", { query: "q", fill });
+    const text = (await res.json()).result.content[0].text;
+    if (fill === null) expect(text).not.toContain('"fill"');
+    else expect(text).toContain(`"fill":${JSON.stringify(fill)}`);
+  }
+  await expect(call("recall", { query: "q", fill: 25 })).rejects.toThrow(
+    "INVALID_INPUT",
+  );
 });

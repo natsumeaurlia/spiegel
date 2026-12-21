@@ -155,3 +155,78 @@ test("the SDK hands core a connector as the agent it acts as", async () => {
     await outcome({ ...person, connector: { projectId: 2, grantId: 3 } }),
   ).toBe("FORBIDDEN");
 }, 30000);
+for (const local of [true, false])
+  test(`${local ? "SDK" : "Service binding"} fill context enforces visibility, approval, privacy hold and protectSource`, async () => {
+    const { db, api, client, as, restrict } = await setup(local, "owner");
+    const owner = as(["space", "secret"]);
+    const reader = as(["space"]);
+    const vis = async (body: string, extra = {}) =>
+      (
+        await api.retain(owner, {
+          scope: "space",
+          status: "approved",
+          body,
+          ...extra,
+        })
+      ).memories[0].id;
+    const pubId = await vis("Harbor lantern duty starts at dusk.", {
+      source: { ref: "doc-pub", type: "doc", visibilityKey: null },
+    });
+    const keep1 = await vis("Harbor lantern cable inspection checklist.");
+    const keep2 = await vis("Harbor lantern glass spare storage.");
+    await vis("Harbor lantern night shift notes.");
+    await vis("Meadow timber seasoning guidelines.");
+    await vis("Copper kettle descaling steps.");
+    await vis("Linen ribbon inventory rack.");
+    await vis("Granite bridge drainage survey.");
+    await vis("Orchard trellis wire tension.");
+    await vis("Canvas awning stitching pattern.");
+    const proposedId = await vis("Harbor lantern draft procedure.", {
+      status: "proposed",
+    });
+    const secretId = (
+      await api.retain(owner, {
+        scope: "secret",
+        status: "approved",
+        body: "Harbor lantern private override key.",
+      })
+    ).memories[0].id;
+    const heldId = await vis("Harbor lantern register 12345678.");
+    await db.run("UPDATE sp_memories SET privacy_state='held' WHERE id=?", [
+      heldId,
+    ]);
+
+    const res = await client.recall(reader, {
+      query: "harbor lantern calibration schedule",
+      fill: true,
+    });
+    const ctx = res.context ?? [];
+    expect(res.memories).toHaveLength(0);
+    expect(res.grounded).toBe(false);
+    expect(ctx.length).toBeGreaterThanOrEqual(2);
+    expect(ctx.every((m) => m.evidence === "context")).toBe(true);
+    const ctxIds = ctx.map((m) => m.id);
+    expect(ctxIds).toContain(pubId);
+    expect(ctxIds).toContain(keep1);
+    expect(ctxIds).toContain(keep2);
+    expect(ctxIds).not.toContain(proposedId);
+    expect(ctxIds).not.toContain(secretId);
+    expect(ctxIds).not.toContain(heldId);
+
+    await restrict(
+      {
+        kind: "restricted",
+        sourceType: "doc",
+        sourceRef: "doc-pub",
+        visibilityKey: "internal",
+        internalScope: "secret",
+      },
+      async () => {},
+    );
+    const after = await client.recall(reader, {
+      query: "harbor lantern calibration schedule",
+      fill: true,
+    });
+    expect(after.memories.map((m) => m.id)).not.toContain(pubId);
+    expect((after.context ?? []).map((m) => m.id)).not.toContain(pubId);
+  }, 30000);

@@ -1,6 +1,11 @@
 import type { SqlDriver } from "./types.ts";
 import { stmt, raw } from "./driver.ts";
-import { initialSchema, hardeningSchema, indexSchema } from "./migration.ts";
+import {
+  initialSchema,
+  hardeningSchema,
+  indexSchema,
+  profileSchema,
+} from "./migration.ts";
 export const vocabSQL =
   "CREATE VIRTUAL TABLE IF NOT EXISTS sp_memory_fts_vocab USING fts5vocab(sp_memory_fts, 'row')";
 const applied = async (db: SqlDriver, name: string) =>
@@ -12,6 +17,7 @@ export async function ensureSchema(db: SqlDriver) {
   for (const [name, list] of [
     ["0002_hardening", hardeningSchema],
     ["0003_indexes", indexSchema],
+    ["0004_profile", profileSchema],
   ] as const)
     if (!(await applied(db, name)))
       await db.batch([

@@ -190,6 +190,8 @@ export interface RecallRequest {
   include?: { historical?: boolean; superseded?: boolean };
   asOf?: TimeInput;
   dedupe?: "source" | "none";
+  /** Include non-admitted candidates in a separate `context` tier (up to `limit` or this count). */
+  fill?: boolean | number;
   explain?: boolean;
   /** Keys of the user a shared token acts for. They narrow the token's keys and never add to them. */
   audience?: string[];
@@ -197,6 +199,8 @@ export interface RecallRequest {
 
 export interface RecallResult {
   memories: RecalledMemory[];
+  /** Non-admitted candidates returned when `fill` is requested; excluded from `grounded` and `match_confidence`. */
+  context?: RecalledMemory[];
   open_questions: RecalledMemory[];
   grounded: boolean;
   abstained: null | "no_candidates" | "gate" | "no_tag_match" | "privacy_hold";
@@ -314,7 +318,8 @@ export interface MemoryView {
 
 export interface RecalledMemory extends MemoryView {
   score: number;
-  evidence: "identity" | "lexical" | "dense" | "joint" | "graph" | "rerank";
+  evidence:
+    "identity" | "lexical" | "dense" | "joint" | "graph" | "rerank" | "context";
   match_legs: string[];
   denied_by: number[];
   conflicts: number[];
@@ -780,6 +785,7 @@ export interface RecallExplain {
     lifecycle_factor: number;
     score: number;
     rule: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | null;
+    ln_e?: number | null;
     rerank_logit: number | null;
     excerpt_windows: [number, number][];
   }[];

@@ -43,6 +43,18 @@ import {
   type Legs,
   type Hit,
 } from "./ranking";
+import { lnChance, admit, byMargin, confirm } from "./gate";
+const PROFILE_DF_CAP = 2000;
+const PROFILE_ROW_LIMIT = 60000;
+const ruleEvidence = {
+  R1: "identity",
+  R2: "lexical",
+  R3: "dense",
+  R4: "joint",
+  R5: "graph",
+  R6: "rerank",
+} as const;
+const countTokens = (s?: string) => (s ? s.split(" ").length : 0);
 export interface SearchOptions {
   baseline?: (
     n: number,
@@ -80,7 +92,10 @@ export async function recall(
     limit = bounded(req.limit, 8, 20);
   check(
     typeof req.query === "string" &&
-      new TextEncoder().encode(req.query).length <= 1024,
+      new TextEncoder().encode(req.query).length <= 1024 &&
+      (req.fill === undefined ||
+        typeof req.fill === "boolean" ||
+        (Number.isInteger(req.fill) && req.fill >= 1 && req.fill <= 20)),
   );
   const t = await safeTerms(d.privacy),
     question = scrub(d.privacy, t, req.query);
@@ -198,6 +213,10 @@ export async function recall(
       "scope.count",
       sql`SELECT sum(approved_count) n FROM sp_scopes WHERE scope_key IN ${ids(scopeKeys)}`,
     ),
+    stmt(
+      "scope.stats",
+      sql`SELECT coalesce(sum(docs),0) docs,coalesce(sum(tokens),0) tokens,coalesce(sum(sources),0) sources FROM sp_scope_stats WHERE scope_key IN ${ids(scopeKeys)}`,
+    ),
     ...plan.statements,
   ];
   const stats = stmt(
@@ -216,7 +235,12 @@ export async function recall(
   explain.d1_round_trips++;
   const s = unpack(batch[0].rows[0] as SettingsRow, d),
     c = s.config,
-    n = Number((batch[1].rows[0] as { n: number }).n) || 1;
+    n = Number((batch[1].rows[0] as { n: number }).n) || 1,
+    scopeStats = (batch[2].rows[0] as {
+      docs: number;
+      tokens: number;
+      sources: number;
+    }) ?? { docs: 0, tokens: 0, sources: 0 };
   // Calibrated constants are logits; a reranker that does not declare its scale only reorders.
   const cal = d.reranker?.scale
     ? (c.calibration[calibrationKey(d.reranker.model)] as
@@ -232,7 +256,7 @@ export async function recall(
       logitBand: cal.band ?? c.gate.logitBand,
       logitNear: cal.near ?? c.gate.logitNear,
     };
-  const tags = plan.resolve(batch.slice(2, base.length).map((x) => x.rows));
+  const tags = plan.resolve(batch.slice(3, base.length).map((x) => x.rows));
   explain.tags = tags.info;
   const fallback = async () => {
     if (req.filter?.narrow?.length && req.filter.fallback?.widen) {
@@ -261,6 +285,11 @@ export async function recall(
     ),
   );
   const hasIdf = n >= 4 && !!batch[base.length] && c.fts5vocab;
+  const gateV2 =
+    hasIdf &&
+    scopeStats.docs > 0 &&
+    scopeStats.docs >= Math.ceil(n / 2) &&
+    !options.baseline;
   const weight = (u: string) => (hasIdf ? idf(n, df.get(u) ?? 0) : 1);
   const pick = (words: string[]) => {
     const a = words.filter((u) => (df.get(u) ?? 0) <= n / 2);
@@ -272,6 +301,11 @@ export async function recall(
     ident = pick(
       unique([...terms.ident, ...names.map((n) => n.replaceAll(" ", ""))]),
     );
+  const profiled = gateV2
+    ? unique([...body, ...terms.ident]).filter(
+        (u) => (df.get(u) ?? 0) <= PROFILE_DF_CAP,
+      )
+    : [];
   const allowed = [
     visible(d, p),
     scopeClause(req.scope),
@@ -408,10 +442,33 @@ export async function recall(
       name,
       sql`SELECT m.id,j.value->>'score' score FROM json_each(${JSON.stringify(records)}) j CROSS JOIN sp_memories m ON m.${raw(name === "dense" ? "vector_id" : "external_memory_id")}=j.value->>'id' WHERE ${where} ORDER BY score DESC LIMIT ${c.gate.listK}`,
     );
+  if (profiled.length)
+    queries.push(
+      stmt(
+        "recall.profile",
+        sql`SELECT j.key k,m.id id,coalesce(m.source_ref,'#'||m.id) s FROM json_each(${JSON.stringify(profiled.map((u) => '"' + u.replaceAll('"', '""') + '"'))}) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value AND ${and(visible(d, p), scopeClause(req.scope), clean)} LIMIT ${PROFILE_ROW_LIMIT}`,
+        "visible",
+      ),
+    );
   const lex = await db.batch(queries);
   mark("retrieve");
   explain.d1_round_trips++;
+  const profDocs = new Map<string, Set<number>>();
+  let profileTruncated = false;
   for (const [i, r] of lex.entries()) {
+    if (queries[i].name === "recall.profile") {
+      if (r.rows.length >= PROFILE_ROW_LIMIT) {
+        profileTruncated = true;
+        continue;
+      }
+      for (const x of r.rows as { k: number; id: number; s: string }[]) {
+        const u = profiled[Number(x.k)];
+        let set = profDocs.get(u);
+        if (!set) profDocs.set(u, (set = new Set()));
+        set.add(x.id);
+      }
+      continue;
+    }
     const name = queries[i].name.slice(4);
     const hits = [...(legs[name] ?? []), ...(r.rows as Hit[])].sort(
       (a, b) => b.score - a.score,
@@ -420,6 +477,17 @@ export async function recall(
       (x, i) => hits.findIndex((y) => y.id === x.id) === i,
     );
   }
+  const profiledSet = new Set(profiled);
+  const avgTokens = Math.max(
+    1,
+    scopeStats.tokens / Math.max(1, scopeStats.docs),
+  );
+  const unitDf = (u: string) =>
+    !profileTruncated && profDocs.has(u)
+      ? profDocs.get(u)!.size
+      : !profileTruncated && profiledSet.has(u)
+        ? 0
+        : Math.min(scopeStats.docs, df.get(u) ?? scopeStats.docs);
   const gap = classifyDense(
     (legs.dense ?? []).map((x) => x.score),
     n,
@@ -516,7 +584,27 @@ export async function recall(
       const leg = (l: string) => x.legs.find((y) => y.leg === l);
       const rank = leg("dense")?.rank ?? Infinity,
         moderate = rank <= gap.moderate;
-      if (options.baseline)
+      if (gateV2) {
+        const docTokens =
+          countTokens(m.ident_tokens) + countTokens(m.body_tokens);
+        const lnE = lnChance(
+          shared,
+          unitDf,
+          scopeStats.docs,
+          Math.max(1, docTokens) / avgTokens,
+        );
+        x.ln_e = Number.isFinite(lnE) ? lnE : null;
+        x.rule = admit({
+          tag: leg("tag")?.raw ?? 0,
+          lnE,
+          coverage: cov,
+          denseRank: rank,
+          regime: gap.regime,
+          strongPrefix: gap.strong,
+          loneIdent: weights.size === 1 && !!leg("ident") && cov === 1,
+          temporalOnly: !weights.size && !!leg("temporal"),
+        });
+      } else if (options.baseline)
         x.rule = options.baseline(
           n,
           rank,
@@ -574,6 +662,15 @@ export async function recall(
       return [{ ...x, words, m }];
     })
     .sort((a, b) => b.score - a.score);
+  const lnOrder = items
+    .map((x) => x.ln_e)
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v))
+    .sort((a, b) => a - b);
+  const lnBest = lnOrder[0] ?? Infinity;
+  const lnSecond = lnOrder[1] ?? Infinity;
+  const marginOf = (x: (typeof items)[number]) =>
+    typeof x.ln_e === "number" && byMargin(x.ln_e, lnBest, lnSecond);
+  let rerankRan = false;
   // One long thread or chat may not fill the reranker's window and the answer on its own.
   const counts = new Map<string, number>();
   const candidates = items.filter((x) => {
@@ -585,9 +682,11 @@ export async function recall(
   if (
     budget &&
     rerank &&
-    candidates.length >= 3 &&
+    (candidates.length >= 3 ||
+      (gateV2 && candidates.some((x) => x.rule === "R3" || x.rule === "R4"))) &&
     (mode === "on" ||
-      candidates[1].score >= candidates[0].score * (1 - c.rerank.closeGap) ||
+      (candidates.length > 1 &&
+        candidates[1].score >= candidates[0].score * (1 - c.rerank.closeGap)) ||
       // Weak admissions are only trusted once the reranker agrees with them.
       candidates.some((x) => ["R3", "R4", "R5"].includes(x.rule ?? "")))
   ) {
@@ -653,6 +752,7 @@ export async function recall(
         check(scores.length === pairs.length && scores.every(Number.isFinite));
         const logits =
           d.reranker!.scale === "probability" ? scores.map(logit) : scores;
+        rerankRan = true;
         const best = new Map<number, number>();
         pairs.forEach(({ id }, i) =>
           best.set(id, Math.max(best.get(id) ?? -Infinity, logits[i])),
@@ -678,8 +778,23 @@ export async function recall(
           most = Math.max(...candidates.map((x) => x.score)) || 1;
         for (const x of candidates) {
           const l = best.get(x.id);
-          if (l !== undefined) {
-            x.rerank_logit = l;
+          if (l !== undefined) x.rerank_logit = l;
+          if (gateV2) {
+            if (x.rule !== "R5" && x.rule !== "R6")
+              x.rule = confirm(
+                x.rule,
+                l ?? null,
+                true,
+                cal
+                  ? {
+                      accept: logitAccept,
+                      floor: logitFloor,
+                      near: logitNear,
+                    }
+                  : undefined,
+                marginOf(x),
+              );
+          } else if (l !== undefined) {
             if (!x.rule && logitAccept !== null && l >= logitAccept - 1e-6)
               x.rule = "R6";
             // Dense, joint and graph admissions lack lexical support, so the reranker must agree with them.
@@ -705,7 +820,7 @@ export async function recall(
             .filter((x) => ["R1", "R2", "R6"].includes(x.rule ?? ""))
             .map((x) => x.rerank_logit ?? -Infinity),
         );
-        if (logitBand !== null && anchor > -Infinity)
+        if (!gateV2 && logitBand !== null && anchor > -Infinity)
           for (const x of candidates)
             if (
               !x.rule &&
@@ -720,6 +835,10 @@ export async function recall(
         await breaker(db, time, false);
       }
   }
+  if (gateV2 && !rerankRan)
+    for (const x of candidates)
+      if (x.rule !== "R5" && x.rule !== "R6")
+        x.rule = confirm(x.rule, null, false, undefined, marginOf(x));
   mark("rerank");
   if (req.explain)
     explain.results = items.map(({ m: _memory, words: _words, ...x }) => x);
@@ -770,16 +889,7 @@ export async function recall(
     const item: RecalledMemory = {
       ...v,
       score: x.score,
-      evidence: (
-        {
-          R1: "identity",
-          R2: "lexical",
-          R3: "dense",
-          R4: "joint",
-          R5: "graph",
-          R6: "rerank",
-        } as const
-      )[x.rule ?? "R2"],
+      evidence: x.rule ? ruleEvidence[x.rule] : "context",
       match_legs: x.legs.map((l) => l.leg),
       conflicts,
       denied_by: conflicts.filter((id) => rows.get(id)?.kind === "denial"),
@@ -810,6 +920,44 @@ export async function recall(
       sources.set(m.source_ref ?? "#" + m.id, other);
       out.memories.push(other);
     }
+  }
+  if (req.fill) {
+    const fillLimit = req.fill === true ? limit : bounded(req.fill, 1, 20);
+    const floor = c.gate.logitFloor;
+    const ungrounded = candidates
+      .filter(
+        (x) =>
+          !x.rule &&
+          !(
+            cal &&
+            floor !== null &&
+            x.rerank_logit !== null &&
+            x.rerank_logit < floor - 1e-6
+          ),
+      )
+      .sort((a, b) => b.score - a.score);
+    const tail = mmr(ungrounded, c.mmr.lambda, 60);
+    const ctxOut: RecalledMemory[] = [];
+    const ctxSources = new Set<string>(sources.keys());
+    for (const x of tail) {
+      if (ctxOut.length >= fillLimit) break;
+      if (emitted.has(x.id)) continue;
+      const v = view(x.m),
+        source = v.source_ref ?? "#" + v.id;
+      if (req.dedupe !== "none" && ctxSources.has(source)) continue;
+      ctxSources.add(source);
+      emitted.add(x.id);
+      ctxOut.push({
+        ...v,
+        score: x.score,
+        evidence: "context",
+        match_legs: x.legs.map((l) => l.leg),
+        conflicts: [],
+        denied_by: [],
+        supporting: [],
+      });
+    }
+    out.context = ctxOut;
   }
   out.grounded = !!out.memories.length;
   out.independent_evidence_count = sources.size;
