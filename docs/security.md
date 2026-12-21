@@ -18,6 +18,8 @@ This page describes what Spiegel protects, how, and where the limits are. Report
 
 ## Requests
 
+- Hono decodes percent-encoded paths before routing. The decoded route determines authentication, grants and origin checks. For example, `/api/%73tatus` is public and `/api/memories/%31` requires the same access as `/api/memories/1`.
+
 - Cookie-authenticated requests that change state must come from the same origin and carry the `X-Spiegel: 1` header. Requests with a different `Origin` are refused.
 - `/mcp` accepts only `POST` with a bearer token. The CLI refuses plain HTTP except for loopback hosts and never follows redirects.
 - Dashboard assets are served with a strict Content Security Policy (`default-src 'self'`, no framing, no inline scripts), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and a restrictive `Permissions-Policy`.

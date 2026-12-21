@@ -168,6 +168,10 @@ if (serve) {
     const viaCookie = async () =>
       (await request("/api/tags", null, null, { Cookie: agentCookie })).status;
     assert.equal(await viaCookie(), 200);
+    assert.equal(
+      (await request("/api/memories", null, issued.token, {}, "HEAD")).status,
+      403,
+    );
     assert.ok(
       (await call("/api/tokens", null, token)).every(
         (x) => x.label !== "dashboard",
@@ -318,7 +322,58 @@ if (serve) {
       (await request("/api/tags", null, null, { Cookie })).status,
       200,
     );
-    assert.equal((await request("/mcp", null, token)).status, 405);
+    const head = await request("/api/status", null, null, {}, "HEAD");
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
+    assert.equal(head.headers.get("cache-control"), "no-store");
+    assert.equal(
+      (await request("/api/memories", null, null, {}, "HEAD")).status,
+      403,
+    );
+    assert.equal(
+      (await request("/api/memories", null, token, {}, "HEAD")).status,
+      404,
+    );
+    const missingCookie = await request(
+      "/api/session",
+      null,
+      null,
+      { Origin: url, "X-Spiegel": "1" },
+      "DELETE",
+    );
+    assert.equal(missingCookie.status, 401);
+    attributes(missingCookie.headers.get("set-cookie"), 0);
+    assert.equal((await call("/api/%73tatus")).setup, true);
+    assert.equal((await call("/api/memories/%31", null, token)).id, 1);
+    assert.equal((await request("/api/memories/%31")).status, 401);
+    assert.equal(
+      (
+        await request("/%6Dcp", { method: "ping" }, null, {
+          Cookie,
+          Origin: url,
+          "X-Spiegel": "1",
+        })
+      ).status,
+      401,
+    );
+    for (const method of ["GET", "HEAD", "DELETE", "OPTIONS"]) {
+      const unsupported = await request("/mcp", null, token, {}, method);
+      assert.equal(unsupported.status, 405);
+      assert.equal(unsupported.headers.get("allow"), "POST");
+    }
+    for (const size of [262144, 262145]) {
+      const res = await mf.dispatchFetch(url + "/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + token,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", method: "ping" }).padEnd(size),
+      });
+      assert.equal(res.status, size === 262144 ? 200 : 413);
+      if (size > 262144)
+        assert.equal((await res.json()).error.code, "TOO_LARGE");
+    }
     const rpc = {
       jsonrpc: "2.0",
       id: 1,

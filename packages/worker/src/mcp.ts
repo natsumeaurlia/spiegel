@@ -11,7 +11,7 @@ import {
 export const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const str = z.string(),
   strs = z.array(str),
-  ids = z.coerce.number().int();
+  ids = z.coerce.number().int().min(1);
 // Loose objects pass undeclared fields on to core, which validates the whole request as before.
 const filter = z.looseObject({
   all: strs.optional(),
@@ -54,7 +54,12 @@ const tool = <S extends z.ZodType>(
   input,
   grant,
   call(api: Spiegel, p: Principal, raw: unknown) {
-    const a = input.safeParse(raw);
+    // Optional arguments sent by generators as null behave like omissions.
+    // Required fields stay required, including identifiers that coerce null to zero.
+    check(raw !== null && typeof raw === "object" && !Array.isArray(raw));
+    const a = input.safeParse(
+      Object.fromEntries(Object.entries(raw).filter(([, v]) => v !== null)),
+    );
     check(a.success);
     return run(api, p, a.data);
   },
@@ -108,7 +113,10 @@ const tools = {
   ),
   get_memory: tool(z.looseObject({ id: ids }), (api, p, a) => api.get(p, a.id)),
   report_use: tool(
-    z.looseObject({ ids: z.array(z.int()), event: z.enum(["viewed", "used"]) }),
+    z.looseObject({
+      ids: z.array(z.int().min(1)),
+      event: z.enum(["viewed", "used"]),
+    }),
     async (api, p, a) => {
       await api.reportUse(p, a);
       return { ok: true };
@@ -124,7 +132,23 @@ const tools = {
 };
 const listed = Object.entries(tools).map(([name, t]) => {
   // MCP clients get a plain object schema: no draft marker and no open-object flag.
-  const { properties, required = [] } = z.toJSONSchema(t.input);
+  const { properties, required = [] } = z.toJSONSchema(t.input, {
+    override({ jsonSchema: schema, path }) {
+      // Publish the string form of timestamps and visibility keys for simple clients.
+      if (["referenceTime", "visibilityKey"].includes(String(path.at(-1)))) {
+        delete schema.anyOf;
+        schema.type = "string";
+      }
+      if (schema.type === "object") delete schema.additionalProperties;
+      if (schema.type === "integer") {
+        if (schema.minimum === Number.MIN_SAFE_INTEGER) delete schema.minimum;
+        if (schema.maximum === Number.MAX_SAFE_INTEGER) delete schema.maximum;
+        if (path.at(-1) === "limit")
+          Object.assign(schema, { minimum: 1, maximum: 20 });
+        if (path.at(-1) === "tokens") schema.minimum = 1;
+      }
+    },
+  });
   return {
     grant: t.grant,
     tool: {
