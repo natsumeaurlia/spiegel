@@ -7,6 +7,7 @@ import {
   indexSchema,
   profileSchema,
   v3Schema,
+  sessionsSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -43,12 +44,17 @@ try {
     file("0004_profile.sql"),
   );
   assert.equal(v3Schema.join("").replace(/\s/g, ""), file("0005_v3.sql"));
+  assert.equal(
+    sessionsSchema.join("").replace(/\s/g, ""),
+    file("0006_sessions.sql"),
+  );
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
   for (const s of [
     ...hardeningSchema,
     ...indexSchema,
     ...profileSchema,
     ...v3Schema,
+    ...sessionsSchema,
   ])
     await db.run(s);
   const migrations = await db.all(
@@ -56,7 +62,14 @@ try {
   );
   assert.deepEqual(
     migrations.map((x) => x.name),
-    ["0001_init", "0002_hardening", "0003_indexes", "0004_profile", "0005_v3"],
+    [
+      "0001_init",
+      "0002_hardening",
+      "0003_indexes",
+      "0004_profile",
+      "0005_v3",
+      "0006_sessions",
+    ],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));
   await assert.rejects(
@@ -112,6 +125,10 @@ try {
       "recall.frame": "SEARCH s USING INTEGER PRIMARY KEY",
       "recall.drilldown": "SEARCH s USING INTEGER PRIMARY KEY",
       "recall.profile_cards": "SEARCH ",
+      "session.search": "SEARCH t USING INTEGER PRIMARY KEY",
+      "session.flush_due": "SEARCH s USING INDEX idx_sp_sessions_flush",
+      "session.sweep":
+        "SEARCH sp_session_turns USING COVERING INDEX idx_sp_session_turns_expires",
     };
     const checked = new Set();
     for (const [sql, { name }] of JSON.parse(
@@ -123,13 +140,13 @@ try {
       const steps = real
         .map((x) => x.detail)
         .filter((x) =>
-          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_memory_stats|sp_scope_stats) /.test(
+          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|t|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_memory_stats|sp_scope_stats|sp_sessions|sp_session_turns) /.test(
             x,
           ),
         );
       assert(
         !steps.some((x) =>
-          /^SCAN (?:m|ma|mb|em|e|x|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_memory_stats|sp_scope_stats)\b/.test(
+          /^SCAN (?:m|ma|mb|em|e|x|t|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_memory_stats|sp_scope_stats|sp_sessions|sp_session_turns)\b/.test(
             x,
           ),
         ),

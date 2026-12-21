@@ -1,3 +1,5 @@
+import type { SessionsApi } from "./session-store";
+
 export interface SpiegelDeps {
   db: SqlDriver;
   scope: ScopePolicy;
@@ -58,6 +60,7 @@ export interface Spiegel {
     action: "accept" | "dismiss",
   ): Promise<ProposalView>;
   media: MediaApi;
+  sessions: SessionsApi;
   skills: SkillsApi;
   decisions: DecisionsApi;
   admin: AdminApi;

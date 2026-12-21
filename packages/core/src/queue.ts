@@ -6,6 +6,7 @@ import { settings, reserve, timed } from "./settings";
 import { extractLabels } from "./text";
 import { settleAccepting, nightly } from "./dreaming";
 import { extractAtomicFacts } from "./extract";
+import { flushDueSessions, sweepExpiredSessionTurns } from "./session-store";
 type Target = "vector" | "blob" | "agent_memory";
 type Pending = {
   id: number;
@@ -284,6 +285,8 @@ export function jobs(d: SpiegelDeps): JobsApi {
             () => expire({ limit }),
             () => settleAccepting(d),
             () => sweep(d, time),
+            () => flushDueSessions(d),
+            () => sweepExpiredSessionTurns(d),
           ]) {
             try {
               await task();

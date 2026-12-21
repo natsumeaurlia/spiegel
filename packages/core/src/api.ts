@@ -53,6 +53,7 @@ import { settings } from "./settings";
 import { recall } from "./recall/pipeline";
 import { reflect } from "./recall/reflect";
 import { media } from "./media";
+import { sessions } from "./session-store";
 export function skills(d: SpiegelDeps): SkillsApi {
   const db = d.db;
   async function list(
@@ -686,6 +687,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     brief: (p, r) => brief(d, narrowed(p, r.audience), r),
     reflect: (p, r) => reflect(d, narrowed(p, r.audience), r),
     media: media(d),
+    sessions: sessions(d),
     graph: (p, r) => graph(d, p, r),
     review: (p, r) => review(d, p, r),
     decideEdge: (p, id, a) => decideEdge(d, p, id, a),
