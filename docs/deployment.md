@@ -17,13 +17,15 @@ bun install
 bun run build
 bun packages/cli/src/index.ts deploy --name my-spiegel --dry-run
 bun packages/cli/src/index.ts deploy --name my-spiegel --with vectorize
+# Workers Free plan: a 256-dimension index and the free preset.
+bun packages/cli/src/index.ts deploy --name my-spiegel --free
 ```
 
-`--dry-run` prints the plan without touching the account. A real run asks you to type the name to confirm. It then:
+`--dry-run` prints the plan, including the tier, without touching the account. A real run asks you to type the name to confirm. It then:
 
 1. creates or reuses the D1 database named after the deployment,
-2. creates the optional resources given with `--with` (`vectorize`, `r2`, `agent-memory`),
-3. applies the D1 migrations (`0001_init.sql` to `0006_sessions.sql`),
+2. creates the optional resources given with `--with` (`vectorize`, `r2`, `agent-memory`); `--free` always adds Vectorize,
+3. applies the D1 migrations (`0001_init.sql` to `0007_efficiency.sql`),
 4. stores a fresh random `SETUP_TOKEN` secret and prints it once,
 5. deploys the Worker and checks `/api/status`.
 
@@ -31,12 +33,34 @@ The generated Wrangler configuration lives in a temporary directory and is remov
 
 ## Upgrading to v3
 
-v3 adds two migrations and no required binding:
+v3 adds three migrations and no required binding:
 
 - `0005_v3.sql`: `sp_memory_context` (context headers), an index on scope, source and sequence for drilldown, `sp_media_assets` for retained images, and triggers that queue deletion of an image's R2 copy when the asset is deleted or its memory is unapproved, held, moved or given a new scope generation.
-- `0006_sessions.sql`: `sp_sessions`, `sp_session_turns` and the `sp_session_turns_fts` index for the core sessions API.
+- `0006_sessions.sql`: `sp_sessions`, `sp_session_turns` and the `sp_session_turns_fts` index for agent sessions.
+- `0007_efficiency.sql`: `sp_media_thumbs` (image previews of at most 32 KB) with the `sp_media_thumbs_stale` trigger, the `sp_fact_vector_dropped` trigger, and partial indexes on memories that hold a vector (by scope and status, and superseded or historical ones).
 
-Both are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
+All three are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker applies any missing migration on its first request. Existing memories get no context header and no extracted facts until they are written again.
+
+## Free and paid plans
+
+`SPIEGEL_TIER` (`paid` by default, or `free`) and `SPIEGEL_EMBEDDING_DIMS` decide how much work one deployment does. `spiegel deploy --free` sets them to `free` and `256`, creates a 256-dimension Vectorize index named `<name>-memories-256` (a paid deployment uses the 768-dimension `<name>-memories`), and leaves R2 out unless you add `--with r2`.
+
+| Setting                                                           | Paid (default)             | Free (`SPIEGEL_TIER=free`)                         |
+| ----------------------------------------------------------------- | -------------------------- | -------------------------------------------------- |
+| Embedding dimensions (`SPIEGEL_EMBEDDING_DIMS`)                   | 768                        | 256                                                |
+| Queue items per cron run (`runtime.queueLimit`)                   | 15                         | 4                                                  |
+| Fact extraction calls per run (`runtime.extractLimit`)            | 5                          | 2                                                  |
+| Digests and proposals the sweep reads per run (`sweepLimit`)      | 200                        | 100                                                |
+| Scopes per nightly consolidation                                  | `night.scopes` (4)         | `runtime.nightlyScopes` (1)                        |
+| Nightly consolidation runs from                                   | the daily trigger          | the queue cron, once per UTC day (`nightlyInCron`) |
+| Vector of a fully extracted memory (`vector.skipExtractedParent`) | kept                       | dropped while one of its facts has a vector        |
+| Vectors of superseded and historical memories (`purgeInactive`)   | kept                       | dropped; full-text search still finds them         |
+| Dense leg (`lazyDense`)                                           | runs with the lexical legs | skipped when the lexical legs settle the question  |
+| Vectorize partitions (`partitionMode`)                            | one per scope              | one public and one internal (`coarse`)             |
+
+`SPIEGEL_EMBEDDING_DIMS` accepts 128, 256, 512 or 768; any other value is rejected with a `SPIEGEL_EMBEDDING_DIMS` error. The Vectorize index must have the same number of dimensions, and `spiegel deploy` creates only 768- and 256-dimension indexes, so create the index yourself for 128 or 512. Under the free tier the preset's `runtime` and `vector` objects replace those in `sp_settings.config_json`. A host that embeds the core library passes its own `config` to `withPreset("free", config)`; a `runtime` or `vector` object there replaces the preset's whole object too, so spread `freePreset().runtime` into it to change a single value.
+
+Choose the tier when you create a deployment. Spiegel does not re-embed stored memories when the tier or the dimensions change: their vectors stay where they were written (another index, or per-scope partitions), so the dense leg misses them until they are written again. The full-text legs still find them.
 
 ## First login
 
@@ -73,16 +97,22 @@ curl -s -X POST https://YOUR-WORKER.example.workers.dev/api/tokens \
 - MCP: `POST /mcp` with `Authorization: Bearer TOKEN`. Templates for common clients are in `AI_Instructions/`. Writes through MCP are always proposals, even with the owner token.
 - CLI: set `SPIEGEL_URL` and `SPIEGEL_TOKEN`, or write both to `~/.config/spiegel/config.json` with mode `0600`. `--token` also works but stays in shell history and process lists. The CLI refuses plain HTTP except for loopback hosts, and checks retained text and recall, reflect and brief questions with the privacy redactor before sending them. `spiegel health` reads the health and settings endpoints, which need the owner token.
 
-The CLI commands are `retain`, `recall`, `reflect`, `brief`, `dream`, `health`, `sync` and `deploy`. Two came with v3:
+The CLI commands are `retain`, `recall`, `reflect`, `brief`, `dream`, `health`, `sync`, `sessions` and `deploy`. Three came with v3:
 
 ```sh
 # Attach up to four PNG, JPEG, WebP or GIF images of at most 5 MB each.
 spiegel retain --scope space --image whiteboard.png --image receipt.jpg notes.md
 # Two-step recall: follow-up queries for missing aspects, optional cited answer.
 spiegel reflect --scope space --max-subqueries 3 --synthesize --include-profile "What did we decide about the release train?"
+# Agent sessions.
+spiegel sessions append build-42 --scope space --role user --id m1 --content "Ship the release train on Friday" --turn-end
+spiegel sessions search release train --session build-42 --role user --context-turns 1
+spiegel sessions get build-42 --after-seq 10
+spiegel sessions list --scope space
+spiegel sessions flush build-42
 ```
 
-`retain --image` checks each file's leading bytes and size before reading the body and sends the request to `/api/retain/media`. `reflect` also takes `--limit`, `--max-tokens`, `--reference-time`, `--tz` and `--explain`.
+`retain --image` checks each file's leading bytes and size before reading the body and sends the text and all images in one `multipart/form-data` request to `/api/retain/media`, each image as an `image` part built from its bytes, so local file names stay on the machine. `reflect` also takes `--limit`, `--max-tokens`, `--reference-time`, `--tz` and `--explain`. `sessions append` sends one message. `--search-only` and `--chunking fixed|scan` take effect when the append creates the session. The CLI scrubs message content and search questions like retained text, and refuses a session ID that looks like an e-mail address or phone number or contains a word from the private-term dictionary, since the ID becomes the source reference `session:<id>` of every memory the session teaches.
 
 ## REST routes added in v3
 
@@ -91,9 +121,28 @@ spiegel reflect --scope space --max-subqueries 3 --synthesize --include-profile 
 | `POST /api/reflect`           | read  | Two-step recall. Body: `query`, optional `scope`, `filter`, `limit` (1–50), `maxTokens` (500–32,000), `maxSubqueries` (1–3), `synthesize`, `includeProfile`, `referenceTime`, `timeZone`, `audience`, `explain`.                                                |
 | `POST /api/retain/media`      | write | Retain a memory with one to four images, as JSON (`media: [{ dataBase64, mimeType }]`) or `multipart/form-data` (a `payload` JSON field and `image` or `file` parts). The body is limited to 8 MiB. A held write answers 409 `PRIVACY_HOLD` like `/api/retain`. |
 | `GET /api/memories/:id/media` | read  | List the image assets of a memory the caller can see or manage.                                                                                                                                                                                                 |
-| `GET /api/media/:id`          | read  | The stored bytes of a synced image, with `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.                                                                                                                   |
+| `GET /api/media/:id`          | read  | The stored bytes of a synced image, or its preview when there is no R2 copy, with `Content-Security-Policy: sandbox`, `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`.                                                                          |
 
-`POST /api/recall` accepts the new recall options: `limit` and `fill` up to 50, `maxTokens`, `spanPreserve`, `includeProfile` and `drilldown`. `POST /api/retain` accepts `contextHeader` and `extractFacts`. The sessions API is part of the core library only; the Worker has no `/api/sessions` routes yet.
+`POST /api/recall` accepts the new recall options: `limit` and `fill` up to 50, `maxTokens`, `spanPreserve`, `includeProfile` and `drilldown`. `POST /api/retain` accepts `contextHeader` and `extractFacts`. A JSON `media` entry of `/api/retain/media` may carry `thumbnailBase64`, a preview of at most 32 KB that is served when no R2 copy exists.
+
+### Sessions
+
+| Route                                  | Grant | Purpose                                                                                                                                                                          |
+| -------------------------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/sessions`                    | read  | Sessions in the caller's scopes, most recently active first. Query: `scope` (repeatable), `cursor`, `limit`.                                                                     |
+| `POST /api/sessions/search`            | read  | BM25 search over turns. Body: `query`, optional `scope`, `sessionId`, `role`, `after`, `before`, `limit`, `contextTurns`.                                                        |
+| `GET /api/sessions/:sessionId`         | read  | A session and its turns. Query: `scope`, `afterSeq`, `limit`. 404 when the session does not exist or the caller cannot see it.                                                   |
+| `POST /api/sessions/:sessionId/append` | write | Body: `scope`, `messages` (1 to 100, each with an `id` and a `role`), optional `turnEnd`, `session` settings and `status: "proposed"`.                                           |
+| `POST /api/sessions/:sessionId/flush`  | write | Flushes unflushed turns into memories. Body: optional `scope`, `force` (also flushes a search-only session) and `status: "proposed"`. 403 when the session is missing or hidden. |
+| `DELETE /api/sessions/:sessionId`      | write | Deletes the session and its turns; needs `write:approved` (not as an agent) or ownership of the session. Query: `scope`. `{ "removed": 0 }` when nothing matched.                |
+
+A session ID matches `^[a-zA-Z0-9._:@-]{1,128}$`; any other ID is refused with 400 before the grant check. One ID can exist in several scopes, and a request that does not name a `scope` for such an ID gets 409. Request bodies are limited to 256 KB (413). `POST /api/sessions/search` is a read route registered before the `:sessionId` routes: `POST` always searches, and `GET /api/sessions/search` opens a session named `search`.
+
+Memories flushed by an owner token through REST, which includes `spiegel sessions` and the dashboard, are approved unless they are held or match the poisoning rules; pass `status: "proposed"` to send them to review. Agent tokens, MCP and the idle flush of the cron always write proposals.
+
+MCP adds `spiegel_list_sessions` (`scope`, `limit` 1–100, `cursor`), `spiegel_search_sessions` (`query`, `scope`, `sessionId`, `role`, `after`, `before`, `limit` 1–50, `contextTurns` 0–5) and `spiegel_get_session` (`sessionId`, `scope`, `afterSeq`, `limit` 1–200) for the `read` grant, and `spiegel_append_session` (`scope`, `sessionId`, `messages`, `turnEnd`, `session`) for the `write` grant. MCP has no flush or delete tool, and `spiegel_append_session` always passes `status: "proposed"`.
+
+The dashboard's Sessions tab lists sessions with their mode (learning or search-only), chunking and flush progress, opens a session's turns 200 at a time with tool output folded, searches turns as you type and has a Flush button for learning sessions with unflushed turns.
 
 ## Export and import
 
@@ -101,17 +150,17 @@ spiegel reflect --scope space --max-subqueries 3 --synthesize --include-profile 
 
 ## Scheduled work
 
-`wrangler.jsonc` registers two cron triggers. The five-minute trigger drains the copy queue (vector sync with semantic neighbour links, R2 and Agent Memory copies, queued fact extraction), retries pending work, sweeps stale summaries, cards and extracted facts and orphaned task proposals 200 at a time, flushes up to 20 agent sessions idle for ten minutes, deletes up to 200 expired session turns, and deletes ended dashboard sessions. Each run stops starting new queue items after 20 seconds. The daily trigger runs nightly consolidation, including profile and timeline cards, for `night.scopes` scopes (4 by default); `GET /api/health` reports `night_cycle_days`, the days one pass over all scopes takes.
+`wrangler.jsonc` registers two cron triggers. The five-minute trigger drains up to `runtime.queueLimit` items of the copy queue (vector sync with semantic neighbour links, R2 and Agent Memory copies, and queued fact extraction with at most `runtime.extractLimit` model calls), retries pending work, sweeps stale summaries, cards and extracted facts and orphaned task proposals `runtime.sweepLimit` at a time, drops the vectors of superseded and historical memories when `vector.purgeInactive` is set, flushes up to 20 agent sessions idle for ten minutes, deletes up to 200 expired session turns, and deletes ended dashboard sessions. Each run stops starting new queue items after 20 seconds. The daily trigger runs nightly consolidation, including profile and timeline cards, for `night.scopes` scopes (4 by default; `runtime.nightlyScopes` under the free tier, where the five-minute trigger runs it first). It runs at most once per UTC day. `GET /api/health` reports `night_cycle_days`, the days one pass over all scopes takes.
 
 An external copy whose deletion failed ten times is marked exhausted and shown in health. Retry those with `POST /api/sync` and `{"retryExhausted": true}`.
 
 ## Optional bindings
 
-| Option         | Resource                 | Purpose                                              |
-| -------------- | ------------------------ | ---------------------------------------------------- |
-| `vectorize`    | Vectorize index, 768 dim | Dense retrieval leg                                  |
-| `r2`           | R2 bucket                | Disposable copies of approved memories, image bytes  |
-| `agent-memory` | Agent Memory namespace   | Additional retrieval leg backed by Cloudflare memory |
+| Option         | Resource                                     | Purpose                                              |
+| -------------- | -------------------------------------------- | ---------------------------------------------------- |
+| `vectorize`    | Vectorize index, 768 dim (256 with `--free`) | Dense retrieval leg                                  |
+| `r2`           | R2 bucket                                    | Disposable copies of approved memories, image bytes  |
+| `agent-memory` | Agent Memory namespace                       | Additional retrieval leg backed by Cloudflare memory |
 
 Reranking is off by default. Set Rerank to `on` or `auto` on the Settings page to let the cross-encoder verify weak matches. The calibrated gates (reranker admission, the floor, the margin for weak matches and the near-tie band) need to know whether the reranker returns logits or probabilities: set `SPIEGEL_RERANK_SCALE` to `logit` or `probability`. Without it the reranker only reorders. A live probe of Workers AI `@cf/baai/bge-reranker-base` confirmed it returns probabilities in `(0, 1)` with a floor near `3.73e-5` (logit `-10.195`), so both wrangler configs set `SPIEGEL_RERANK_SCALE` to `probability`.
 
@@ -121,16 +170,16 @@ The benchmark numbers in `docs/benchmarks.md` were measured with `on`, a local `
 
 Workers AI models are chosen with these variables. Leave them unset to use the defaults; `GET /api/settings` exposes the active model names under `models`.
 
-| Variable                   | Default                         | Used for                                                                                                     |
-| -------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `SPIEGEL_EMBEDDING_MODEL`  | `@cf/google/embeddinggemma-2`   | Text embeddings and the combined image and text embedding of retained images (768 dimensions)                |
-| `SPIEGEL_GENERATION_MODEL` | `@cf/google/gemma-4-26b-a4b-it` | Scope label extraction, atomic fact extraction, profile and timeline cards                                   |
-| `SPIEGEL_DECISION_MODEL`   | `@cf/google/gemma-4-26b-a4b-it` | `/api/decide`, `/api/audit-trajectory`, `/api/distill`, the nightly relation judge and the `reflect` planner |
-| `SPIEGEL_VISION_MODEL`     | `@cf/google/gemma-4-26b-a4b-it` | Captions and OCR text of retained images                                                                     |
+| Variable                   | Default                         | Used for                                                                                                                       |
+| -------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `SPIEGEL_EMBEDDING_MODEL`  | `@cf/google/embeddinggemma-2`   | Text embeddings and the combined image and text embedding of retained images (768 dimensions, cut to `SPIEGEL_EMBEDDING_DIMS`) |
+| `SPIEGEL_GENERATION_MODEL` | `@cf/google/gemma-4-26b-a4b-it` | Scope label extraction, atomic fact extraction, profile and timeline cards                                                     |
+| `SPIEGEL_DECISION_MODEL`   | `@cf/google/gemma-4-26b-a4b-it` | `/api/decide`, `/api/audit-trajectory`, `/api/distill`, the nightly relation judge and the `reflect` planner                   |
+| `SPIEGEL_VISION_MODEL`     | `@cf/google/gemma-4-26b-a4b-it` | Captions and OCR text of retained images                                                                                       |
 
-Generation, decision and vision calls use strict fixed-object JSON schemas (`chat_template_kwargs: { enable_thinking: false }` for `gemma-4` and `qwen3` models) and reserve tokens against `daily_calls` and `daily_tokens`; each image reserves 1,500 tokens for its vision call. When the budget runs out, fact extraction waits for a later run, images are stored without a caption (`degraded_vision`) and reflect returns its first pass (`degraded.reflect`).
+Generation, decision and vision calls use strict fixed-object JSON schemas (`chat_template_kwargs: { enable_thinking: false }` for `gemma-4` and `qwen3` models) and reserve tokens against `daily_calls` and `daily_tokens`; each image reserves 1,500 tokens for its vision call. When the budget runs out, fact extraction waits until a minute after the next UTC midnight without using up a retry, images are stored without a caption (`degraded_vision`) and reflect returns its first pass (`degraded.reflect`).
 
-Image bytes go to R2 only when the `r2` binding exists and R2 copies are enabled with external processing allowed. Without R2, a retained image still adds its caption and OCR text to the memory, but the bytes are discarded, the asset stays `pending` and `GET /api/media/:id` answers 404. The same happens to images retained as proposals (every write with an agent token, and writes held for privacy or injection review): bytes are uploaded only while the write is handled, so approving the memory later does not store them.
+Image bytes go to R2 only when the `r2` binding exists and R2 copies are enabled with external processing allowed. Without R2, a retained image still adds its caption and OCR text to the memory, but the bytes are discarded and the asset stays `pending`. `GET /api/media/:id` then serves the preview sent as `thumbnailBase64`, which is kept in D1 without R2 once external processing is allowed, and answers 404 when there is none. The CLI and the dashboard send no preview, and the dashboard shows an image only when R2 holds it. Images retained as proposals (every write with an agent token, and writes held for privacy or injection review) keep neither bytes nor preview: both are stored only while the write is handled, so approving the memory later does not store them.
 
 External copies are written only after the owner enables external processing on the Settings page. Withdrawing consent queues deletion of existing copies.
 

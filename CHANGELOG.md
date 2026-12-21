@@ -10,14 +10,23 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 - Learning: opt-in atomic fact extraction at write time (`extractFacts: true` or `extract.enabled`), storing `origin='ai'` facts that inherit their parent's sources and pin its version, with `derived_from` edges; nightly `card:profile` and `card:timeline` cards pinned to their members.
 - `reflect` (`POST /api/reflect`, MCP `spiegel_reflect`, `spiegel reflect`, a Dashboard checkbox): a two-step recall that plans follow-up queries for missing aspects and can synthesize a cited answer for grounded results.
 - Images: `POST /api/retain/media`, `GET /api/memories/:id/media`, `GET /api/media/:id`, `spiegel retain --image` and Dashboard upload. PNG, JPEG, WebP and GIF only, checked by leading bytes; captions and OCR by `SPIEGEL_VISION_MODEL`; combined image and text embeddings; bytes in R2 when it is bound and allowed.
-- Sessions in the core library (`api.sessions`): idempotent turn append, BM25 search without model calls, search-only sessions, flushes into memories after ten turn ends or ten idle minutes with tool output kept out of memory text, `fixed` or task-aware `scan` chunking, and retention. The Worker does not expose sessions yet.
-- Migrations `0005_v3.sql` and `0006_sessions.sql`.
+- Sessions (`api.sessions`): idempotent turn append, BM25 search without model calls, search-only sessions, flushes into memories after ten turn ends or ten idle minutes with tool output kept out of memory text, `fixed` or task-aware `scan` chunking, and retention.
+- Sessions in the Worker: `GET /api/sessions`, `POST /api/sessions/search`, `GET`, `DELETE`, `POST …/append` and `POST …/flush` on `/api/sessions/:sessionId`; MCP `spiegel_list_sessions`, `spiegel_search_sessions`, `spiegel_get_session` and `spiegel_append_session`, whose flushes are always proposals; `spiegel sessions list|get|search|append|flush`, which refuses session IDs shaped like an e-mail address or phone number; and a dashboard Sessions tab with turn view, search and flush.
+- Free tier: `SPIEGEL_TIER=free` applies `freePreset()` (`runtime` and `vector` limits), `SPIEGEL_EMBEDDING_DIMS` (128, 256, 512 or 768) cuts embeddings to a renormalized prefix, and `spiegel deploy --free` creates a 256-dimension `<name>-memories-256` index and leaves R2 out unless `--with r2` is given.
+- Cost controls: `runtime.queueLimit`, `extractLimit`, `sweepLimit`, `nightlyScopes` and `nightlyInCron`; `vector.skipExtractedParent`, `purgeInactive`, `lazyDense` and `partitionMode: "coarse"`; fact extraction skipped by `shouldExtractFacts` for records that are already one fact and packed up to four records of one source and audience per call (`extractAtomicFactsBatch`); the dense leg skipped for scopes without vectors (`recall.vector_scopes`).
+- Image previews of at most 32 KB (`thumbnailBase64`) stored in `sp_media_thumbs` and served by `GET /api/media/:id` when there is no R2 copy. The dashboard scales images to 1,024 pixels on the long edge as WebP before upload.
+- Migrations `0005_v3.sql`, `0006_sessions.sql` and `0007_efficiency.sql`.
 
 ### Changed (v3)
 
 - `limit` and integer `fill` accept up to 50 (was 20), and MCP `spiegel_recall` publishes `limit` 1–50 and `maxTokens` 500–32,000.
 - With drilldown on and `dedupe: "none"`, up to 16 chunks of one source reach the reranker (`rerank.drilldown.perSource`) instead of 8 (`select.perSource`).
-- The five-minute cron also runs queued fact extraction, flushes idle sessions and deletes expired session turns.
+- The five-minute cron also runs queued fact extraction, flushes idle sessions and deletes expired session turns. Its queue and sweep sizes come from `runtime` (15 items and 200 rows by default, 4 and 100 on the free tier).
+- IMPRINT counts query units with `recall.profile_df` and scores memories inside D1 with `recall.imprint`, returning one row per unit plus the best 50 memories instead of one row per match. On Miniflare D1 this read about 4.3 times as many rows (129,328 against 30,006 for 7,500 matches) and adds one round trip that runs while the query is embedded; see `docs/architecture.md`.
+- The reranker reads up to 1,800 characters of the ten best candidates and up to 600 of the rest.
+- A spent daily AI budget defers fact extraction to just after the next UTC midnight without using up a retry.
+- Nightly consolidation no longer reads extracted facts (`origin='ai'`) as members.
+- Image form parts reach the core library as raw bytes, and base64 uses the runtime's native codec when it has one; the core library still checks the leading bytes of every image.
 
 ### Fixed
 
@@ -56,7 +65,7 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 - Reranked results are ordered by a calibrated probability of relevance mixed with the fused score, instead of a rank-percentile multiplier.
 - Once a question has an admitted answer, reranked candidates within the calibrated band of the best logit are admitted too.
 - When no dense hit stands out, the top dense hits also seed the graph walk.
-- Every chunk of a source stays a candidate before reranking; the per-source cap (`select.perSource`) is removed.
+- Every chunk of a source stays a candidate through fusion. The per-source cap (`select.perSource`, 8) still applies after fusion: at most that many chunks of one source go on to reranking and the evidence gate, or `rerank.drilldown.perSource` (16) with drilldown on and `dedupe: "none"`.
 - Automatic reranking also runs when a candidate is admitted only by dense, joint or graph evidence.
 - The worker routes requests with Hono and validates REST and MCP input with Zod. `HEAD /api/status` now answers like `GET`, MCP `tools/list` describes argument types, enums and integer bounds, `spiegel_recall` accepts boolean `fill` (matching its published schema) and documents `fill` and `frame`, and `spiegel_recall` accepts only `open` or `named` as `focus`.
 - **Upgrade note (two-tier recall)**: `memories` is now stricter across corpus sizes because ungrounded candidates no longer pass fixed-size gates. Hosts that want background context for answer generation should pass `fill: true` (and optionally `frame: true`) and read `context` alongside `memories`.
