@@ -146,57 +146,69 @@ export async function consolidateProfiles(
 ): Promise<{ profiles: number; timelines: number }> {
   const made = { profiles: 0, timelines: 0 };
   if (s.config.profiles?.enabled === false) return made;
-  const pinned = members
-    .filter(
-      (x) =>
-        x.status === "approved" &&
-        !["digest", "dream"].includes(x.origin) &&
-        ["clean", "redacted"].includes(x.privacy_state),
-    )
-    .slice(0, bounded(s.config.profiles?.maxMembers, 20, 40));
-  if (pinned.length < 2) return made;
-  const pins = JSON.stringify(
-    pinned.map((x) => [x.id, x.version]).sort((a, b) => a[0] - b[0]),
-  );
+  const maxMembers = bounded(s.config.profiles?.maxMembers, 20, 40);
   const kinds = [
     ["profile", "User Profile", "profiles"],
     ["timeline", "Topic Timeline", "timelines"],
   ] as const;
-  const fps = await Promise.all(
-    kinds.map(
-      async ([k]) =>
-        "dream:" + k + ":" + (await hash(scopeKey + ":" + k + ":" + pins)),
-    ),
-  );
-  const seen = new Set(
-    (
-      await read<{ fp: string }>(
-        d.db,
-        stmt(
-          "profile.seen",
-          sql`SELECT j.value fp FROM json_each(${JSON.stringify(fps)}) j WHERE EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=j.value) OR EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=j.value)`,
-        ),
+  for (const isInternal of [0, 1] as const) {
+    const pinned = members
+      .filter(
+        (x) =>
+          (x.is_internal ? 1 : 0) === isInternal &&
+          x.status === "approved" &&
+          !["digest", "dream"].includes(x.origin) &&
+          ["clean", "redacted"].includes(x.privacy_state),
       )
-    ).map((x) => x.fp),
-  );
-  if (fps.every((f) => seen.has(f))) return made;
-  const ai = await generate(d, s, pinned),
-    base = fallback(pinned);
-  for (const [i, [k, title, count]] of kinds.entries()) {
-    if (seen.has(fps[i])) continue;
-    const saved = await store(d).retain(
-      p,
-      {
-        scope: scopeKey,
-        kind: "card",
-        title,
-        body: ai?.[k] || base[k],
-        tags: ["card:" + k],
-        status: "proposed",
-      },
-      { origin: "dream", fingerprint: fps[i], members: pinned },
+      .slice(0, maxMembers);
+    if (pinned.length < 2) continue;
+    const pins = JSON.stringify(
+      pinned.map((x) => [x.id, x.version]).sort((a, b) => a[0] - b[0]),
     );
-    made[count] += saved.created;
+    const fps = await Promise.all(
+      kinds.map(
+        async ([k]) =>
+          "dream:" +
+          k +
+          ":" +
+          (await hash(scopeKey + ":" + k + ":" + isInternal + ":" + pins)),
+      ),
+    );
+    const seen = new Set(
+      (
+        await read<{ fp: string }>(
+          d.db,
+          stmt(
+            "profile.seen",
+            sql`SELECT j.value fp FROM json_each(${JSON.stringify(fps)}) j WHERE EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=j.value) OR EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=j.value)`,
+          ),
+        )
+      ).map((x) => x.fp),
+    );
+    if (fps.every((f) => seen.has(f))) continue;
+    const ai = await generate(d, s, pinned),
+      base = fallback(pinned);
+    for (const [i, [k, title, count]] of kinds.entries()) {
+      if (seen.has(fps[i])) continue;
+      const saved = await store(d).retain(
+        p,
+        {
+          scope: scopeKey,
+          kind: "card",
+          title,
+          body: ai?.[k] || base[k],
+          tags: ["card:" + k],
+          status: "proposed",
+        },
+        {
+          origin: "dream",
+          fingerprint: fps[i],
+          members: pinned,
+          ...(isInternal ? { forceInternal: true } : {}),
+        },
+      );
+      made[count] += saved.created;
+    }
   }
   return made;
 }

@@ -26,6 +26,7 @@ import {
   visible,
   keys,
   can,
+  internal,
   type Row,
   boundary,
   quote,
@@ -207,10 +208,11 @@ export async function decideEdge(
 export const nightly = (async (
   d: SpiegelDeps,
   opts: { scopes?: number; budgetMs?: number } = {},
+  stop?: () => boolean,
 ) => {
   const time = now(d),
     end = opts.budgetMs != null ? time + Math.max(0, opts.budgetMs) : Infinity,
-    outOfTime = () => now(d) >= end,
+    outOfTime = () => now(d) >= end || !!stop?.(),
     today = day(time),
     db = d.db,
     s = await settings(d),
@@ -242,13 +244,15 @@ export const nightly = (async (
       : s.config.night.scopes,
     100,
   );
-  const scopes = await read<{ scope_key: string }>(
+  const fetched = await read<{ scope_key: string }>(
     db,
     stmt(
       "night.scopes",
-      sql`SELECT scope_key FROM sp_scopes WHERE scope_key>${state.night_cursor} AND approved_count>=2 ORDER BY scope_key LIMIT ${limit}`,
+      sql`SELECT scope_key FROM sp_scopes WHERE scope_key>${state.night_cursor} AND approved_count>=2 ORDER BY scope_key LIMIT ${limit + 1}`,
     ),
   );
+  const hasMore = fetched.length > limit;
+  const scopes = fetched.slice(0, limit);
   let calls = 0,
     lastScope = state.night_cursor,
     finishedAllScopes = true;
@@ -298,6 +302,7 @@ export const nightly = (async (
         const a = members[i],
           b = members[j];
         if (
+          a.is_internal !== b.is_internal ||
           seen.has(a.id + ":" + b.id) ||
           ![...tokens[i]].some((x) => tokens[j].has(x))
         )
@@ -402,47 +407,78 @@ export const nightly = (async (
       ]);
       result.edges += made.changes;
     }
-    const pins = JSON.stringify(members.map((x) => [x.id, x.version])),
-      fingerprint = await hash(key + pins);
-    const body = members
-      .map((x) => `[m${x.id} v${x.version}] ${x.title} ${x.body.slice(0, 180)}`)
-      .join("\n");
     let scopeDone = true;
-    for (const kind of ["digest", "card"] as const) {
-      if (outOfTime()) {
+    for (const isInternal of [0, 1] as const) {
+      const group = recent
+        .filter((x) => (x.is_internal ? 1 : 0) === isInternal)
+        .slice(0, 20);
+      if (group.length < 2) continue;
+      const pins = JSON.stringify(group.map((x) => [x.id, x.version])),
+        fingerprint = await hash(key + ":" + isInternal + ":" + pins);
+      const body = group
+        .map(
+          (x) => `[m${x.id} v${x.version}] ${x.title} ${x.body.slice(0, 180)}`,
+        )
+        .join("\n");
+      for (const kind of ["digest", "card"] as const) {
+        if (outOfTime()) {
+          scopeDone = false;
+          break;
+        }
+        if (kind === "digest" && group.length < 4) continue;
+        const fp =
+          (kind === "digest" ? "digest:" : "dream:card:") + fingerprint;
+        if (
+          (
+            await read(
+              db,
+              stmt(
+                "night.dismissed",
+                sql`SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp} LIMIT 1`,
+              ),
+            )
+          ).length
+        )
+          continue;
+        const saved = await store(d).retain(
+          p,
+          {
+            scope: key,
+            kind,
+            title: kind === "card" ? "Project Card" : "Digest",
+            body,
+            status: "proposed",
+          },
+          {
+            origin: kind === "card" ? "dream" : "digest",
+            fingerprint: fp,
+            members: group,
+            ...(isInternal ? { forceInternal: true } : {}),
+          },
+        );
+        result[kind === "card" ? "cards" : "digests"] += saved.created;
+      }
+      if (!scopeDone || outOfTime()) {
         scopeDone = false;
         break;
       }
-      if (kind === "digest" && members.length < 4) continue;
-      const fp = (kind === "digest" ? "digest:" : "dream:card:") + fingerprint;
-      if (
-        (
-          await read(
-            db,
-            stmt(
-              "night.dismissed",
-              sql`SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp} LIMIT 1`,
-            ),
-          )
-        ).length
-      )
-        continue;
-      const saved = await store(d).retain(
-        p,
-        {
-          scope: key,
-          kind,
-          title: kind === "card" ? "Project Card" : "Digest",
-          body,
-          status: "proposed",
-        },
-        {
-          origin: kind === "card" ? "dream" : "digest",
-          fingerprint: fp,
-          members,
-        },
-      );
-      result[kind === "card" ? "cards" : "digests"] += saved.created;
+      const title =
+        "Review " +
+        (group.find((x) => x.lifecycle === "open_question")?.title ||
+          group[0].title ||
+          group[0].body.slice(0, 72));
+      const propInternal = isInternal || +internal(key);
+      const [task] = await db.batch([
+        stmt(
+          "night.propose",
+          sql`INSERT OR IGNORE INTO sp_proposals(scope_key,is_internal,kind,title,body,fingerprint) SELECT ${key},${propInternal},'task',${title},${body},${fingerprint} WHERE (SELECT count(*) FROM json_each(${pins}) j CROSS JOIN sp_memories m ON m.id=j.value->>0 AND m.version=j.value->>1 WHERE m.status='approved' AND m.scope_key=${key} AND m.is_internal=${isInternal})=${group.length}`,
+        ),
+        stmt(
+          "night.pins",
+          sql`INSERT OR IGNORE INTO sp_proposal_sources(proposal_id,memory_id,memory_version,cited) SELECT q.id,j.value->>0,j.value->>1,1 FROM sp_proposals q CROSS JOIN json_each(${pins}) j WHERE q.fingerprint=${fingerprint}`,
+        ),
+      ]);
+      result.proposals += task.changes;
     }
     if (!scopeDone || outOfTime()) {
       finishedAllScopes = false;
@@ -459,22 +495,6 @@ export const nightly = (async (
       finishedAllScopes = false;
       break;
     }
-    const title =
-      "Review " +
-      (members.find((x) => x.lifecycle === "open_question")?.title ||
-        members[0].title ||
-        members[0].body.slice(0, 72));
-    const [task] = await db.batch([
-      stmt(
-        "night.propose",
-        sql`INSERT OR IGNORE INTO sp_proposals(scope_key,is_internal,kind,title,body,fingerprint) SELECT ${key},${members[0].is_internal},'task',${title},${body},${fingerprint} WHERE (SELECT count(*) FROM json_each(${pins}) j CROSS JOIN sp_memories m ON m.id=j.value->>0 AND m.version=j.value->>1 WHERE m.status='approved' AND m.scope_key=${key})=${members.length}`,
-      ),
-      stmt(
-        "night.pins",
-        sql`INSERT OR IGNORE INTO sp_proposal_sources(proposal_id,memory_id,memory_version,cited) SELECT q.id,j.value->>0,j.value->>1,1 FROM sp_proposals q CROSS JOIN json_each(${pins}) j WHERE q.fingerprint=${fingerprint}`,
-      ),
-    ]);
-    result.proposals += task.changes;
     lastScope = key;
   }
   let counts: {
@@ -507,7 +527,7 @@ export const nightly = (async (
     });
     const nextDay = finishedAllScopes ? today : state.last_night_day;
     const nextCursor = finishedAllScopes
-      ? scopes.length === limit
+      ? hasMore
         ? scopes.at(-1)!.scope_key
         : ""
       : lastScope;
@@ -526,4 +546,5 @@ export const nightly = (async (
 }) satisfies (
   d: SpiegelDeps,
   opts?: Parameters<JobsApi["nightly"]>[0],
+  stop?: () => boolean,
 ) => ReturnType<JobsApi["nightly"]>;

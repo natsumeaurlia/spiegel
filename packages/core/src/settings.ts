@@ -119,6 +119,7 @@ export const defaults: SpiegelConfig = {
     sweepLimit: 200,
     nightlyScopes: 4,
     nightlyInCron: false,
+    d1Budget: 400,
   },
   vector: {
     skipExtractedParent: false,
@@ -136,6 +137,7 @@ export const freePreset = (): Partial<SpiegelConfig> => ({
     sweepLimit: 100,
     nightlyScopes: 1,
     nightlyInCron: true,
+    d1Budget: 44,
   },
   vector: {
     skipExtractedParent: true,

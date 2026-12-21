@@ -911,3 +911,166 @@ test("the ten best rerank candidates get full excerpts and the rest focused ones
   expect(lengths.slice(0, 10).every((n) => n === 1800)).toBe(true);
   expect(lengths.slice(10).every((n) => n === 600)).toBe(true);
 });
+
+test("nightly cursor resets on the same day when scope count is an exact multiple of page size (P2 F2)", async () => {
+  const { db, api, deps, tick } = await base({ config: freePreset() });
+  for (let i = 0; i < 2; i++)
+    await api.retain(owner, { scope: "space", body: `Solo scope note ${i}` });
+  const state = async () =>
+    (
+      await db.all<{ last_night_day: string | null; night_cursor: string }>(
+        "SELECT last_night_day,night_cursor FROM sp_consolidation_state WHERE id=1",
+      )
+    )[0];
+  // 1 scope with Free nightlyScopes=1 must reset cursor to "" on Day 1 instead of wasting Day 2.
+  const d1 = day(deps.clock!());
+  expect((await api.jobs.nightly()).cards).toBe(1);
+  expect(await state()).toEqual({ last_night_day: d1, night_cursor: "" });
+  await api.retain(owner, { scope: "space", body: "Solo scope note 2" });
+  tick(86400000);
+  const d2 = day(deps.clock!());
+  expect((await api.jobs.nightly()).cards).toBe(1);
+  expect(await state()).toEqual({ last_night_day: d2, night_cursor: "" });
+  // 2 scopes with nightlyScopes=1 visits scope 1 on Day 3, scope 2 on Day 4 (resetting cursor), and scope 1 again on Day 5.
+  for (let i = 0; i < 2; i++)
+    await api.retain(owner, { scope: "team", body: `Second scope note ${i}` });
+  tick(86400000);
+  await api.jobs.nightly();
+  expect((await state()).night_cursor).toBe("space");
+  tick(86400000);
+  expect((await api.jobs.nightly()).cards).toBe(1);
+  expect((await state()).night_cursor).toBe("");
+});
+
+test("Free-tier queue enforces D1 call budget under a strict 50-call D1 cap across R2 sync and idle nightly (P1 F1)", async () => {
+  const h = new Database(":memory:"),
+    rawDb = sqlite(h);
+  await ensureSchema(rawDb);
+  let tickCalls = 0,
+    enforcing = false,
+    maxSeen = 0;
+  const count = () => {
+    if (!enforcing) return;
+    tickCalls++;
+    maxSeen = Math.max(maxSeen, tickCalls);
+    if (tickCalls > 50) throw Error("D1_LIMIT_EXCEEDED: " + tickCalls);
+  };
+  const strictDb: SqlLike = {
+    all(s, v) {
+      count();
+      return rawDb.all(s, v);
+    },
+    run(s, v) {
+      count();
+      return rawDb.run(s, v);
+    },
+    batch(ss) {
+      if (ss.length) count();
+      return rawDb.batch(ss);
+    },
+  };
+  let clock = Date.now() + 60000;
+  const vectors = vectorStore(),
+    emb = embedder(),
+    blobsMap = new Map<string, string>();
+  const generator: Generator = {
+    model: "g",
+    async json<T>(_sys: string, user: string) {
+      if (user.includes("preference:") || user.includes("fact:"))
+        return {
+          preferences: ["Prefers concise notes"],
+          traits: [],
+          constraints: [],
+          tried: [],
+          timeline: [{ date: "2026-01-01", event: "Billing reviewed" }],
+        } as T;
+      return {
+        relation: "extends",
+        confidence: 0.9,
+        evidence: "Related billing notes",
+      } as T;
+    },
+  };
+  const deps: SpiegelDeps = {
+    db: strictDb,
+    scope: keysetPolicy({ partitionMode: "coarse" }),
+    privacy: defaultPrivacy(strictDb),
+    clock: () => clock,
+    config: freePreset(),
+    embedder: emb.port,
+    vectors: vectors.port,
+    generator,
+    blobs: {
+      put: async (k, body) => {
+        blobsMap.set(k, body);
+      },
+      delete: async (k) => {
+        blobsMap.delete(k);
+      },
+    },
+  };
+  const api = createSpiegel(deps);
+  await api.admin.updateSettings(owner, { ...consent, blob_enabled: true });
+  expect(freePreset().runtime?.d1Budget).toBe(44);
+  expect(defaults.runtime?.d1Budget).toBe(400);
+  const ids: number[] = [];
+  for (let i = 0; i < 4; i++)
+    ids.push(
+      (
+        await api.retain(owner, {
+          scope: "team",
+          kind: "fact",
+          title: `Billing note ${i}`,
+          body: `Billing service ledger update ${i} uses Postgres replication.`,
+        })
+      ).memories[0].id,
+    );
+  const runTick = async () => {
+    tickCalls = 0;
+    enforcing = true;
+    try {
+      const res = await api.jobs.queue();
+      expect(tickCalls).toBeLessThan(48);
+      return { res, calls: tickCalls };
+    } finally {
+      enforcing = false;
+    }
+  };
+  // Drain all 4 memories + R2 + Vector + kNN across consecutive Free-tier ticks without exceeding 50 D1 calls.
+  let synced = 0;
+  for (let i = 0; i < 6; i++) {
+    const { res } = await runTick();
+    expect(res.failed).toBe(0);
+    expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+    const [health] = await rawDb.all<{ q: number | null }>(
+      "SELECT health_json->>'$.queue' q FROM sp_consolidation_state WHERE id=1",
+    );
+    expect(health.q).toBe(clock);
+    const remaining = await rawDb.all("SELECT id FROM sp_queue");
+    if (!remaining.length) {
+      synced = i + 1;
+      break;
+    }
+    clock += 300000;
+  }
+  expect(synced).toBeGreaterThan(0);
+  expect(blobsMap.size).toBe(4);
+  for (const id of ids) {
+    const [m] = await rawDb.all<{
+      blob_key: string | null;
+      vector_id: string | null;
+    }>("SELECT blob_key,vector_id FROM sp_memories WHERE id=?", [id]);
+    expect(m.blob_key).not.toBeNull();
+    expect(m.vector_id).not.toBeNull();
+  }
+  // Next idle tick runs nightly consolidation (pairs + digest + card + profile + timeline + proposal + night.done) under 48 D1 calls!
+  clock += 300000;
+  const idle = await runTick();
+  expect(idle.res).toEqual({ done: 0, failed: 0 });
+  expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+  const [st] = await rawDb.all<{ last_night_day: string | null }>(
+    "SELECT last_night_day FROM sp_consolidation_state WHERE id=1",
+  );
+  expect(st.last_night_day).toBe(day(clock));
+  expect(maxSeen).toBeLessThan(48);
+});

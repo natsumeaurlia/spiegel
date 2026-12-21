@@ -204,36 +204,86 @@ try {
       "media.thumb": "SEARCH t USING INTEGER PRIMARY KEY",
       "queue.target": "SEARCH m USING INTEGER PRIMARY KEY",
     };
-    const checked = new Set();
+    // Constant-false authorization denials (`visible()` / `manageable()` emitting `0` for `link` or ungranted
+    // principals) short-circuit without reading user rows even though EXPLAIN still displays a SCAN step.
+    const isConstantFalse = (sql) =>
+      /\bAND\s+\(?0\)?(?=\s|\)|$)|\bWHERE\s+\(?0\)?(?=\s|\)|$)/.test(sql);
+    // Intentional full/bounded/virtual scans allowed across all captured SQL shapes.
+    const isAllowedScan = (name, detail, sql) => {
+      // Virtual tables (FTS5, fts5vocab, json_each), constant rows, and bounded derived subqueries.
+      if (/VIRTUAL TABLE|CONSTANT ROW|\(subquery-\d+\)/.test(detail))
+        return true;
+      // Materialized/bounded CTEs and window aliases (r: imprint, w: sweep window, j: drilldown, seed_norm/st: graph.G1).
+      if (/^SCAN (?:r|w|j|seed_norm|st)\b/.test(detail)) return true;
+      // Singleton 1-row settings table (`sp_settings WHERE id=1`).
+      if (/^SCAN sp_settings\b/.test(detail)) return true;
+      // Bounded privacy term dictionary (`LIMIT 4096`/`4097`).
+      if (/^SCAN sp_private_terms\b/.test(detail)) return true;
+      // Small auth token table (admin listing, revocation, session cap/prune).
+      if (/^SCAN sp_tokens\b/.test(detail)) return true;
+      // Intentional full-scope count in nightly health aggregate.
+      if (name === "health.count" && /^SCAN sp_scopes\b/.test(detail))
+        return true;
+      // Covering/lookup index scans on bounded tag vocab and daily usage rollup tables.
+      if (
+        (name === "recall.profile_cards" || name === "tags.list") &&
+        /^SCAN v USING (?:COVERING )?INDEX idx_sp_tag_vocab_lookup\b/.test(
+          detail,
+        )
+      )
+        return true;
+      if (
+        name === "stats.days" &&
+        /^SCAN sp_usage USING COVERING INDEX idx_sp_usage_event_day\b/.test(
+          detail,
+        )
+      )
+        return true;
+      // FK cascade check on trigram index when replacing a vocab row.
+      if (name === "vocab.store" && /^SCAN sp_tag_trigrams\b/.test(detail))
+        return true;
+      if (isConstantFalse(sql)) return true;
+      return false;
+    };
+    const checked = new Set(),
+      logged = new Set();
+    let totalShapes = 0;
     for (const [sql, { name }] of JSON.parse(
       readFileSync(process.argv[2], "utf8"),
     )) {
-      if (checked.has(name)) continue;
+      totalShapes++;
       const binds = Array(sql.split("?").length - 1).fill(null);
       const real = await db.all("EXPLAIN QUERY PLAN " + sql, binds);
-      const steps = real
-        .map((x) => x.detail)
-        .filter((x) =>
+      const details = real.map((x) => x.detail);
+      const badScans = details.filter(
+        (x) => x.startsWith("SCAN ") && !isAllowedScan(name, x, sql),
+      );
+      assert.deepEqual(
+        badScans,
+        [],
+        name + " unexpected SCAN: " + JSON.stringify(details),
+      );
+      if (watched[name]) {
+        const steps = details.filter((x) =>
           /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|t|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_memory_stats|sp_scope_stats|sp_sessions|sp_session_turns) /.test(
             x,
           ),
         );
-      assert(
-        !steps.some((x) =>
-          /^SCAN (?:m|ma|mb|em|e|x|t|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_memory_stats|sp_scope_stats|sp_sessions|sp_session_turns)\b/.test(
-            x,
-          ),
-        ),
-        name + JSON.stringify(steps),
-      );
-      assert(
-        steps.some((x) => x.startsWith(watched[name])),
-        name + JSON.stringify(steps),
-      );
-      console.log(name, steps.join(" -> "));
-      checked.add(name);
+        if (!isConstantFalse(sql)) {
+          assert(
+            steps.some((x) => x.startsWith(watched[name])),
+            name + JSON.stringify(details),
+          );
+          if (!logged.has(name)) {
+            console.log(name, steps.join(" -> "));
+            logged.add(name);
+          }
+          checked.add(name);
+        }
+      }
     }
     assert.equal(checked.size, Object.keys(watched).length);
+    console.log("checked_shapes", totalShapes);
   }
   try {
     await db.all("PRAGMA optimize");

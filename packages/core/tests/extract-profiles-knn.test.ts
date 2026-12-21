@@ -19,7 +19,8 @@ import { columns, type Row } from "../src/policy";
 import { settings } from "../src/settings";
 import { extractAtomicFacts } from "../src/extract";
 import { consolidateProfiles } from "../src/profiles";
-import { chunkHeaders, extractContextHeader } from "../src/sessions";
+import { chunkHeaders, extractContextHeader, frameTurn } from "../src/sessions";
+import { syncCopies } from "../src/queue";
 afterAll(() => {
   if (process.env.SQL_CAPTURE)
     appendFileSync(
@@ -836,4 +837,215 @@ test("chunkHeaders avoids duplicate opening headings and headerOf stays surrogat
   const got = await api.get(owner, r.memories[0].id);
   expect(got?.context_header?.length).toBe(319);
   expect(/[\uD800-\uDBFF]$/.test(got?.context_header ?? "")).toBe(false);
+  // Nit N1: parties.slice(0, 160) and frameTurn must never leave lone surrogates.
+  const isWellFormed = (s: string) =>
+    !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(
+      s,
+    ) && (s as string & { isWellFormed(): boolean }).isWellFormed();
+  const partyLine = "Between A and " + "x".repeat(145) + "😀" + " tail";
+  const partyHeader = extractContextHeader(partyLine, undefined, "doc.md");
+  expect(partyHeader).not.toBeNull();
+  expect(isWellFormed(partyHeader!)).toBe(true);
+  expect(partyHeader!.endsWith(" | doc")).toBe(true);
+  const framed = frameTurn(
+    "middle",
+    "a".repeat(5) + "😀" + "b".repeat(159),
+    "c".repeat(159) + "😀" + "d".repeat(5),
+  );
+  expect(isWellFormed(framed)).toBe(true);
+});
+
+test("internal-restricted parents stay isolated from non-internal cards and agent reads (P1 A1)", async () => {
+  const { db, api } = await base();
+  const agent: Principal = {
+    kind: "agent",
+    ref: "agent:1",
+    scopeKeys: ["space"],
+  };
+  // Move two sourced documents into a non-internal-named scope ("space") as is_internal=1.
+  for (const [ref, body] of [
+    ["sec-1", "Secret internal roadmap alpha."],
+    ["sec-2", "Secret internal budget beta."],
+  ] as const) {
+    await api.retain(owner, {
+      scope: "team",
+      title: "Internal " + ref,
+      body,
+      source: { type: "doc", ref, visibilityKey: "team" },
+    });
+    await db.batch(
+      api.protect.source({
+        kind: "restricted",
+        sourceType: "doc",
+        sourceRef: ref,
+        visibilityKey: "space",
+        internalScope: "space",
+      }),
+    );
+  }
+  // Add two regular (is_internal=0) memories in the same "space" scope.
+  for (const body of ["Public space note one.", "Public space note two."])
+    await api.retain(owner, { scope: "space", title: "Public", body });
+  const job = await api.jobs.nightly();
+  expect(job.profiles).toBe(2);
+  expect(job.timelines).toBe(2);
+  expect(job.cards).toBe(2);
+  const allCards = await db.all<Row>(
+    "SELECT * FROM sp_memories WHERE scope_key='space' AND origin='dream' ORDER BY id",
+  );
+  const pubCards = allCards.filter((c) => c.is_internal === 0);
+  const intCards = allCards.filter((c) => c.is_internal === 1);
+  expect(pubCards).toHaveLength(3);
+  expect(intCards).toHaveLength(3);
+  for (const c of pubCards) {
+    expect(c.body).not.toContain("Secret internal");
+    expect(c.body).toContain("Public space note");
+  }
+  for (const c of intCards) {
+    expect(c.body).toContain("Secret internal");
+    expect(c.body).not.toContain("Public space note");
+  }
+  for (const c of allCards) await api.decide(owner, c.id, "approve");
+  // Agent reads non-internal cards (no internal text), never reads internal cards or parents.
+  for (const c of pubCards) expect(await api.get(agent, c.id)).toBeTruthy();
+  for (const c of intCards) expect(await api.get(agent, c.id)).toBeNull();
+  // Defense-in-depth: even if is_internal were cleared on a derived card, agent is still blocked by its pinned parents.
+  await db.run("UPDATE sp_memories SET is_internal=0 WHERE id=?", [
+    intCards[0].id,
+  ]);
+  expect(await api.get(agent, intCards[0].id)).toBeNull();
+  expect(await api.get(owner, intCards[0].id)).toBeTruthy();
+  // A scope with only 1 internal + 1 public memory must never mix them into a card.
+  const { db: db2, api: api2 } = await base();
+  await api2.retain(owner, {
+    scope: "team",
+    title: "Only secret",
+    body: "Confidential merger term.",
+    source: { type: "doc", ref: "sec-only", visibilityKey: "team" },
+  });
+  await db2.batch(
+    api2.protect.source({
+      kind: "restricted",
+      sourceType: "doc",
+      sourceRef: "sec-only",
+      visibilityKey: "space",
+      internalScope: "space",
+    }),
+  );
+  await api2.retain(owner, {
+    scope: "space",
+    title: "Only public",
+    body: "General announcement.",
+  });
+  const job2 = await api2.jobs.nightly();
+  expect(job2.profiles).toBe(0);
+  expect(job2.timelines).toBe(0);
+  expect(job2.cards).toBe(0);
+});
+
+test("mid-extraction supersession, expiry and stale AI parent copies fail closed (P2 A2)", async () => {
+  let onGenerate: (() => Promise<void>) | null = null;
+  const generator: Generator = {
+    model: "local",
+    async json<T>() {
+      if (onGenerate) await onGenerate();
+      return reply() as T;
+    },
+  };
+  const { db, deps, api } = await base(generator);
+  const s = await settings(deps);
+  const p1 = (await api.retain(owner, { ...parentInput, extractFacts: true }))
+    .memories[0].id;
+  // Supersede p1 mid-extraction with a future valid.from (exact Astra P2 A2 repro).
+  onGenerate = async () => {
+    onGenerate = null;
+    await api.retain(owner, {
+      scope: "team",
+      body: "Alice moved back to Munich starting next week.",
+      valid: { from: deps.clock!() + 86400000 },
+      supersedes: [p1],
+    });
+  };
+  expect((await api.jobs.queue()).failed).toBe(0);
+  expect(await facts(db, p1)).toEqual([]);
+  expect(
+    await db.all("SELECT * FROM sp_memory_state WHERE memory_id=?", [p1]),
+  ).toEqual([]);
+  // Already-expired or non-current parents are rejected before calling the model.
+  let genCalls = 0;
+  deps.generator = {
+    model: "local",
+    async json<T>() {
+      genCalls++;
+      return reply() as T;
+    },
+  };
+  const expiredParent = (
+    await api.retain(owner, {
+      ...parentInput,
+      title: "Expired",
+      valid: { until: deps.clock!() - 1000 },
+    })
+  ).memories[0].id;
+  expect(
+    await extractAtomicFacts(deps, await row(db, expiredParent), s),
+  ).toEqual({ created: 0, skipped_held: 0, degraded: false });
+  expect(genCalls).toBe(0);
+  // syncCopies refuses external writes for an AI fact whose parent expired after extraction.
+  const {
+    db: db2,
+    deps: deps2,
+    api: api2,
+    tick: tick2,
+  } = await base(generator);
+  await api2.admin.updateSettings(owner, { blob_enabled: true });
+  const sBlob = await settings(deps2);
+  const p2 = (
+    await api2.retain(owner, {
+      ...parentInput,
+      title: "Expiring parent",
+      valid: { until: deps2.clock!() + 5000 },
+    })
+  ).memories[0].id;
+  await extractAtomicFacts(deps2, await row(db2, p2), sBlob);
+  const [f2] = await facts(db2, p2);
+  const puts: string[] = [];
+  deps2.blobs = {
+    put: async (k) => {
+      puts.push(k);
+    },
+    delete: async () => {},
+  };
+  tick2(10000);
+  expect((await row(db2, f2.id)).status).toBe("approved");
+  await syncCopies(deps2, await row(db2, f2.id), sBlob);
+  expect(puts).toEqual([]);
+  expect((await row(db2, f2.id)).blob_key).toBeNull();
+  // Mid-write supersession during blobs.put triggers STALE_COPY and schedules immediate cleanup.
+  const p3 = (
+    await api2.retain(owner, { ...parentInput, title: "Active parent" })
+  ).memories[0].id;
+  await extractAtomicFacts(deps2, await row(db2, p3), sBlob);
+  const [f3] = await facts(db2, p3);
+  deps2.blobs = {
+    put: async (k) => {
+      puts.push(k);
+      await api2.retain(owner, {
+        scope: "team",
+        body: "Successor during remote write.",
+        supersedes: [p3],
+      });
+    },
+    delete: async () => {},
+  };
+  await expect(syncCopies(deps2, await row(db2, f3.id), sBlob)).rejects.toThrow(
+    "STALE_COPY",
+  );
+  expect(puts).toHaveLength(1);
+  expect((await row(db2, f3.id)).blob_key).toBeNull();
+  expect(
+    await db2.all<{ run_after: number }>(
+      "SELECT run_after FROM sp_external_deletes WHERE target='blob'",
+    ),
+  ).toEqual([{ run_after: 0 }]);
 });
