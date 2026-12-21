@@ -113,10 +113,13 @@ const RULES: readonly Rule[] = [
   ["ip", /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g, () => "[IP]"],
   [
     "card",
-    /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/g,
+    /(?<!\d|\+|[0-9a-f]{4}-)(?:\d[ -]?){11,18}\d(?!\d)/gi,
     (m) => {
       const digits = m.replace(/\D/g, "");
-      if (digits.length === 12) return "[個人番号]";
+      if (calendarRun(m)) return m;
+      // A twelve digit individual number is written as one run or as three groups of four.
+      if (digits.length === 12)
+        return /^\d{4}([ -]?)\d{4}\1\d{4}$/.test(m) ? "[個人番号]" : m;
       return digits.length >= 13 && luhn(digits) ? "[カード番号]" : m;
     },
   ],
@@ -156,7 +159,9 @@ function dictionary(
 ): RegExp | null {
   const words = [
     ...new Set(
-      (terms ?? []).map((t) => t.trim()).filter((t) => t.length >= minLength),
+      (terms ?? [])
+        .map((t) => t.normalize("NFKC").trim())
+        .filter((t) => t.length >= minLength),
     ),
   ].sort((a, b) => b.length - a.length);
   // A handle such as `dev` is matched as a whole word, so `development` keeps its letters.
@@ -201,7 +206,7 @@ export function memberTerms(
 }
 
 const ACCOUNT_WORD =
-  /(?:\b(?:account|customer|client|member|user|order|invoice|card|ssn|tel|phone)s?|口座|顧客|会員|社員|番号)(?![a-z])/i;
+  /(?:\b(?:account|customer|client|member|user|order|invoice|card|ssn|tel|phone|id|no|number|ref|passport|policy|patient|employee)s?|口座|顧客|会員|社員|番号|電話|携帯|契約|保険|免許)(?![a-z])/i;
 // Signed and unsigned limits of 24 to 64 bit integers, which code and logs print as is.
 const LIMITS = new Set(
   Array.from({ length: 41 }, (_, i) => 2n ** BigInt(i + 24)).flatMap((v) => [
@@ -216,10 +221,34 @@ function calendarDay(d: string) {
   const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
   return y >= 1900 && y <= 2099 && m >= 1 && m <= 12 && day >= 1 && day <= last;
 }
+/** Dates and years written one after another, such as `2019 2020 2021` or `2024-01-31 2024-02-28`. */
+function calendarRun(m: string) {
+  return /^(?:\d{4}-\d{1,2}-\d{1,2}|(?:19|20)\d\d)(?:[ -](?:\d{4}-\d{1,2}-\d{1,2}|(?:19|20)\d\d))*$/.test(
+    m,
+  );
+}
+const STAMP_KEY =
+  /(?:^|[^a-z])(?:ts|time|timestamp|exp|iat|nbf|created|updated|modified)(?:_?(?:at|on|ms|time))?["']?(?:\s*[:=]\s*["']?|\s+)$/i;
+/** A date or Unix time counts as technical only beside a time key, an ISO date or the level of a log line. */
+function stamped(text: string, a: number, b: number) {
+  if (STAMP_KEY.test(text.slice(Math.max(0, a - 24), a))) return true;
+  const line = text.lastIndexOf("\n", a - 1) + 1;
+  if (
+    /^\s*\[?$/.test(text.slice(line, a)) &&
+    /^\]?\s+(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL)\b/.test(
+      text.slice(b, b + 12),
+    )
+  )
+    return true;
+  return /\d{4}-\d\d-\d\d/.test(
+    text.slice(Math.max(0, a - 32), a) + " " + text.slice(b, b + 32),
+  );
+}
 /**
- * A long number that is a date, a Unix time, part of a hash or a well-known integer limit, or embedded in a long code
- * or log identifier, is not a personal or business number. A short prefix (`C1234567`, `ID-1234567`), a bare number
- * and a number next to an account-like word still hold the text.
+ * A long number that is a time stamp, a 16 digit or longer hexadecimal value, a UUID, a well-known integer limit or
+ * part of an identifier that carries both a date and a random part, is not a personal or business number. A bare
+ * number, a short prefix (`C1234567`, `ID-1234567`), a number with an account-like word on either side and a number
+ * shaped like a domestic phone number still hold the text.
  */
 function technical(text: string, at: number, digits: string) {
   let a = at,
@@ -227,37 +256,55 @@ function technical(text: string, at: number, digits: string) {
   while (a > 0 && /[\w.-]/.test(text[a - 1])) a--;
   while (b < text.length && /[\w.-]/.test(text[b])) b++;
   const token = text.slice(a, b);
-  if (ACCOUNT_WORD.test(text.slice(Math.max(0, a - 16), b))) return false;
+  if (ACCOUNT_WORD.test(text.slice(Math.max(0, a - 32), b + 32))) return false;
   if (/^[A-Za-z]{1,3}[-_#:]?\d{7,}$/.test(token)) return false;
-  const n = digits.length;
-  if (n === 8 && calendarDay(digits)) return true;
+  if (/^0\d{9,10}$/.test(digits)) return false;
+  if (LIMITS.has(digits)) return true;
   if (
-    (n === 10 && digits >= "1000000000" && digits <= "2199999999") ||
-    (n === 13 && digits >= "1000000000000" && digits <= "2199999999999")
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      token,
+    )
   )
     return true;
-  if (LIMITS.has(digits)) return true;
+  const n = digits.length;
+  if (
+    ((n === 8 && calendarDay(digits)) ||
+      (n === 10 && digits >= "1000000000" && digits <= "2199999999") ||
+      (n === 13 && digits >= "1000000000000" && digits <= "2199999999999")) &&
+    stamped(text, a, b)
+  )
+    return true;
   let h = at,
     k = at + n;
   while (h > 0 && /[0-9a-f]/i.test(text[h - 1])) h--;
   while (k < text.length && /[0-9a-f]/i.test(text[k])) k++;
   if (
-    (k - h >= 7 && /[a-f]/i.test(text.slice(h, k))) ||
-    /0x$/i.test(text.slice(Math.max(0, h - 2), h))
+    (k - h >= 16 && /[a-f]/i.test(text.slice(h, k))) ||
+    (k - h >= 8 && /0x$/i.test(text.slice(Math.max(0, h - 2), h)))
   )
     return true;
+  const parts = token.split(/[-_.]/);
   return (
-    token.length >= 12 &&
-    token !== digits &&
-    (token.match(/[A-Za-z]/g)?.length ?? 0) >= 4
+    parts.some((x) => /^\d{8}$/.test(x) && calendarDay(x)) &&
+    parts.some((x) => /^(?=[a-z]*\d)(?=\d*[a-z])[a-z\d]{6,}$/i.test(x))
   );
 }
+/** Digits split by single spaces or hyphens into groups of two to six, ten or more in all. */
+function separatedNumber(text: string) {
+  for (const m of text.matchAll(/(?<![\d-])\d{2,6}(?:[ -]\d{2,6})+(?![\d-])/g))
+    if (m[0].replace(/\D/g, "").length >= 10 && !calendarRun(m[0])) return true;
+  return false;
+}
+// Zero-width characters, soft hyphens, the byte order mark and variation selectors.
+const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu;
 
 function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
   const found: Record<string, number> = {};
   const count = (kind: string) => (found[kind] = (found[kind] ?? 0) + 1);
-  let out =
+  const input =
     text.length > PRIVACY_MAX_INPUT ? text.slice(0, PRIVACY_MAX_INPUT) : text;
+  // Rules run on a folded copy, so full-width digits and hidden characters cannot split a number or an address.
+  let out = input.normalize("NFKC").replace(INVISIBLE, "");
   for (const [kind, pattern, replace] of RULES) {
     out = out.replace(pattern, (match: string, ...groups: unknown[]) => {
       const strings = groups.filter((g): g is string => typeof g === "string");
@@ -282,12 +329,15 @@ function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
       reasons.push("unremoved_number");
       break;
     }
+  if (!reasons.includes("unremoved_number") && separatedNumber(out))
+    reasons.push("unremoved_number");
   const state: PrivacyState = reasons.length
     ? "held"
     : Object.keys(found).length
       ? "redacted"
       : "clean";
-  return { text: out, state, found, reasons };
+  // Clean text is returned as written; only a changed text takes the folded form.
+  return { text: state === "clean" ? input : out, state, found, reasons };
 }
 
 /** Text safe to share and send, or `held` for ambiguous matches and rule errors. */
