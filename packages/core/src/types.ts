@@ -687,6 +687,10 @@ export interface SpiegelConfig {
     logitMargin: number | null;
     /** Minimum logit for candidates admitted only by dense, joint or graph evidence. */
     logitWeak: number | null;
+    /** Once a candidate is admitted, also admit reranked candidates whose logit trails the best one by at most this. */
+    logitBand: number | null;
+    /** Minimum logit for the candidates that logitBand admits. */
+    logitNear: number | null;
   };
   fuzzy: { minWord: number; maxEdits: number; prefix: number };
   identity: { w: { canonical: number; alias: number; fuzzy: number } };
@@ -696,17 +700,19 @@ export interface SpiegelConfig {
     qe: number;
     idfMin: number;
     dfExpandMax: number;
+    /** Top dense hits that seed the graph walk when no dense hit stands out. */
+    denseSeeds: number;
     rescue: { z: number; dfMax: number; idfMin: number };
   };
-  select: { perSource: number; pool: number };
+  select: { pool: number };
   mmr: { lambda: number };
   rerank: {
     max: number;
     tokens: number;
     excerptChars: number;
     closeGap: number;
+    /** Share of the final score taken from the reranker's probability; the rest is the normalized fused score. */
     weight: number;
-    floor: number;
     breaker: number;
   };
   decay: Record<string, number>;

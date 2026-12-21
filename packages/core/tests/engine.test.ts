@@ -256,6 +256,45 @@ test("versioned copies and consent withdrawal clean every target", async () => {
   await breaker(db, Date.now(), true);
   expect((await settings(deps)).rerank_failures).toBe(0);
 });
+test("calibrated reranking admits near ties of an admitted answer", async () => {
+  const { api, deps } = await base();
+  deps.reranker = {
+    model: "local",
+    rank: async (_, texts) =>
+      texts.map((t) =>
+        t.includes("Quokka") ? 5 : t.includes("noon") ? 4 : -9,
+      ),
+  };
+  deps.config = {
+    calibration: {
+      local: { accept: 100, floor: -50, band: 2, near: -6, shift: 0, temp: 1 },
+    },
+  };
+  await api.admin.updateSettings(p, {
+    enabled: true,
+    ai_enabled: true,
+    consent_at: 1,
+    daily_calls: 100,
+    search_daily_calls: 100,
+    daily_tokens: 100000,
+    search_daily_tokens: 100000,
+    rerank_mode: "on",
+  });
+  for (const body of [
+    "Quokka ferry timetable moved to Pier 4.",
+    "The ferry leaves at noon on weekdays.",
+    "The ferry kiosk sells snacks.",
+    "Lunch is served in the atrium.",
+    "Badges open the east gate.",
+    "Printers live on floor two.",
+  ])
+    await api.retain(p, { scope: "user:7", body });
+  const r = await api.recall(p, { query: "Quokka ferry timetable" });
+  expect(r.memories.map((m) => [m.body, m.evidence])).toEqual([
+    ["Quokka ferry timetable moved to Pier 4.", "lexical"],
+    ["The ferry leaves at noon on weekdays.", "rerank"],
+  ]);
+});
 test("stale remote writes and retries leave durable compensation", async () => {
   const { db, api, deps, tick } = await base();
   await api.admin.updateSettings(p, { blob_enabled: true, consent_at: 1 });

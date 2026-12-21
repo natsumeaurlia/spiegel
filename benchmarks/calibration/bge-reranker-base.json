@@ -5,10 +5,14 @@
   "logit": {
     "accept": 1.791015625,
     "floor": -10.1953125,
-    "margin": 6
+    "margin": 6,
+    "band": 2,
+    "near": -6,
+    "shift": 0.207,
+    "temp": 3.465
   },
   "source": "dev",
-  "commit": "c38a9d5d07ab1f10c710f3ce367f119aa5466218",
-  "config": "caf3ae11331a06c0ab01e1538203204bacc54e80c1b1b022be3136a199419e67",
-  "pairs": 23620
+  "commit": "c3e04e25022d3278e0fb2b649f330cc2c23d478b",
+  "config": "9887b9eb638cf42a81ddb193c86e375cc0fe6c3f506d4d447b66a1be43659ef0",
+  "pairs": 23642
 }

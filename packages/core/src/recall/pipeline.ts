@@ -216,8 +216,7 @@ export async function recall(
     n = Number((batch[1].rows[0] as { n: number }).n) || 1;
   const cal = d.reranker
     ? (c.calibration[d.reranker.model] as
-        | { accept?: number; floor?: number; margin?: number; weak?: number }
-        | undefined)
+        Partial<Record<string, number>> | undefined)
     : undefined;
   if (cal)
     c.gate = {
@@ -226,6 +225,8 @@ export async function recall(
       logitFloor: cal.floor ?? null,
       logitMargin: cal.margin ?? c.gate.logitMargin,
       logitWeak: cal.weak ?? c.gate.logitWeak,
+      logitBand: cal.band ?? c.gate.logitBand,
+      logitNear: cal.near ?? c.gate.logitNear,
     };
   const tags = plan.resolve(batch.slice(2, base.length).map((x) => x.rows));
   explain.tags = tags.info;
@@ -430,7 +431,7 @@ export async function recall(
         (l) =>
           l.leg === "tag" ||
           l.leg === "body_strict" ||
-          (l.leg === "dense" && l.rank <= gap.strong),
+          (l.leg === "dense" && l.rank <= (gap.strong || c.graph.denseSeeds)),
       ),
     )
     .slice(0, 12);
@@ -557,19 +558,14 @@ export async function recall(
       return [{ ...x, words, m }];
     })
     .sort((a, b) => b.score - a.score);
-  const counts = new Map<string, number>();
-  const candidates = items.filter((x) => {
-    const k = x.m.source_ref ?? "#" + x.id;
-    const count = counts.get(k) ?? 0;
-    counts.set(k, count + 1);
-    return count < c.select.perSource;
-  });
   if (
     budget &&
     rerank &&
-    candidates.length >= 3 &&
+    items.length >= 3 &&
     (mode === "on" ||
-      candidates[1].score >= candidates[0].score * (1 - c.rerank.closeGap))
+      items[1].score >= items[0].score * (1 - c.rerank.closeGap) ||
+      // Weak admissions are only trusted once the reranker agrees with them.
+      items.some((x) => ["R3", "R4", "R5"].includes(x.rule ?? "")))
   ) {
     const pairs: { id: number; text: string }[] = [];
     let tokens = 0;
@@ -581,7 +577,7 @@ export async function recall(
           x.m,
         ]),
     );
-    for (const x of balancedPool(candidates, (v) => v.m.kind, c.rerank.max)) {
+    for (const x of balancedPool(items, (v) => v.m.kind, c.rerank.max)) {
       const adjacent = (offset: number) => {
         const m = siblings.get(
           JSON.stringify([
@@ -629,31 +625,54 @@ export async function recall(
           best.set(id, Math.max(best.get(id) ?? -Infinity, logits[i])),
         );
         const sorted = [...best.values()].sort((a, b) => b - a),
-          { logitAccept, logitFloor, logitMargin, logitWeak } = c.gate;
-        for (const x of candidates) {
+          top = sorted[0],
+          {
+            logitAccept,
+            logitFloor,
+            logitMargin,
+            logitWeak,
+            logitBand,
+            logitNear,
+          } = c.gate,
+          // Calibrated probability of relevance; without a calibration, the logit's rank stands in.
+          chance = (l: number) =>
+            cal?.temp
+              ? 1 / (1 + Math.exp(((cal.shift ?? 0) - l) / cal.temp))
+              : top === sorted.at(-1)
+                ? 0.5
+                : 1 - sorted.indexOf(l) / (sorted.length - 1),
+          unread = chance(sorted[sorted.length >> 1]),
+          most = Math.max(...items.map((x) => x.score)) || 1;
+        for (const x of items) {
           const l = best.get(x.id);
-          if (l === undefined) continue;
-          x.rerank_logit = l;
-          if (!x.rule && logitAccept !== null && l >= logitAccept)
-            x.rule = "R6";
-          // Dense, joint and graph admissions lack lexical support, so the reranker must agree with them.
-          const weak = ["R3", "R4", "R5"].includes(x.rule ?? "");
-          if (
-            (x.rule !== "R1" && logitFloor !== null && l < logitFloor) ||
-            (weak &&
-              ((logitMargin !== null && l < sorted[0] - logitMargin) ||
-                (logitWeak !== null && l < logitWeak)))
-          )
-            x.rule = null;
-          const percentile =
-            sorted[0] === sorted.at(-1)
-              ? 0.5
-              : 1 - sorted.indexOf(l) / (sorted.length - 1);
-          x.score *= Math.max(
-            c.rerank.floor,
-            1 + c.rerank.weight * (2 * percentile - 1),
-          );
+          if (l !== undefined) {
+            x.rerank_logit = l;
+            if (!x.rule && logitAccept !== null && l >= logitAccept)
+              x.rule = "R6";
+            // Dense, joint and graph admissions lack lexical support, so the reranker must agree with them.
+            const weak = ["R3", "R4", "R5"].includes(x.rule ?? "");
+            if (
+              (x.rule !== "R1" && logitFloor !== null && l < logitFloor) ||
+              (weak &&
+                ((logitMargin !== null && l < top - logitMargin) ||
+                  (logitWeak !== null && l < logitWeak)))
+            )
+              x.rule = null;
+          }
+          x.score =
+            (1 - c.rerank.weight) * (x.score / most) +
+            c.rerank.weight * (l === undefined ? unread : chance(l));
         }
+        // An answer spread over several turns or sessions leaves its other parts just below the best logit.
+        if (logitBand !== null && items.some((x) => x.rule))
+          for (const x of items)
+            if (
+              !x.rule &&
+              x.rerank_logit !== null &&
+              x.rerank_logit >=
+                Math.max(top - logitBand, logitNear ?? -Infinity)
+            )
+              x.rule = "R6";
         if (s.rerank_failures) await breaker(db, time, true);
       } catch {
         out.degraded.rerank = true;
@@ -663,7 +682,7 @@ export async function recall(
   mark("rerank");
   if (req.explain)
     explain.results = items.map(({ m: _memory, words: _words, ...x }) => x);
-  const pass = candidates
+  const pass = items
     .filter((x) => x.rule || req.abstain === "off")
     .sort((a, b) => b.score - a.score);
   const selected = mmr(pass, c.mmr.lambda, 60);
