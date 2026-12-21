@@ -32,7 +32,7 @@ When something worth keeping happens:
 - By default, new memories from an agent or MCP tool wait for review (`status: "proposed"`) and appear in recall after the owner approves them in the dashboard, unless the owner enables `auto_approve_agent_writes` in Settings (or `SPIEGEL_AUTO_APPROVE_AGENT_WRITES="true"` / `"1"`). Privacy holds, prompt-injection detections and explicit `status: "proposed"` writes still wait for review.
 - Choose `kind` from `rule`, `denial`, `decision`, `exception`, `observation`, `handoff`, `fact` or `preference`.
 - Name the subject in the first line. When the subject has other names, add `canonicalName` and `aliases`, or write `Aliases: a, b` on its own line.
-- When a memory replaces an older one, say so explicitly, for example `Status: superseded` or `replaced by X`, so recall can tell current from historical records.
+- When a decision changes, save only the new decision and the reason. Do not describe the old memory with phrases such as `Status: superseded` or `replaced by`, because they describe the memory you are writing. If the client can pass `supersedes`, put the old memory's ID there; otherwise the owner closes the old one when approving.
 
 Do not retain:
 

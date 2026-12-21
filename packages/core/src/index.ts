@@ -24,6 +24,7 @@ export {
   write,
   check,
   ids,
+  ms,
 } from "./driver";
 export {
   defaults,

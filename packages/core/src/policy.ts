@@ -259,7 +259,15 @@ export function view(m: Row): MemoryView & { injection_warning: boolean } {
     created_at,
     updated_at,
     injection_warning: detectInstructionInjection(
-      [title, body, canonical_name, m.aliases, m.tags_json].join("\n"),
+      [
+        title,
+        body,
+        canonical_name,
+        m.aliases,
+        m.tags_json,
+        m.context_header,
+        body,
+      ].join("\n"),
     ),
   };
 }

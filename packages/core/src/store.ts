@@ -103,6 +103,8 @@ function prepare(
   t: PrivacyTerms | null,
   i: (RetainInput | RevisePatch) & { stored?: string[] },
   generated = false,
+  /** Imported documents may say they are out of date; a new note about a change is not itself out of date. */
+  imported = false,
 ) {
   const parts = [
     i.title ?? "",
@@ -167,16 +169,22 @@ function prepare(
   check(name.length <= 110 && title.length <= 1024);
   const text = title + "\n" + body,
     lang = language(text);
+  // A reader sees the header right above the text, so an instruction split across both is still one instruction.
+  const header = ("contextHeader" in i && i.contextHeader) || "";
   const injection = detectInstructionInjection(
-    [text, name, ...aliases, ...tags].join("\n"),
+    [text, name, ...aliases, ...tags, header, body, title, header, body].join(
+      "\n",
+    ),
   );
   const stamp = ms(i.mentionedAt);
+  // A timestamp past tomorrow would win every later comparison of what is newer.
+  check(stamp === null || stamp <= now(d) + 86400000);
   const intent =
     stamp !== null && !i.occurred ? parseTimeIntent(body, stamp) : null;
   const span = intent?.matched.length === 1 ? intent.window : null;
   const lifecycle =
     i.lifecycle ??
-    (i.body && i.body.length < 800 ? lifecycleOf(body) : "current");
+    (imported && i.body && i.body.length < 800 ? lifecycleOf(body) : "current");
   const fields = {
     title,
     body,
@@ -528,6 +536,7 @@ export function store(d: SpiegelDeps) {
       terms,
       i,
       derived?.origin === "digest" || derived?.origin === "dream",
+      p.kind !== "agent" && !!i.source && i.source.type !== "session",
     );
     const { fields: f, tags, injection } = prepared;
     let state = prepared.state;

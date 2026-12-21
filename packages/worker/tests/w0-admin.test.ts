@@ -246,3 +246,26 @@ test("HTTP principals, revoke, authority filter, and export/import preserve obse
       .all().length,
   ).toBe(1);
 });
+
+test("HTTP POST /api/import validates every row mentionedAt before saving row zero", async () => {
+  const a = makeInstance();
+  const ownerA = (
+    (await (
+      await a.req("/api/setup", undefined, "POST", {
+        setup_token: "s".repeat(32),
+      })
+    ).json()) as any
+  ).token as string;
+  const future = Date.now() + 2 * 86400_000;
+  const bad = await a.req("/api/import", ownerA, "POST", [
+    { scope: "space", body: "Valid first row", mentionedAt: Date.now() },
+    { scope: "space", body: "Future second row", mentionedAt: future },
+  ]);
+  expect(bad.status).toBe(400);
+  expect(await bad.json()).toMatchObject({
+    error: { code: "INVALID_INPUT", row: 1 },
+  });
+  expect(a.raw.query("SELECT count(*) n FROM sp_memories").get()).toEqual({
+    n: 0,
+  });
+});

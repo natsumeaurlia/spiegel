@@ -14,6 +14,7 @@ import {
   internal,
   ensureSchema,
   hash,
+  ms,
   settings,
   store,
   type PrincipalClaim,
@@ -791,23 +792,54 @@ app.get("/api/export", async (c) => {
     },
   );
 });
-app.post(
-  "/api/import",
-  owner(async (api, p, b, c) => {
-    // All rows are validated before any is saved. A failure part way still writes the saved count to the audit log.
-    const list = rows.parse(b);
-    const results = [];
+app.post("/api/import", async (c) => {
+  admin(c);
+  const { api, p, db } = c.var;
+  // All rows and dates are validated before any row is saved.
+  const list = rows.parse(c.var.body);
+  const maxMentioned = Date.now() + 86400000;
+  for (const [idx, row] of list.entries()) {
+    if (row.mentionedAt === undefined || row.mentionedAt === null) continue;
+    let stamp: number | null;
     try {
-      for (const { internal: _flag, authority, proposedBy, ...i } of list)
-        results.push(
-          await api.admin.importMemory(p, i, { authority, proposedBy }),
-        );
-    } finally {
-      await write(c.var.db, audit(p.ref, "import", results.length));
+      stamp = ms(row.mentionedAt as string | number);
+    } catch {
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "mentionedAt is invalid or ahead of tomorrow",
+            row: idx,
+          },
+        },
+        400,
+        { "Cache-Control": "no-store" },
+      );
     }
-    return results;
-  }),
-);
+    if (stamp !== null && stamp > maxMentioned)
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "mentionedAt is invalid or ahead of tomorrow",
+            row: idx,
+          },
+        },
+        400,
+        { "Cache-Control": "no-store" },
+      );
+  }
+  const results = [];
+  try {
+    for (const { internal: _flag, authority, proposedBy, ...i } of list)
+      results.push(
+        await api.admin.importMemory(p, i, { authority, proposedBy }),
+      );
+  } finally {
+    await write(db, audit(p.ref, "import", results.length));
+  }
+  return c.json(results);
+});
 app.all("*", () => {
   throw Error("NOT_FOUND");
 });
