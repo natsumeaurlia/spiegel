@@ -53,10 +53,11 @@ export const defaults: SpiegelConfig = {
     qe: 0.5,
     idfMin: 0.7,
     dfExpandMax: 200,
-    denseSeeds: 10,
+    denseSeeds: 3,
     rescue: { z: 2.5, dfMax: 20, idfMin: Math.log(8) },
   },
-  select: { pool: 60 },
+  select: { pool: 60, perSource: 8, partitions: 4 },
+  night: { scopes: 4 },
   mmr: { lambda: 0.7 },
   rerank: {
     max: 30,
@@ -98,6 +99,13 @@ export const defaults: SpiegelConfig = {
     },
   },
   fts5vocab: true,
+};
+/** One reranker goes by `@cf/baai/bge-reranker-base`, `BAAI/bge-reranker-base` or its bare name; calibrations use the last part. */
+export const calibrationKey = (model: string) => model.split("/").at(-1)!;
+/** Logit of a probability, clamped so 0 and 1 stay finite. */
+export const logit = (p: number) => {
+  const x = Math.min(1 - 1e-6, Math.max(1e-6, p));
+  return Math.log(x / (1 - x));
 };
 export type SettingsRow = Omit<Settings, "config"> & {
   config_json: string;

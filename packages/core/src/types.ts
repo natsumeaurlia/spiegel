@@ -127,6 +127,11 @@ export interface VectorIndex {
 }
 export interface Reranker {
   model: string;
+  /**
+   * What `rank` returns. Calibrated gates apply only when this is declared: `probability` scores are turned into
+   * logits first. Without it the reranker only reorders candidates.
+   */
+  scale?: "logit" | "probability";
   rank(query: string, texts: string[]): Promise<number[]>;
 }
 export interface Generator {
@@ -203,7 +208,11 @@ export interface RecallResult {
     agent_memory: boolean;
     graph: boolean;
     privacy_hold: boolean;
+    /** Dense and Agent Memory search covered only the first `select.partitions` scopes. */
+    dense_partitions: boolean;
   };
+  /** Scopes left out of dense and Agent Memory search. */
+  skipped_partitions?: number;
   explain?: RecallExplain;
 }
 
@@ -704,7 +713,10 @@ export interface SpiegelConfig {
     denseSeeds: number;
     rescue: { z: number; dfMax: number; idfMin: number };
   };
-  select: { pool: number };
+  /** `perSource` caps the candidates one source (a long thread or conversation) may put in front of the reranker. */
+  select: { pool: number; perSource: number; partitions: number };
+  /** Scopes consolidated per nightly run; health reports how many days one pass over all scopes takes. */
+  night: { scopes: number };
   mmr: { lambda: number };
   rerank: {
     max: number;

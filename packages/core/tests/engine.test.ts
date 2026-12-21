@@ -260,6 +260,7 @@ test("calibrated reranking admits near ties of an admitted answer", async () => 
   const { api, deps } = await base();
   deps.reranker = {
     model: "local",
+    scale: "logit",
     rank: async (_, texts) =>
       texts.map((t) =>
         t.includes("Quokka") ? 5 : t.includes("noon") ? 4 : -9,

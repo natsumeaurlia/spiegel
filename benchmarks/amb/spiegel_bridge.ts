@@ -113,7 +113,8 @@ async function run(input: Input) {
       },
     },
     reranker: {
-      model: "bge-reranker-base",
+      model: "BAAI/bge-reranker-base",
+      scale: "logit",
       async rank(q, texts) {
         return rpc(
           "rank",

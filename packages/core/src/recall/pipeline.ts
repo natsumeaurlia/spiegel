@@ -29,6 +29,8 @@ import {
   unpack,
   reserve,
   breaker,
+  calibrationKey,
+  logit,
   type SettingsRow,
 } from "../settings";
 import {
@@ -134,6 +136,7 @@ export async function recall(
       agent_memory: false,
       graph: false,
       privacy_hold: false,
+      dense_partitions: false,
     },
     ...(req.explain ? { explain } : {}),
   };
@@ -214,8 +217,9 @@ export async function recall(
   const s = unpack(batch[0].rows[0] as SettingsRow, d),
     c = s.config,
     n = Number((batch[1].rows[0] as { n: number }).n) || 1;
-  const cal = d.reranker
-    ? (c.calibration[d.reranker.model] as
+  // Calibrated constants are logits; a reranker that does not declare its scale only reorders.
+  const cal = d.reranker?.scale
+    ? (c.calibration[calibrationKey(d.reranker.model)] as
         Partial<Record<string, number>> | undefined)
     : undefined;
   if (cal)
@@ -334,6 +338,7 @@ export async function recall(
       mode !== "off" &&
       time >= (s.rerank_paused_until ?? 0)
     );
+  // The reranker's tokens are reserved only when it runs, from what is actually sent.
   const budget =
     (dense || agent || rerank) &&
     (await reserve(
@@ -341,11 +346,22 @@ export async function recall(
       s,
       time,
       true,
-      (rerank ? c.rerank.tokens : 0) + q.length,
+      q.length,
       Number(dense) + Number(rerank) + Number(agent),
     ));
   if (dense || agent || rerank) explain.d1_round_trips++;
-  const partitions = scopeKeys.slice(0, 4).map((x) => d.scope.partitionOf(x));
+  const order = req.scope
+    ? [...scopeKeys].sort(
+        (a, b) => req.scope!.indexOf(a) - req.scope!.indexOf(b),
+      )
+    : scopeKeys;
+  const partitions = order
+    .slice(0, c.select.partitions)
+    .map((x) => d.scope.partitionOf(x));
+  if ((dense || agent) && order.length > partitions.length) {
+    out.degraded.dense_partitions = true;
+    out.skipped_partitions = order.length - partitions.length;
+  }
   const external = async () => {
     const maps: Record<string, { id: string; score: number }[]> = {};
     if (dense && budget)
@@ -558,26 +574,34 @@ export async function recall(
       return [{ ...x, words, m }];
     })
     .sort((a, b) => b.score - a.score);
+  // One long thread or conversation may not fill the reranker's window and the answer on its own.
+  const counts = new Map<string, number>();
+  const candidates = items.filter((x) => {
+    const k = x.m.source_ref ?? "#" + x.id;
+    const count = counts.get(k) ?? 0;
+    counts.set(k, count + 1);
+    return count < c.select.perSource;
+  });
   if (
     budget &&
     rerank &&
-    items.length >= 3 &&
+    candidates.length >= 3 &&
     (mode === "on" ||
-      items[1].score >= items[0].score * (1 - c.rerank.closeGap) ||
+      candidates[1].score >= candidates[0].score * (1 - c.rerank.closeGap) ||
       // Weak admissions are only trusted once the reranker agrees with them.
-      items.some((x) => ["R3", "R4", "R5"].includes(x.rule ?? "")))
+      candidates.some((x) => ["R3", "R4", "R5"].includes(x.rule ?? "")))
   ) {
     const pairs: { id: number; text: string }[] = [];
     let tokens = 0;
     const siblings = new Map(
-      items
+      candidates
         .filter((x) => x.m.source_ref && x.m.source_seq != null)
         .map((x) => [
           JSON.stringify([x.m.scope_key, x.m.source_ref, x.m.source_seq]),
           x.m,
         ]),
     );
-    for (const x of balancedPool(items, (v) => v.m.kind, c.rerank.max)) {
+    for (const x of balancedPool(candidates, (v) => v.m.kind, c.rerank.max)) {
       const adjacent = (offset: number) => {
         const m = siblings.get(
           JSON.stringify([
@@ -607,19 +631,28 @@ export async function recall(
         weights,
       });
       for (const span of x.excerpt_windows) {
-        const snippet = text.text.slice(...span);
-        tokens += Math.ceil(snippet.length * 0.75);
-        if (pairs.length < c.rerank.max && tokens <= c.rerank.tokens)
+        const snippet = text.text.slice(...span),
+          cost = Math.ceil(snippet.length * 0.75);
+        if (pairs.length < c.rerank.max && tokens + cost <= c.rerank.tokens) {
+          tokens += cost;
           pairs.push({ id: x.id, text: snippet });
+        }
       }
     }
-    if (pairs.length)
+    const allowed =
+      pairs.length > 0 &&
+      (await reserve(db, s, time, true, tokens + q.length, 0));
+    if (pairs.length) explain.d1_round_trips++;
+    if (pairs.length && !allowed) out.degraded.rerank = true;
+    if (allowed)
       try {
-        const logits = await d.reranker!.rank(
+        const scores = await d.reranker!.rank(
           q,
           pairs.map((x) => x.text),
         );
-        check(logits.length === pairs.length && logits.every(Number.isFinite));
+        check(scores.length === pairs.length && scores.every(Number.isFinite));
+        const logits =
+          d.reranker!.scale === "probability" ? scores.map(logit) : scores;
         const best = new Map<number, number>();
         pairs.forEach(({ id }, i) =>
           best.set(id, Math.max(best.get(id) ?? -Infinity, logits[i])),
@@ -642,8 +675,8 @@ export async function recall(
                 ? 0.5
                 : 1 - sorted.indexOf(l) / (sorted.length - 1),
           unread = chance(sorted[sorted.length >> 1]),
-          most = Math.max(...items.map((x) => x.score)) || 1;
-        for (const x of items) {
+          most = Math.max(...candidates.map((x) => x.score)) || 1;
+        for (const x of candidates) {
           const l = best.get(x.id);
           if (l !== undefined) {
             x.rerank_logit = l;
@@ -663,14 +696,20 @@ export async function recall(
             (1 - c.rerank.weight) * (x.score / most) +
             c.rerank.weight * (l === undefined ? unread : chance(l));
         }
-        // An answer spread over several turns or sessions leaves its other parts just below the best logit.
-        if (logitBand !== null && items.some((x) => x.rule))
-          for (const x of items)
+        // An answer spread over several turns or sessions leaves its other parts just below an admitted answer, so
+        // once a lexical or reranker admission stands, reranked candidates close to its logit are admitted too.
+        const anchor = Math.max(
+          ...candidates
+            .filter((x) => ["R1", "R2", "R6"].includes(x.rule ?? ""))
+            .map((x) => x.rerank_logit ?? -Infinity),
+        );
+        if (logitBand !== null && anchor > -Infinity)
+          for (const x of candidates)
             if (
               !x.rule &&
               x.rerank_logit !== null &&
               x.rerank_logit >=
-                Math.max(top - logitBand, logitNear ?? -Infinity)
+                Math.max(anchor - logitBand, logitNear ?? -Infinity)
             )
               x.rule = "R6";
         if (s.rerank_failures) await breaker(db, time, true);
@@ -682,7 +721,7 @@ export async function recall(
   mark("rerank");
   if (req.explain)
     explain.results = items.map(({ m: _memory, words: _words, ...x }) => x);
-  const pass = items
+  const pass = candidates
     .filter((x) => x.rule || req.abstain === "off")
     .sort((a, b) => b.score - a.score);
   const selected = mmr(pass, c.mmr.lambda, 60);

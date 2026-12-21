@@ -32,6 +32,8 @@ export interface Env {
   };
   SETUP_TOKEN: string;
   SPIEGEL_EMBEDDING_MODEL?: string;
+  /** `logit` or `probability`: what the reranker returns. Unset leaves the calibrated gates off. */
+  SPIEGEL_RERANK_SCALE?: string;
   SPIEGEL_GENERATION_MODEL?: string;
   SPIEGEL_RERANK_MODEL?: string;
 }
@@ -67,9 +69,12 @@ export function service(e: Env) {
           });
       },
     };
-    const rank = e.SPIEGEL_RERANK_MODEL ?? "@cf/baai/bge-reranker-base";
+    const rank = e.SPIEGEL_RERANK_MODEL ?? "@cf/baai/bge-reranker-base",
+      scale = e.SPIEGEL_RERANK_SCALE;
+    // The scale of Workers AI reranker scores is not measured yet, so calibrated gates stay off until it is set.
     d.reranker = {
       model: rank,
+      scale: scale === "logit" || scale === "probability" ? scale : undefined,
       async rank(query, texts) {
         const r = (await timed(
           ai.run(rank, {
@@ -170,5 +175,5 @@ export function service(e: Env) {
         for (const id of ids) await profile.deleteSession(id);
       },
     };
-  return { api: createSpiegel(d), db };
+  return { api: createSpiegel(d), db, deps: d };
 }
