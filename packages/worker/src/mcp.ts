@@ -23,6 +23,7 @@ const definitions: Record<string, [object, string[]]> = {
       limit: integer,
       explain: { type: "boolean" },
       focus: string,
+      audience: strings,
     },
     ["query"],
   ],
@@ -39,7 +40,10 @@ const definitions: Record<string, [object, string[]]> = {
     },
     ["scope", "body"],
   ],
-  brief: [{ scope: strings, topic: string, tokens: integer }, []],
+  brief: [
+    { scope: strings, topic: string, tokens: integer, audience: strings },
+    [],
+  ],
   get_memory: [{ id: integer }, ["id"]],
   report_use: [
     {

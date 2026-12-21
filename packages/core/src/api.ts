@@ -635,6 +635,17 @@ function admin(d: SpiegelDeps): AdminApi {
     },
   };
 }
+/** A host that shares one token among its users passes the user's keys, so source visibility follows that user. */
+function narrowed(p: Principal, audience?: string[]): Principal {
+  if (audience === undefined) return p;
+  check(
+    Array.isArray(audience) && audience.every((k) => typeof k === "string"),
+  );
+  return {
+    ...p,
+    scopeKeys: (p.scopeKeys ?? []).filter((k) => audience.includes(k)),
+  };
+}
 export function createSpiegel(d: SpiegelDeps): Spiegel {
   const s = store(d);
   return {
@@ -648,7 +659,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     tags: s.tags,
     async recall(p, r) {
       try {
-        return await recall(d, p, r);
+        return await recall(d, narrowed(p, r.audience), r);
       } catch (error) {
         if (
           error instanceof Error &&
@@ -669,7 +680,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
         throw error;
       }
     },
-    brief: (p, r) => brief(d, p, r),
+    brief: (p, r) => brief(d, narrowed(p, r.audience), r),
     graph: (p, r) => graph(d, p, r),
     review: (p, r) => review(d, p, r),
     decideEdge: (p, id, a) => decideEdge(d, p, id, a),

@@ -86,6 +86,22 @@ export function tasklogPrivacyPolicy(host: TasklogHost) {
     redact: (s: string, t: PrivacyTerms) => host.redact(s, t),
   };
 }
+/** Passes every principal-taking method through `map` first; jobs and protection calls take no principal. */
+function mapped<T extends object>(
+  o: T,
+  map: (p: TasklogPrincipal) => Promise<TasklogPrincipal>,
+): T {
+  return new Proxy(o, {
+    get(t, k) {
+      const v = Reflect.get(t, k);
+      if (k === "jobs" || k === "protect") return v;
+      if (typeof v === "function")
+        return async (p: TasklogPrincipal, ...rest: unknown[]) =>
+          v.call(t, await map(p), ...rest);
+      return v && typeof v === "object" ? mapped(v, map) : v;
+    },
+  });
+}
 export function createTasklogSdk({
   db,
   host,
@@ -95,12 +111,16 @@ export function createTasklogSdk({
   host: TasklogHost;
   ports?: Omit<SpiegelDeps, "db" | "scope" | "privacy">;
 }) {
-  return createSpiegel({
-    ...ports,
-    db,
-    scope: tasklogScopePolicy(host),
-    privacy: tasklogPrivacyPolicy(host),
-  });
+  // Core decides admin rights and the origin of a write by kind, so a connector reaches it as the agent it is.
+  return mapped(
+    createSpiegel({
+      ...ports,
+      db,
+      scope: tasklogScopePolicy(host),
+      privacy: tasklogPrivacyPolicy(host),
+    }),
+    async (p) => ({ ...p, ...(await claim(p, host)) }),
+  );
 }
 type Options = (
   { binding: SpiegelRpcStub } | { url: string; token: string }
@@ -163,6 +183,7 @@ export function createTasklogRemote(opts: Options): TasklogRemote {
         : call("recall", {
             ...i,
             scope: c.scopeKeys.filter((k) => !i.scope || i.scope.includes(k)),
+            audience: c.scopeKeys,
           });
     },
     async brief(p, i) {
@@ -172,6 +193,7 @@ export function createTasklogRemote(opts: Options): TasklogRemote {
         : call("brief", {
             ...i,
             scope: c.scopeKeys.filter((k) => !i.scope || i.scope.includes(k)),
+            audience: c.scopeKeys,
           });
     },
     async protectSource(c) {

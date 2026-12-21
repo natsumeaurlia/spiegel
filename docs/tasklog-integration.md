@@ -12,6 +12,12 @@
 
 The in-process SDK needs the Spiegel migrations in the host database. The remote modes talk to a deployed Spiegel Worker; the MCP mode requires HTTPS and sends every write as a proposal.
 
+The SDK maps each principal once at its boundary: a principal with a `connector` reaches core as an `agent`, with only the `read` and `write` grants and the keys from `audienceKeys`. Core decides admin rights and the origin of a write by kind, so a member's connector can neither administer Spiegel nor write approved memories.
+
+### Source visibility over MCP
+
+The MCP mode shares one token among all host users, and Spiegel checks source visibility keys against the keys of that token. Every recall and brief therefore sends the user's `audienceKeys` as `audience`; Spiegel narrows the token's keys to them and never adds any. A memory whose source has a visibility key is returned only when that key is in the user's `audienceKeys`, so the host must list the visibility keys a user may read (or accept that such memories stay hidden in this mode). The MCP mode cannot call `protectSource`, `protectPrincipal` or `forgetSource`; `changeSource` and `changePrincipal` stop before the host commits. Use the service binding when the host narrows sources or suspends users.
+
 ## Host interface
 
 ```ts
@@ -44,16 +50,16 @@ interface TasklogHost {
 
 ## Contract tests
 
-`packages/tasklog-plugin/tests/contract.test.ts` runs the shared scope contract against both the SDK and the service binding with Miniflare D1:
+`packages/tasklog-plugin/tests/contract.test.ts` runs the shared scope contract on Miniflare D1, once in process through the SDK and once through the Spiegel Worker's `SpiegelRpc` entrypoint over a service binding. Each mode runs with an owner and with a member principal. The MCP mode is not part of the contract run.
 
-| Check | Property                                                                          |
-| ----- | --------------------------------------------------------------------------------- |
-| C1    | A principal sees memories of its own audiences and of no other.                   |
-| C2    | A memory whose source is restricted is hidden from principals outside the source. |
-| C3    | A memory with several sources needs every source to be visible.                   |
-| C4    | A card disappears when a member memory is revised.                                |
-| C5    | Writes from an agent are proposals and the agent does not see other audiences.    |
-| C6    | A source restriction protects memories even when the host transaction rolls back. |
-| C7    | A restricted link principal receives no memories.                                 |
+| Check | Property                                                                                                                                         |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| C1    | A principal sees memories of its own audiences and of no other.                                                                                  |
+| C2    | A memory whose source is restricted is hidden from principals outside the source.                                                                |
+| C3    | A memory with several sources needs every source to be visible.                                                                                  |
+| C4    | A card disappears when a member memory is revised.                                                                                               |
+| C5    | Writes from an agent, or from a member's connector, are proposals and neither sees internal scopes.                                              |
+| C6    | A source restriction protects memories even when the host transaction rolls back, and a failed protection call stops the host before it commits. |
+| C7    | A restricted link principal receives no memories.                                                                                                |
 
-A second test checks that the user status triggers invalidate external copies. Run them with `bun test packages/tasklog-plugin`.
+Two more tests check that the user status triggers invalidate external copies and that the SDK hands a connector to core as an agent. Run them with `bun test packages/tasklog-plugin`; the test builds the Worker before it starts.

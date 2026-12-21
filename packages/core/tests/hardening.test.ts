@@ -272,3 +272,30 @@ test("exhausted deletes can be retried and token expiry must be a number", async
     ),
   ).rejects.toThrow(/milliseconds/);
 });
+test("an audience narrows the keys a recall uses and never adds to them", async () => {
+  const { api } = await base();
+  const id = (
+    await api.retain(owner, {
+      scope: "space",
+      body: "QuartzPanel manual",
+      canonicalName: "QuartzPanel",
+      source: { ref: "manual", visibilityKey: "secret" },
+    })
+  ).memories[0].id;
+  const found = async (audience?: string[]) =>
+    (await api.recall(owner, { query: "QuartzPanel", audience })).memories.some(
+      (m) => m.id === id,
+    );
+  expect(await found()).toBe(true);
+  expect(await found(["space", "secret"])).toBe(true);
+  expect(await found(["space"])).toBe(false);
+  const member: Principal = { ...owner, kind: "member", scopeKeys: ["space"] };
+  expect(
+    (
+      await api.recall(member, {
+        query: "QuartzPanel",
+        audience: ["space", "secret"],
+      })
+    ).memories,
+  ).toHaveLength(0);
+});

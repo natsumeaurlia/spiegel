@@ -191,6 +191,8 @@ export interface RecallRequest {
   asOf?: TimeInput;
   dedupe?: "source" | "none";
   explain?: boolean;
+  /** Keys of the user a shared token acts for. They narrow the token's keys and never add to them. */
+  audience?: string[];
 }
 
 export interface RecallResult {
@@ -400,6 +402,8 @@ export interface BriefRequest {
   referenceTime?: TimeInput;
   timeZone?: string;
   include?: { skills?: boolean; cards?: boolean; recent?: boolean };
+  /** Same as `RecallRequest.audience`. */
+  audience?: string[];
 }
 export interface BriefResult {
   text: string;

@@ -87,12 +87,15 @@ export async function runScopePolicyContract(
     kind: "agent" as const,
     connector: { projectId: 2, grantId: 3 },
   };
-  const receipt = await client.retain(bot, base);
-  verify(
-    5,
-    receipt.memories[0].status === "proposed" &&
-      !(await recall(bot)).includes(ids[3]),
-  );
+  // A person's connector is held to the same limits as a bot.
+  for (const p of [bot, { ...bot, kind: "member" as const }]) {
+    const receipt = await client.retain(p, base);
+    verify(
+      5,
+      receipt.memories[0].status === "proposed" &&
+        !(await recall(p)).includes(ids[3]),
+    );
+  }
   const doc = await insert({ ...base, source: { ref: "memo" } });
   const change: SourceChange = {
     kind: "restricted",
@@ -112,6 +115,20 @@ export async function runScopePolicyContract(
     failed = true;
   }
   verify(6, started && failed && !(await recall(as([shared]))).includes(doc));
+  // A protection call that fails stops the host before it commits.
+  let committed = false,
+    refused = false;
+  try {
+    await restrict(
+      { ...change, kind: "narrowed" } as unknown as SourceChange,
+      async () => {
+        committed = true;
+      },
+    );
+  } catch {
+    refused = true;
+  }
+  verify(6, refused && !committed);
   verify(7, (await recall({ ...owner, kind: "link" })).length === 0);
   return results;
 }
