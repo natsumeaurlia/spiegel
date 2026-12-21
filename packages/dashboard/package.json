@@ -4,12 +4,15 @@
   "type": "module",
   "license": "MIT",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.tsx"
   },
   "scripts": {
     "build": "vite build"
   },
   "devDependencies": {
     "@natsumeaurlia/spiegel-core": "workspace:*"
+  },
+  "dependencies": {
+    "preact": "^11.3.0"
   }
 }

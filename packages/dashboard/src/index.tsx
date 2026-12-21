@@ -1,0 +1,977 @@
+import { render, type ComponentChildren, type FunctionComponent } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { network } from "./network";
+import type {
+  GraphView,
+  MemoryView,
+  ReviewQueue,
+  SkillView,
+  RecallResult,
+  Settings,
+  Health,
+  RevisionView,
+  AdminApi,
+} from "@natsumeaurlia/spiegel-core";
+type Vertex = GraphView["nodes"][number];
+type Auth = { mode: "setup" | "login" | "recover"; token?: string };
+type Props = { scope: string; reload: () => void };
+const logo = "/spiegel-mirror.svg";
+const fmt = (n?: number | null) =>
+  n == null ? "Open" : new Date(n).toLocaleString();
+const suffix = (scope: string) =>
+  scope ? "?scope=" + encodeURIComponent(scope) : "";
+const list = (s: string, sep: string) =>
+  s
+    .split(sep)
+    .map((t) => t.trim())
+    .filter(Boolean);
+let report: (s: string) => void = console.error;
+const run = (fn: () => Promise<unknown>) => {
+  void fn().catch((e) => report(e instanceof Error ? e.message : String(e)));
+};
+async function api<T>(
+  path: string,
+  body?: unknown,
+  method = body ? "POST" : "GET",
+): Promise<T> {
+  const r = await fetch("/api/" + path, {
+    method,
+    headers: { "Content-Type": "application/json", "X-Spiegel": "1" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!r.ok) {
+    const err = (await r.json()) as { error?: { code: string } };
+    throw Error(err.error?.code ?? "Request failed");
+  }
+  return r.json() as Promise<T>;
+}
+function useLoad<T>(load: () => Promise<T>) {
+  const [data, setData] = useState<T>();
+  useEffect(() => {
+    let live = true;
+    run(async () => {
+      const v = await load();
+      if (live) setData(v);
+    });
+    return () => (live = false);
+  }, []);
+  return data;
+}
+const Json = ({ v }: { v: unknown }) => <pre>{JSON.stringify(v, null, 2)}</pre>;
+const Info = ({ title, v }: { title: string; v: unknown }) => (
+  <details>
+    <summary>{title}</summary>
+    <Json v={v} />
+  </details>
+);
+const Loading = () => <img class="loading" src={logo} alt="Loading" />;
+const Empty = ({ title }: { title: string }) => (
+  <div class="empty">
+    <img alt="" width={64} src={logo} />
+    <h3>{title}</h3>
+  </div>
+);
+const Memory = ({ m }: { m: MemoryView }) => (
+  <>
+    <small>
+      {m.kind} · v{m.version} · {m.status}
+      {m.status === "approved" && m.privacy_state === "held"
+        ? " · held, not searchable"
+        : ""}
+    </small>
+    <h3>{m.title || m.canonical_name || m.scope}</h3>
+    <p class="body">{m.body}</p>
+    <div class="tags">
+      {m.tags.map((t) => (
+        <span>{t}</span>
+      ))}
+    </div>
+  </>
+);
+const Details = ({ m }: { m: MemoryView }) => (
+  <>
+    <Memory m={m} />
+    <dl>
+      {Object.entries({
+        Lifecycle: m.lifecycle,
+        Scope: m.scope,
+        Occurred: fmt(m.occurred_start),
+        Mentioned: fmt(m.mentioned_at),
+        Validity: fmt(m.valid_from) + " to " + fmt(m.valid_until),
+        "Replaced by": m.superseded_by ?? "None",
+      }).map(([k, v]) => (
+        <>
+          <dt>{k}</dt>
+          <dd>{v}</dd>
+        </>
+      ))}
+    </dl>
+    <Info title="Sources and versions" v={m.sources} />
+  </>
+);
+function Form(props: {
+  label: string;
+  submit: (v: Record<string, string>) => Promise<unknown>;
+  children: ComponentChildren;
+}) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        const v = Object.fromEntries(new FormData(e.currentTarget));
+        setBusy(true);
+        run(() =>
+          props
+            .submit(v as Record<string, string>)
+            .finally(() => setBusy(false)),
+        );
+      }}
+    >
+      {props.children}
+      <button class="primary" type="submit" disabled={busy}>
+        {props.label}
+      </button>
+    </form>
+  );
+}
+const Shell = (props: {
+  nav?: ComponentChildren;
+  account?: ComponentChildren;
+  children: ComponentChildren;
+}) => (
+  <>
+    <header>
+      <h1>
+        <img src={logo} alt="" width={38} height={38} />
+        Spiegel
+      </h1>
+      <nav aria-label="Workspace">{props.nav}</nav>
+      <div id="account">{props.account}</div>
+    </header>
+    <main>{props.children}</main>
+  </>
+);
+function App() {
+  const [view, setView] = useState<Auth | { scopes: GraphView["scopes"] }>();
+  const [message, setMessage] = useState("");
+  report = (s) => {
+    setMessage(s);
+    setTimeout(() => setMessage(""), 5000);
+  };
+  async function open() {
+    if (!(await api<{ setup: boolean }>("status")).setup)
+      return setView({ mode: "setup" });
+    try {
+      setView({ scopes: (await api<GraphView>("graph?limit=1")).scopes });
+    } catch (e) {
+      const signIn = ["UNAUTHORIZED", "RATE_LIMIT"];
+      if (!(e instanceof Error && signIn.includes(e.message))) throw e;
+      setView({ mode: "login" });
+    }
+  }
+  useEffect(() => run(open), []);
+  return (
+    <>
+      {!view ? (
+        <Shell>
+          <img class="loading" src={logo} alt="Opening workspace" />
+        </Shell>
+      ) : "scopes" in view ? (
+        <Workspace
+          scopes={view.scopes}
+          signOut={() => setView({ mode: "login" })}
+        />
+      ) : (
+        // A new key clears the typed token whenever the form changes purpose.
+        <Login
+          key={view.mode + (view.token ?? "")}
+          {...view}
+          go={setView}
+          open={open}
+        />
+      )}
+      <div id="message" role="alert" hidden={!message}>
+        {message}
+      </div>
+    </>
+  );
+}
+function Login(
+  props: Auth & { go: (a: Auth) => void; open: () => Promise<void> },
+) {
+  const { mode, token, go } = props,
+    ready = mode === "login";
+  return (
+    <Shell>
+      <section class="welcome">
+        <img width={62} src={logo} alt="" />
+        <small>Private workspace</small>
+        <h2>
+          {ready
+            ? "Open Spiegel"
+            : mode === "setup"
+              ? "Set up Spiegel"
+              : "Recover access"}
+        </h2>
+        {token && (
+          <>
+            <p>Save this owner token now. It is shown once.</p>
+            <pre>{token}</pre>
+          </>
+        )}
+        <Form
+          label={ready ? "Sign in" : "Create owner token"}
+          submit={async (v) => {
+            if (ready) {
+              await api("session", { token: v.access });
+              return props.open();
+            }
+            const path = mode === "setup" ? "setup" : "setup/recover";
+            const r = await api<{ token: string }>(path, {
+              setup_token: v.access,
+            });
+            go({ mode: "login", token: r.token });
+          }}
+        >
+          <label>
+            {ready ? "Access token" : "Setup token"}
+            <input name="access" type="password" required autocomplete="off" />
+          </label>
+        </Form>
+        {mode !== "setup" && (
+          <button onClick={() => go({ mode: ready ? "recover" : "login" })}>
+            {ready ? "Recover access" : "Back to sign in"}
+          </button>
+        )}
+      </section>
+    </Shell>
+  );
+}
+const pages: Record<string, [string, FunctionComponent<Props>]> = {
+  Mirror: ["Knowledge network", Mirror],
+  Recall: ["Live recall", Recall],
+  Review: ["Review queue", Review],
+  Dreaming: ["Nightly dreaming", Dreaming],
+  Skills: ["Skills library", Skills],
+  Health: ["Health & activity", Activity],
+  Settings: ["Connections & privacy", Preferences],
+};
+function Workspace(props: {
+  scopes: GraphView["scopes"];
+  signOut: () => void;
+}) {
+  const [page, setPage] = useState("Mirror"),
+    [scope, setScope] = useState(""),
+    [ticket, setTicket] = useState(0);
+  // Every visit or change loads the page afresh, as a new component.
+  const reload = () => setTicket((t) => t + 1);
+  const [head, View] = pages[page];
+  return (
+    <Shell
+      nav={Object.keys(pages).map((p) => (
+        <button
+          aria-current={p === page ? "page" : "false"}
+          onClick={() => {
+            setPage(p);
+            reload();
+          }}
+        >
+          {p}
+        </button>
+      ))}
+      account={
+        <button
+          title="End this session"
+          onClick={() =>
+            run(async () => {
+              await api("session", undefined, "DELETE");
+              props.signOut();
+            })
+          }
+        >
+          Sign out
+        </button>
+      }
+    >
+      <div class="bar">
+        <div>
+          <small>{page === "Mirror" ? "Memory explorer" : page}</small>
+          <h2>{head}</h2>
+        </div>
+        {page !== "Settings" && page !== "Health" && (
+          <label class="scope">
+            Scope{" "}
+            <select
+              value={scope}
+              onChange={(e) => {
+                setScope(e.currentTarget.value);
+                reload();
+              }}
+            >
+              <option value="">All scopes</option>
+              {props.scopes.map((s) => (
+                <option value={s.key}>{s.label}</option>
+              ))}
+            </select>
+          </label>
+        )}
+      </div>
+      <section id="content">
+        <View key={ticket} scope={scope} reload={reload} />
+      </section>
+    </Shell>
+  );
+}
+function Mirror({ scope }: Props) {
+  const graph = useLoad(() =>
+    api<GraphView>("graph" + suffix(scope) + (scope ? "&" : "?") + "limit=400"),
+  );
+  const ref = useRef<HTMLCanvasElement>(null),
+    [view, setView] = useState<ReturnType<typeof network>>(),
+    [chosen, choose] = useState<Vertex>(),
+    [shown, setShown] = useState<Record<string, boolean>>({}),
+    [timeline, setTimeline] = useState(false);
+  useEffect(() => {
+    if (!graph?.nodes.length) return;
+    const v = network(ref.current!, graph, choose);
+    setView(v);
+    return () => v.destroy();
+  }, [graph]);
+  if (!graph) return <Loading />;
+  const { nodes, edges } = graph,
+    select = (i: number) => view?.select(i);
+  return (
+    <>
+      <div class="workspace">
+        <article class="map">
+          <div class="row controls">
+            <select
+              aria-label="Layout"
+              onChange={(e) => {
+                view?.layout(e.currentTarget.value);
+                setTimeline(e.currentTarget.value === "Timeline");
+              }}
+            >
+              <option>Constellation</option>
+              <option>Clusters</option>
+              <option>Timeline</option>
+            </select>
+            <select
+              hidden={!timeline}
+              aria-label="Date axis"
+              onChange={(e) => view?.axis(e.currentTarget.value)}
+            >
+              <option value="mentioned_at">Mentioned</option>
+              <option value="occurred_start">Occurred</option>
+            </select>
+            <div class="spacer" />
+            <button aria-label="Zoom out" onClick={() => view?.zoom(1 / 1.2)}>
+              −
+            </button>
+            <button aria-label="Zoom in" onClick={() => view?.zoom(1.2)}>
+              +
+            </button>
+            <button onClick={() => view?.reset()}>Reset</button>
+          </div>
+          {nodes.length ? (
+            <canvas
+              ref={ref}
+              tabIndex={0}
+              aria-label="Knowledge network"
+              aria-describedby="guide"
+            />
+          ) : (
+            <>
+              <Empty title="No memories yet" />
+              <p>Use the CLI or the API to retain your first memory.</p>
+            </>
+          )}
+          <div class="footer">
+            <strong>
+              {nodes.length} nodes · {edges.length} edges
+              {graph.truncated ? " · Limited view" : ""}
+            </strong>
+            <div class="row filters">
+              {[...new Set(edges.map((e) => e.relation))].map((r) => (
+                <button
+                  aria-pressed={shown[r] ?? true}
+                  onClick={() => {
+                    const on = view?.toggle(r);
+                    if (on !== undefined) setShown((s) => ({ ...s, [r]: on }));
+                  }}
+                >
+                  {r}
+                </button>
+              ))}
+            </div>
+          </div>
+        </article>
+        <aside>
+          <small>Inspector</small>
+          <div id="inspect" aria-live="polite">
+            {chosen ? (
+              <Picked
+                key={chosen.id}
+                v={chosen}
+                graph={graph}
+                select={select}
+              />
+            ) : (
+              <>
+                <h3>Explore memories</h3>
+                <p>
+                  Select a node to trace its sources, changes and connections.
+                </p>
+                <div class="legend">
+                  {[...new Set(nodes.map((n) => n.type))].map((t) => (
+                    <span class={t}>
+                      {t} · {nodes.filter((n) => n.type === t).length}
+                    </span>
+                  ))}
+                </div>
+                <div class="list">
+                  {nodes.map((n, i) => (
+                    <button onClick={() => select(i)}>{n.label}</button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        </aside>
+      </div>
+      <p id="guide">
+        Drag or use arrows to rotate. Shift-drag to pan. Zoom with the wheel,
+        pinch or + / −. Select with [ and ]. Reset with 0 and clear with Esc.
+      </p>
+    </>
+  );
+}
+function Picked(props: {
+  v: Vertex;
+  graph: GraphView;
+  select: (i: number) => void;
+}) {
+  const { v, graph } = props,
+    path = "memories/" + v.id.slice(1);
+  const memory = useLoad(async () =>
+    v.type === "memory"
+      ? Promise.all([
+          api<MemoryView>(path),
+          api<RevisionView[]>(path + "/revisions"),
+        ])
+      : undefined,
+  );
+  return (
+    <>
+      <div id="selected">
+        {memory ? (
+          <>
+            <Details m={memory[0]} />
+            <Info title="Revision history" v={memory[1]} />
+          </>
+        ) : (
+          <>
+            <h3>{v.label}</h3>
+            <p>
+              {v.type} · {v.uses} uses
+            </p>
+          </>
+        )}
+      </div>
+      <div class="list">
+        {graph.edges
+          .filter((e) => e.source === v.id || e.target === v.id)
+          .map((e) => {
+            const other = e.source === v.id ? e.target : e.source,
+              i = graph.nodes.findIndex((n) => n.id === other);
+            return (
+              <button onClick={() => props.select(i)}>
+                {e.relation} · {graph.nodes[i]?.label}
+              </button>
+            );
+          })}
+      </div>
+    </>
+  );
+}
+function Recall({ scope }: Props) {
+  const [result, setResult] = useState<RecallResult>();
+  return (
+    <>
+      <article>
+        <Form
+          label="Run recall"
+          submit={async (v) => {
+            const tags = (k: string) => list(v[k], ",");
+            const filter = {
+              all: tags("all"),
+              none: tags("none"),
+              any: v.any ? [tags("any")] : [],
+              narrow_any: v.narrow_any
+                ? [{ tags: tags("narrow_any"), resolve: "fuzzy" }]
+                : [],
+            };
+            setResult(
+              await api<RecallResult>("recall", {
+                query: v.query,
+                referenceTime: v.ref ? new Date(v.ref).getTime() : undefined,
+                timeZone: v.tz,
+                scope: scope ? [scope] : undefined,
+                filter,
+                focus: v.focus,
+                rerank: v.rerank || undefined,
+                explain: true,
+              }),
+            );
+          }}
+        >
+          <label>
+            Question
+            <input name="query" required maxLength={1024} autofocus />
+          </label>
+          <div class="row">
+            <label>
+              Reference time
+              <input type="datetime-local" name="ref" />
+            </label>
+            <label>
+              Time zone
+              <input
+                name="tz"
+                defaultValue={Intl.DateTimeFormat().resolvedOptions().timeZone}
+              />
+            </label>
+            <label>
+              Focus
+              <select name="focus">
+                <option>open</option>
+                <option>named</option>
+              </select>
+            </label>
+            <label>
+              Rerank
+              <select name="rerank">
+                <option value="">saved setting</option>
+                <option>auto</option>
+                <option>off</option>
+                <option>on</option>
+              </select>
+            </label>
+          </div>
+          <details>
+            <summary>Tag filters</summary>
+            <div class="row">
+              {["all", "any", "none", "narrow_any"].map((k) => (
+                <label>
+                  {k}
+                  <input name={k} placeholder="key:value, …" />
+                </label>
+              ))}
+            </div>
+          </details>
+        </Form>
+      </article>
+      <div id="response" aria-live="polite">
+        {result && <Answer r={result} />}
+      </div>
+    </>
+  );
+}
+function Answer({ r }: { r: RecallResult }) {
+  const x = r.explain!;
+  return (
+    <>
+      <article>
+        <small>
+          {r.strategy} · {x.d1_round_trips} D1 round trips
+        </small>
+        <h3>
+          {r.abstained
+            ? "Abstained · " + r.abstained
+            : r.memories.length + " matches · " + r.match_confidence}
+        </h3>
+        <Info title="Gate evidence" v={x.gate} />
+        <Info title="Terms, tags and time" v={{ ...x.query, ...x.tags }} />
+        <Info title="Graph paths" v={x.graph} />
+        <Info
+          title="Timing and fallbacks"
+          v={{ timings: x.timings, degraded: r.degraded }}
+        />
+        <Info title="Candidate scores" v={x.results} />
+      </article>
+      {[...r.memories, ...r.open_questions].map((m) => {
+        const y = x.results.find((z) => z.id === m.id);
+        return (
+          <article>
+            <Memory m={m} />
+            <strong>
+              {y?.rule} · {m.evidence} · {m.score.toFixed(4)}
+            </strong>
+            <div class="row">
+              {y?.legs.map((l) => (
+                <span>
+                  {l.leg} #{l.rank} · {l.norm.toFixed(3)}
+                </span>
+              ))}
+            </div>
+            <Info title="Fusion, reranking and excerpts" v={y} />
+          </article>
+        );
+      })}
+    </>
+  );
+}
+function Review({ scope, reload }: Props) {
+  const queue = useLoad(() => api<ReviewQueue>("review" + suffix(scope)));
+  if (!queue) return <Loading />;
+  if (!queue.items.length) return <Empty title="No pending reviews" />;
+  return (
+    <>
+      {queue.items.map((r) => (
+        <Item r={r} reload={reload} />
+      ))}
+    </>
+  );
+}
+const checks: Record<string, string> = {
+  privacy_hold: "I checked the personal data in this memory",
+  injection: "I checked the instructions in this memory",
+};
+function Item({
+  r,
+  reload,
+}: {
+  r: ReviewQueue["items"][number];
+  reload: () => void;
+}) {
+  // Read at click time, so a tick just before approving is never lost.
+  const ticked = useRef<Record<string, boolean>>({}).current;
+  const act = (action: string) =>
+    run(async () => {
+      if (r.type === "memory") {
+        // Each warning is confirmed on its own; approval sends only the ticked boxes.
+        const ok = (k: string) => action === "approve" && !!ticked[k];
+        await api(
+          "memories/" + r.memory.id,
+          {
+            action,
+            expectedVersion: r.memory.version,
+            confirmInjection: ok("injection"),
+            confirmPrivacy: ok("privacy_hold"),
+          },
+          "PATCH",
+        );
+      } else
+        await api(
+          r.type === "edge"
+            ? "edges/" + r.id + "/decision"
+            : "proposals/" + r.proposal.id + "/decision",
+          { action },
+        );
+      reload();
+    });
+  const actions =
+    r.type === "memory"
+      ? ["approve", "reject", "revoke"]
+      : r.type === "edge"
+        ? ["accept", "reject"]
+        : ["accept", "dismiss"];
+  return (
+    <article>
+      <small>{r.type}</small>
+      {r.type === "memory" ? (
+        <>
+          <h3>{r.reasons.join(" · ")}</h3>
+          <Memory m={r.memory} />
+          {r.reasons.map(
+            (k) =>
+              checks[k] && (
+                <label>
+                  <input
+                    type="checkbox"
+                    onChange={(e) => (ticked[k] = e.currentTarget.checked)}
+                  />{" "}
+                  {checks[k]}
+                </label>
+              ),
+          )}
+        </>
+      ) : r.type === "proposal" ? (
+        <Json v={r.proposal} />
+      ) : (
+        <>
+          <Memory m={r.from} />
+          <strong>{r.relation}</strong>
+          <Memory m={r.to} />
+        </>
+      )}
+      <div class="row">
+        {actions.map((a) => (
+          <button onClick={() => act(a)}>{a}</button>
+        ))}
+      </div>
+    </article>
+  );
+}
+function Dreaming({ scope, reload }: Props) {
+  const data = useLoad(() =>
+    api<{ state: object; cards: MemoryView[] }>("dreaming" + suffix(scope)),
+  );
+  if (!data) return <Loading />;
+  return (
+    <>
+      <article>
+        <button
+          onClick={() =>
+            run(async () => {
+              await api("dream", {});
+              reload();
+            })
+          }
+        >
+          Run now
+        </button>
+        <Info title="Last run and progress" v={data.state} />
+      </article>
+      <h3>Project cards</h3>
+      {data.cards.length ? (
+        data.cards.map((m) => (
+          <article>
+            <Details m={m} />
+          </article>
+        ))
+      ) : (
+        <Empty title="No project cards" />
+      )}
+    </>
+  );
+}
+function Skills({ scope, reload }: Props) {
+  const skills = useLoad(() => api<SkillView[]>("skills" + suffix(scope)));
+  if (!skills) return <Loading />;
+  if (!skills.length) return <Empty title="No skills available" />;
+  return (
+    <>
+      {skills.map((s) => (
+        <Skill s={s} reload={reload} />
+      ))}
+    </>
+  );
+}
+function Skill({ s, reload }: { s: SkillView; reload: () => void }) {
+  const [done, setDone] = useState<string[]>([]);
+  const decide = s.version?.state === "proposed";
+  return (
+    <article>
+      <small>
+        {s.status} · v{s.version?.version}
+      </small>
+      <h3>{s.title}</h3>
+      <p>{s.version?.description}</p>
+      <Info title="Instructions and sources" v={s.version} />
+      <div class="row">
+        {(decide
+          ? ["approve", "reject"]
+          : ["success", "failure", "partial"]
+        ).map((a) => (
+          <button
+            disabled={done.includes(a)}
+            onClick={() =>
+              run(async () => {
+                await api(
+                  "skills/" + s.id + (decide ? "/decision" : "/report"),
+                  {
+                    version: s.version?.version,
+                    [decide ? "action" : "outcome"]: a,
+                  },
+                );
+                setDone((d) => [...d, a]);
+                if (decide) reload();
+              })
+            }
+          >
+            {done.includes(a) ? "Recorded" : a}
+          </button>
+        ))}
+      </div>
+    </article>
+  );
+}
+function Activity() {
+  const data = useLoad(() =>
+    Promise.all([
+      api<Health>("health"),
+      api<Awaited<ReturnType<AdminApi["stats"]>>>("stats"),
+    ]),
+  );
+  if (!data) return <Loading />;
+  const [health, stats] = data;
+  return (
+    <>
+      <small>Last seven days</small>
+      <div class="metrics">
+        {Object.entries(health)
+          .filter(([k]) => k.endsWith("_rate") || k.endsWith("_seconds"))
+          .map(([k, n]) => (
+            <article>
+              {k.replaceAll("_", " ")}
+              <h2>
+                {n == null
+                  ? "No data"
+                  : k.endsWith("_rate")
+                    ? (n * 100).toFixed(1) + "%"
+                    : n.toFixed(1) + "s"}
+              </h2>
+            </article>
+          ))}
+      </div>
+      <article>
+        <h3>Anonymous activity</h3>
+        <p>Counts only. Questions and identities are excluded.</p>
+        <Info title="Daily totals" v={stats.days} />
+        <Info title="Found and retained by leg" v={stats.legs} />
+        <Info title="Most used" v={stats.top} />
+      </article>
+    </>
+  );
+}
+const flags = [
+  "enabled",
+  "ai_enabled",
+  "vector_enabled",
+  "agent_memory_enabled",
+  "blob_enabled",
+  "consent_at",
+] as const;
+const limits = [
+  "daily_calls",
+  "daily_tokens",
+  "search_daily_calls",
+  "search_daily_tokens",
+] as const;
+function Preferences({ reload }: Props) {
+  const data = useLoad(() =>
+    Promise.all([
+      api<{
+        settings: Settings;
+        bindings: Record<string, string>;
+        last_cron: object;
+      }>("settings"),
+      api<{ term: string; kind: string }[]>("settings/terms"),
+    ]),
+  );
+  if (!data) return <Loading />;
+  const [{ settings: s, bindings, last_cron }, terms] = data;
+  const words = (kind: string) =>
+    terms
+      .filter((t) => t.kind === kind)
+      .map((t) => t.term)
+      .join("\n");
+  return (
+    <>
+      <article>
+        <h3>Bindings</h3>
+        <div class="row">
+          {Object.entries(bindings).map(([k, v]) => (
+            <span>
+              {k} · {v}
+            </span>
+          ))}
+        </div>
+        <Info title="Last scheduled runs" v={last_cron} />
+        <p>
+          Enable optional bindings using spiegel deploy --with
+          vectorize,r2,agent-memory.
+        </p>
+      </article>
+      <article>
+        <h3>Data processing</h3>
+        <Form
+          label="Save settings"
+          submit={async (v) => {
+            const patch: Record<string, unknown> = {
+              rerank_mode: v.rerank_mode,
+            };
+            for (const k of flags)
+              patch[k] =
+                k === "consent_at" ? (v[k] ? Date.now() : null) : !!v[k];
+            for (const k of limits) patch[k] = Number(v[k]);
+            await api("settings", patch, "PATCH");
+            reload();
+          }}
+        >
+          <div class="row">
+            {flags.map((k) => (
+              <label>
+                <input type="checkbox" name={k} defaultChecked={!!s[k]} />{" "}
+                {k === "consent_at"
+                  ? "Allow external processing and copies"
+                  : k.replaceAll("_", " ")}
+              </label>
+            ))}
+          </div>
+          <p>Removing consent queues deletion of existing copies.</p>
+          <div class="row">
+            {limits.map((k) => (
+              <label>
+                {k.replaceAll("_", " ")}
+                <input type="number" min="0" name={k} defaultValue={s[k]} />
+              </label>
+            ))}
+            <label>
+              Rerank
+              <select name="rerank_mode">
+                {["auto", "on", "off"].map((k) => (
+                  <option selected={s.rerank_mode === k}>{k}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+        </Form>
+      </article>
+      <article>
+        <h3>Private terms</h3>
+        <Form
+          label="Save terms"
+          submit={async (v) => {
+            await api(
+              "settings/terms",
+              { names: list(v.names, "\n"), private: list(v.private, "\n") },
+              "PUT",
+            );
+            reload();
+          }}
+        >
+          <p>
+            One per line, up to 64 characters. New writes replace them with a
+            placeholder.
+          </p>
+          <div class="row">
+            <label>
+              Member names
+              <textarea name="names" rows={6} defaultValue={words("name")} />
+            </label>
+            <label>
+              Other private words
+              <textarea
+                name="private"
+                rows={6}
+                defaultValue={words("private")}
+              />
+            </label>
+          </div>
+        </Form>
+      </article>
+      <article>
+        <h3>Connect</h3>
+        <pre>{`MCP   ${location.origin}/mcp
+Authorization: Bearer $SPIEGEL_TOKEN
+CLI   SPIEGEL_URL=${location.origin} spiegel health
+Tasklog SDK   createTasklogSdk({ db, host })
+Tasklog RPC   createTasklogRemote({ binding, host })`}</pre>
+      </article>
+    </>
+  );
+}
+render(<App />, document.body);

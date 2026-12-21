@@ -3,7 +3,7 @@ import { join } from "node:path";
 const deny =
   /precision[-_ ]?mem(?:ory)?[-_ ]?bench|locomo(?:[-_]?fixed)?|long[-_]?mem[-_]?eval|recall[-_]eval|funes-memory|swe-chat-(?:zh|pt)|conv-\d{2}\b/i;
 const files = [
-  ...new Bun.Glob("packages/**/*.{ts,js,css,html,sql,json}").scanSync("."),
+  ...new Bun.Glob("packages/**/*.{ts,tsx,js,css,html,sql,json}").scanSync("."),
   ...new Bun.Glob("deploy/**/*.json").scanSync("."),
   "wrangler.jsonc",
 ].filter((f) => !/(?:dist|node_modules)\//.test(f));
