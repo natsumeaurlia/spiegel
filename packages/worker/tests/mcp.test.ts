@@ -8,17 +8,26 @@ const api = {
   retain: echo,
   brief: echo,
   reflect: echo,
+  reportUse: echo,
   skills: { list: echo, get: echo },
   decisions: { auditTrajectory: echo, distill: echo },
+  sessions: {
+    list: echo,
+    search: echo,
+    append: echo,
+    get: async (_: Principal, id: string, opts: object) => ({ id, opts }),
+  },
   get: echo,
 } as unknown as Spiegel;
-function call(name: string, args: Record<string, unknown>) {
-  return mcp(api, p, {
+function call(name: string, args: Record<string, unknown>, who: Principal = p) {
+  return mcp(api, who, {
     jsonrpc: "2.0",
     method: "tools/call",
     params: { name: "spiegel_" + name, arguments: args },
   });
 }
+const text = async (r: Promise<Response>) =>
+  (await (await r).json()).result.content[0].text as string;
 test("MCP omits null options only at the top level and requires IDs", async () => {
   for (const [name, args] of Object.entries({
     recall: { query: "query", focus: null },
@@ -180,8 +189,12 @@ type Schema = {
   enum?: unknown[];
   minimum?: number;
   maximum?: number;
+  pattern?: string;
   items?: Schema;
+  properties?: Record<string, Schema>;
+  required?: string[];
 };
+type Key = string | number;
 /** Whether a value fits the published subset of JSON Schema. */
 function fits(s: Schema, v: unknown): boolean {
   if (s.anyOf) return s.anyOf.some((x) => fits(x, v));
@@ -198,43 +211,193 @@ function fits(s: Schema, v: unknown): boolean {
     case "boolean":
       return typeof v === "boolean";
     case "string":
-      return typeof v === "string";
+      return (
+        typeof v === "string" && (!s.pattern || new RegExp(s.pattern).test(v))
+      );
     case "array":
       return Array.isArray(v) && v.every((x) => fits(s.items!, x));
-    case "object":
-      return !!v && typeof v === "object" && !Array.isArray(v);
+    case "object": {
+      if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+      const o = v as Record<string, unknown>;
+      return (
+        (s.required ?? []).every((k) => k in o) &&
+        Object.entries(s.properties ?? {}).every(
+          ([k, x]) => !(k in o) || fits(x, o[k]),
+        )
+      );
+    }
   }
   return false;
 }
-test("recall and reflect accept exactly what tools/list publishes", async () => {
+/** The smallest value that fits: required fields only, one item per array. */
+function sample(s: Schema): unknown {
+  if (s.anyOf) return sample(s.anyOf[0]);
+  if (s.enum) return s.enum[0];
+  if (s.type === "array") return [sample(s.items!)];
+  if (s.type === "object")
+    return Object.fromEntries(
+      (s.required ?? []).map((k) => [k, sample(s.properties![k])]),
+    );
+  return { integer: s.minimum ?? 1, number: 1, boolean: true }[s.type!] ?? "x";
+}
+/** A sample of s with v placed at the path, taking the branch of a union the path goes through. */
+function place(s: Schema, path: Key[], v: unknown): unknown {
+  if (!path.length) return v;
+  const [k, ...rest] = path;
+  if (s.anyOf)
+    return place(
+      s.anyOf.find(
+        (x) => x.type === (typeof k === "number" ? "array" : "object"),
+      )!,
+      path,
+      v,
+    );
+  if (typeof k === "number") return [place(s.items!, rest, v)];
+  return {
+    ...(sample(s) as object),
+    [k]: place(s.properties![k], rest, v),
+  };
+}
+/** Every property and array item, at any depth and in every branch of a union. */
+function* paths(s: Schema, at: Key[] = []): Generator<[Key[], Schema]> {
+  for (const b of s.anyOf ?? []) yield* paths(b, at);
+  const next: [Key, Schema][] =
+    s.type === "array" ? [[0, s.items!]] : Object.entries(s.properties ?? {});
+  for (const [k, x] of next) {
+    yield [[...at, k], x];
+    yield* paths(x, [...at, k]);
+  }
+}
+test("every tool accepts exactly what tools/list publishes, at every depth", async () => {
   const { result } = await (
     await mcp(api, p, { jsonrpc: "2.0", method: "tools/list" })
   ).json();
-  // Every type the schemas publish, with each bound and the value either side of it.
-  const pool: unknown[] = [true, false, "x", "open", "named", "1", "true"];
-  pool.push(0, 1, 2, 3, 4, 20, 21, 50, 51, 499, 500, 4000, 4001, 32000, 32001);
+  // Every type and enum the schemas publish, with each bound and the value either side of it.
+  const pool: unknown[] = [true, false, "x", "a b", "1", "true", "open"];
+  pool.push("named", "fact", "viewed", "exact", "user", "tool", "scan");
+  pool.push(0, 1, 2, 3, 4, 5, 6, 20, 21, 50, 51, 100, 101, 200, 201);
+  pool.push(499, 500, 4000, 4001, 32000, 32001, 36500, 36501);
   pool.push(-1, 1.5, [], ["a"], [1], {});
-  for (const name of ["spiegel_recall", "spiegel_reflect"]) {
-    const tool = result.tools.find((t: { name: string }) => t.name === name);
-    expect(tool.inputSchema.required).toEqual(["query"]);
-    for (const [key, schema] of Object.entries(
-      tool.inputSchema.properties as Record<string, Schema>,
-    ))
+  const names = result.tools.map((t: { name: string }) => t.name);
+  expect(names).toEqual(
+    expect.arrayContaining([
+      "spiegel_list_sessions",
+      "spiegel_search_sessions",
+      "spiegel_get_session",
+      "spiegel_append_session",
+    ]),
+  );
+  for (const tool of result.tools as { name: string; inputSchema: Schema }[]) {
+    const s = tool.inputSchema;
+    expect(fits(s, sample(s))).toBe(true);
+    for (const [path, leaf] of paths(s)) {
+      const key = String(path.at(-1));
       for (const value of pool) {
-        const ok = await call(name.slice(8), { query: "q", [key]: value }).then(
+        // Timestamps are published as strings and IDs as integers for simple clients;
+        // numbers and digit strings stay accepted.
+        if (
+          (["referenceTime", "after", "before", "createdAt"].includes(key) &&
+            typeof value === "number") ||
+          (leaf.type === "integer" && value === "1")
+        )
+          continue;
+        const args = place(s, path, value) as Record<string, unknown>;
+        const ok = await call(tool.name.slice(8), args).then(
           () => true,
           () => false,
         );
-        // Timestamps are published as strings for simple clients; numbers stay accepted.
-        if (key === "referenceTime" && typeof value === "number") continue;
-        expect([name, key, value, ok]).toEqual([
-          name,
-          key,
+        expect([tool.name, path, value, ok]).toEqual([
+          tool.name,
+          path,
           value,
-          fits(schema, value),
+          fits(s, args),
         ]);
       }
+    }
   }
+});
+test("session tools pass their arguments on and need the matching grant", async () => {
+  expect(
+    await text(
+      call("get_session", {
+        sessionId: "chat.1",
+        afterSeq: 2,
+        limit: null,
+        scope: ["s"],
+      }),
+    ),
+  ).toContain('{"id":"chat.1","opts":{"scope":["s"],"afterSeq":2}}');
+  const searched = await text(
+    call("search_sessions", {
+      query: "deploy",
+      role: "tool",
+      after: 1700000000000,
+      before: "2026-12-01",
+      contextTurns: 0,
+      sessionId: null,
+    }),
+  );
+  expect(searched).toContain('"role":"tool"');
+  expect(searched).toContain('"after":1700000000000');
+  expect(searched).not.toContain("sessionId");
+  const append = {
+    scope: "s",
+    sessionId: "chat.1",
+    turnEnd: true,
+    session: { document: false, chunking: "scan", metadata: { app: "cli" } },
+    messages: [
+      {
+        id: "m1",
+        role: "assistant",
+        toolCalls: [{ name: "read_file", arguments: { path: "a.md" } }],
+      },
+      { id: "m2", role: "tool", content: "output", toolCallId: "c1" },
+    ],
+  };
+  expect(await text(call("append_session", append))).toContain(
+    '"arguments":{"path":"a.md"}',
+  );
+  for (const bad of [
+    { sessionId: "a/b" },
+    { sessionId: "x".repeat(129) },
+    { messages: [{ id: "m1", role: "robot" }] },
+    { messages: [{ role: "user", content: "no id" }] },
+    { session: { chunking: "words" } },
+    { session: { retentionDays: -1 } },
+  ])
+    await expect(call("append_session", { ...append, ...bad })).rejects.toThrow(
+      "INVALID_INPUT",
+    );
+  await expect(call("list_sessions", { limit: 101 })).rejects.toThrow(
+    "INVALID_INPUT",
+  );
+  const reader: Principal = {
+    kind: "agent",
+    ref: "agent",
+    scopeKeys: ["s"],
+    grants: ["read"],
+  };
+  const listed = await mcp(api, reader, {
+    jsonrpc: "2.0",
+    method: "tools/list",
+  });
+  const names = (await listed.json()).result.tools.map(
+    (t: { name: string }) => t.name,
+  );
+  expect(names).toEqual(
+    expect.arrayContaining([
+      "spiegel_list_sessions",
+      "spiegel_search_sessions",
+      "spiegel_get_session",
+    ]),
+  );
+  expect(names).not.toContain("spiegel_append_session");
+  await expect(call("append_session", append, reader)).rejects.toThrow(
+    "FORBIDDEN",
+  );
+  expect(await text(call("list_sessions", { limit: 100 }, reader))).toContain(
+    '"limit":100',
+  );
 });
 test("MCP reflect passes its options on and rejects out-of-range budgets", async () => {
   const res = await call("reflect", {

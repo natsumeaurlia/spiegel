@@ -53,7 +53,37 @@ const kinds = [
   "digest",
 ] as const satisfies readonly MemoryKind[];
 const limit = z.int().min(1).max(50),
-  maxTokens = z.int().min(500).max(32000);
+  maxTokens = z.int().min(500).max(32000),
+  time = z.union([str, z.number()]),
+  sessionId = str.regex(/^[a-zA-Z0-9._:@-]{1,128}$/),
+  roles = z.enum(["user", "assistant", "system", "tool", "developer"]);
+const message = z.looseObject({
+  id: str,
+  role: roles,
+  content: str.optional(),
+  toolCalls: z
+    .array(
+      z.looseObject({
+        id: str.optional(),
+        name: str,
+        arguments: z.union([str, z.looseObject({})]).optional(),
+      }),
+    )
+    .optional(),
+  toolCallId: str.optional(),
+  toolName: str.optional(),
+  toolOutput: str.optional(),
+  createdAt: time.optional(),
+});
+const sessionConfig = z.looseObject({
+  document: z.boolean().optional(),
+  indexToolOutput: z.boolean().optional(),
+  dropSavedTurns: z.boolean().optional(),
+  retentionDays: z.int().min(0).max(36500).optional(),
+  chunking: z.enum(["fixed", "scan"]).optional(),
+  title: str.optional(),
+  metadata: z.looseObject({}).optional(),
+});
 // One schema per tool: tools/list publishes it and tools/call parses with it.
 const tool = <S extends z.ZodType>(
   input: S,
@@ -139,7 +169,7 @@ const tools = {
     z.looseObject({
       scope: strs.optional(),
       topic: str.optional(),
-      tokens: z.int().optional(),
+      tokens: z.int().min(1).optional(),
       audience: strs.optional(),
     }),
     (api, p, a) => api.brief(p, a),
@@ -195,13 +225,80 @@ const tools = {
     (api, p, a) => api.decisions.distill(p, a),
     "write",
   ),
+  list_sessions: tool(
+    z.looseObject({
+      scope: strs.optional(),
+      limit: z.int().min(1).max(100).optional(),
+      cursor: str.optional(),
+    }),
+    (api, p, a) => api.sessions.list(p, a),
+  ),
+  search_sessions: tool(
+    z.looseObject({
+      query: str,
+      scope: strs.optional(),
+      sessionId: sessionId.optional(),
+      role: roles.optional(),
+      after: time.optional(),
+      before: time.optional(),
+      limit: limit.optional(),
+      contextTurns: z.int().min(0).max(5).optional(),
+    }),
+    (api, p, a) => api.sessions.search(p, a),
+  ),
+  get_session: tool(
+    z.looseObject({
+      sessionId,
+      scope: strs.optional(),
+      afterSeq: z.int().min(0).optional(),
+      limit: z.int().min(1).max(200).optional(),
+    }),
+    (api, p, { sessionId, ...a }) => api.sessions.get(p, sessionId, a),
+  ),
+  append_session: tool(
+    z.looseObject({
+      scope: str,
+      sessionId,
+      messages: z.array(message),
+      turnEnd: z.boolean().optional(),
+      session: sessionConfig.optional(),
+    }),
+    (api, p, a) => api.sessions.append(p, a),
+    "write",
+  ),
+};
+const about: Partial<Record<keyof typeof tools, string>> = {
+  recall:
+    "recall in authorized scopes (optional fill adds ungrounded context, frame attaches adjacent chunks)",
+  reflect:
+    "two-step recall in authorized scopes: splits the question into subqueries, merges the evidence and lists missing aspects",
+  audit_trajectory:
+    "audit an agent trajectory against recalled memories for grounding, rule violations and prompt injection",
+  distill:
+    "scan a session transcript and propose durable long-term memories for human review",
+  list_sessions:
+    "list conversation sessions in authorized scopes, most recently active first",
+  search_sessions:
+    "keyword search over session turns in authorized scopes, with session, role and time filters and neighbouring turns",
+  get_session:
+    "read a session's turns in order; afterSeq pages forward from a sequence number",
+  append_session:
+    "append messages to a session; a retried message ID is skipped, and turn ends make a learning session flush into memories",
 };
 const listed = Object.entries(tools).map(([name, t]) => {
   // MCP clients get a plain object schema: no draft marker and no open-object flag.
   const { properties, required = [] } = z.toJSONSchema(t.input, {
     override({ jsonSchema: schema, path }) {
       // Publish the string form of timestamps and visibility keys for simple clients.
-      if (["referenceTime", "visibilityKey"].includes(String(path.at(-1)))) {
+      if (
+        [
+          "referenceTime",
+          "after",
+          "before",
+          "createdAt",
+          "visibilityKey",
+        ].includes(String(path.at(-1)))
+      ) {
         delete schema.anyOf;
         schema.type = "string";
       }
@@ -214,7 +311,6 @@ const listed = Object.entries(tools).map(([name, t]) => {
       if (schema.type === "integer") {
         if (schema.minimum === Number.MIN_SAFE_INTEGER) delete schema.minimum;
         if (schema.maximum === Number.MAX_SAFE_INTEGER) delete schema.maximum;
-        if (path.at(-1) === "tokens") schema.minimum = 1;
       }
     },
   });
@@ -223,15 +319,8 @@ const listed = Object.entries(tools).map(([name, t]) => {
     tool: {
       name: "spiegel_" + name,
       description:
-        name === "recall"
-          ? "recall in authorized scopes (optional fill adds ungrounded context, frame attaches adjacent chunks)"
-          : name === "reflect"
-            ? "two-step recall in authorized scopes: splits the question into subqueries, merges the evidence and lists missing aspects"
-            : name === "audit_trajectory"
-              ? "audit an agent trajectory against recalled memories for grounding, rule violations and prompt injection"
-              : name === "distill"
-                ? "scan a session transcript and propose durable long-term memories for human review"
-                : name.replaceAll("_", " ") + " in authorized scopes",
+        about[name as keyof typeof tools] ??
+        name.replaceAll("_", " ") + " in authorized scopes",
       inputSchema: { type: "object", properties, required },
     },
   };

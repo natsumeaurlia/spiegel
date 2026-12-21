@@ -23,6 +23,8 @@ import {
   type SourceChange,
   type MemoryKind,
   type MemoryStatus,
+  type MediaAttachmentInput,
+  type MediaMimeType,
   type Principal,
   type Spiegel,
 } from "@natsumeaurlia/spiegel-core";
@@ -64,6 +66,7 @@ type App = {
     body: any;
     p: P;
     id: number;
+    sid: string;
   };
 };
 type C = Context<App>;
@@ -87,6 +90,7 @@ const cookie = {
   sameSite: "Strict",
 } as const;
 const id = z.coerce.number().pipe(z.int().positive());
+const sid = z.string().regex(/^[a-zA-Z0-9._:@-]{1,128}$/);
 const term = z.string().max(64).trim().min(1);
 // Same limits as the privacy policy reads: 4096 terms of up to 64 characters.
 const terms = z
@@ -152,6 +156,11 @@ function base64(bytes: Uint8Array) {
     s += String.fromCharCode(...bytes.subarray(i, i + 32768));
   return btoa(s);
 }
+/** The one place a form part becomes an attachment, so raw bytes can replace the base64 copy here once core accepts them. */
+const fileToAttachment = async (f: File): Promise<MediaAttachmentInput> => ({
+  dataBase64: base64(new Uint8Array(await f.arrayBuffer())),
+  mimeType: f.type as MediaMimeType,
+});
 const rasters = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 /** A form carries a `payload` JSON field and up to four `image` or `file` parts, each a raster of at most 5 MB. */
 async function upload(c: C) {
@@ -177,12 +186,7 @@ async function upload(c: C) {
   );
   const body = payload ? parse(payload) : {};
   check(body.media === undefined || Array.isArray(body.media));
-  const media = await Promise.all(
-    (files as File[]).map(async (f) => ({
-      dataBase64: base64(new Uint8Array(await f.arrayBuffer())),
-      mimeType: f.type,
-    })),
-  );
+  const media = await Promise.all((files as File[]).map(fileToAttachment));
   return { ...body, media: [...(body.media ?? []), ...media] };
 }
 const bodied = (c: C) =>
@@ -343,6 +347,11 @@ for (const path of [
     c.set("id", id.parse(c.req.param("id")));
     await next();
   });
+for (const path of ["/api/sessions/:sessionId", "/api/sessions/:sessionId/*"])
+  app.use(path, async (c, next) => {
+    c.set("sid", sid.parse(c.req.param("sessionId")));
+    await next();
+  });
 app.use(async (c, next) => {
   const reads =
     c.req.method === "GET" ||
@@ -353,6 +362,7 @@ app.use(async (c, next) => {
       "/api/usage",
       "/api/decide",
       "/api/audit-trajectory",
+      "/api/sessions/search",
     ].includes(c.req.path);
   check(can(c.var.p, reads ? "read" : "write"), "FORBIDDEN");
   // HEAD is routed like GET, so it would run GET handlers with their audit writes.
@@ -414,6 +424,43 @@ app.post(
 app.post(
   "/api/distill",
   json((api, p, b) => api.decisions.distill(p, b)),
+);
+app.get(
+  "/api/sessions",
+  json((api, p, _, c) => api.sessions.list(p, page(c))),
+);
+// Before the :sessionId routes, so "search" is never read as a session ID.
+app.post(
+  "/api/sessions/search",
+  json((api, p, b) => api.sessions.search(p, b)),
+);
+app.post(
+  "/api/sessions/:sessionId/append",
+  json((api, p, b, c) =>
+    api.sessions.append(p, { ...b, sessionId: c.var.sid }),
+  ),
+);
+app.get(
+  "/api/sessions/:sessionId",
+  json(async (api, p, _, c) => {
+    const s = await api.sessions.get(p, c.var.sid, {
+      scope: c.req.queries("scope"),
+      afterSeq: number(c.req.query("afterSeq")),
+      limit: number(c.req.query("limit")),
+    });
+    check(s, "NOT_FOUND");
+    return s;
+  }),
+);
+app.post(
+  "/api/sessions/:sessionId/flush",
+  json((api, p, b, c) => api.sessions.flush(p, c.var.sid, b)),
+);
+app.delete(
+  "/api/sessions/:sessionId",
+  json((api, p, _, c) =>
+    api.sessions.remove(p, c.var.sid, { scope: c.req.queries("scope") }),
+  ),
 );
 app.get(
   "/api/memories",
