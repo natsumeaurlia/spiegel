@@ -7,7 +7,9 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@natsumeaurlia/spiegel-core": "workspace:*"
+    "@natsumeaurlia/spiegel-core": "workspace:*",
+    "hono": "^5.0.3",
+    "zod": "^4.6.7"
   },
   "scripts": {
     "build": "bun build src/index.ts --outdir dist --target browser --external \"cloudflare:*\""

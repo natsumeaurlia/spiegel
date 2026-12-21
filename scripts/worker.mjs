@@ -75,7 +75,16 @@ if (serve) {
     assert.equal((await request("/api/health")).status, 401);
     const login = await request("/api/session", { token });
     const header = login.headers.get("set-cookie");
-    assert.match(header, /HttpOnly; Secure; SameSite=Strict/);
+    // The serializer picks the order, so compare the sorted set.
+    const attributes = (h, age) =>
+      assert.deepEqual(h.split("; ").slice(1).sort(), [
+        "HttpOnly",
+        "Max-Age=" + age,
+        "Path=/",
+        "SameSite=Strict",
+        "Secure",
+      ]);
+    attributes(header, 43200);
     const Cookie = header.split(";")[0];
     assert.notEqual(Cookie, "spiegel=" + token);
     assert.equal(
@@ -177,7 +186,8 @@ if (serve) {
       );
     const stale = await signOut({ Origin: url, "X-Spiegel": "1" });
     assert.equal(stale.status, 401);
-    assert.match(stale.headers.get("set-cookie"), /^spiegel=; .*Max-Age=0$/);
+    assert.match(stale.headers.get("set-cookie"), /^spiegel=;/);
+    attributes(stale.headers.get("set-cookie"), 0);
     const forged = await signOut({});
     assert.equal(forged.status, 403);
     assert.equal(forged.headers.get("set-cookie"), null);

@@ -27,3 +27,4 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 - When no dense hit stands out, the top dense hits also seed the graph walk.
 - Every chunk of a source stays a candidate before reranking; the per-source cap (`select.perSource`) is removed.
 - Automatic reranking also runs when a candidate is admitted only by dense, joint or graph evidence.
+- The worker routes requests with Hono and validates REST and MCP input with Zod. `HEAD /api/status` now answers like `GET`, MCP `tools/list` describes argument types, enums and integer bounds, and `spiegel_recall` accepts only `open` or `named` as `focus`.

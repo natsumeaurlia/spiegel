@@ -1,67 +1,139 @@
+import { z } from "zod";
 import {
   check,
   boundary,
   quote,
   can,
+  type MemoryKind,
   type Principal,
   type Spiegel,
-  type RetainInput,
-  type RecallRequest,
-  type BriefRequest,
 } from "@natsumeaurlia/spiegel-core";
-const string = { type: "string" },
-  integer = { type: "integer" },
-  strings = { type: "array", items: string };
-const definitions: Record<string, [object, string[]]> = {
-  recall: [
-    {
-      query: string,
-      referenceTime: string,
-      timeZone: string,
-      scope: strings,
-      filter: { type: "object" },
-      limit: integer,
-      explain: { type: "boolean" },
-      focus: string,
-      audience: strings,
+export const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
+const str = z.string(),
+  strs = z.array(str),
+  ids = z.coerce.number().int();
+// Loose objects pass undeclared fields on to core, which validates the whole request as before.
+const filter = z.looseObject({
+  all: strs.optional(),
+  any: z.array(strs).optional(),
+  none: strs.optional(),
+  narrow: strs.optional(),
+  narrow_any: z
+    .array(
+      z.looseObject({
+        tags: strs,
+        resolve: z.enum(["exact", "fuzzy"]).optional(),
+      }),
+    )
+    .optional(),
+  fallback: z
+    .looseObject({
+      widen: z.boolean().optional(),
+      minScore: z.number().optional(),
+    })
+    .optional(),
+});
+const kinds = [
+  "rule",
+  "denial",
+  "decision",
+  "exception",
+  "observation",
+  "handoff",
+  "fact",
+  "preference",
+  "card",
+  "digest",
+] as const satisfies readonly MemoryKind[];
+// One schema per tool: tools/list publishes it and tools/call parses with it.
+const tool = <S extends z.ZodType>(
+  input: S,
+  run: (api: Spiegel, p: Principal, a: z.infer<S>) => Promise<unknown>,
+  grant: "read" | "write" = "read",
+) => ({
+  input,
+  grant,
+  call(api: Spiegel, p: Principal, raw: unknown) {
+    const a = input.safeParse(raw);
+    check(a.success);
+    return run(api, p, a.data);
+  },
+});
+const tools = {
+  recall: tool(
+    z.looseObject({
+      query: str,
+      referenceTime: z.union([str, z.number()]).optional(),
+      timeZone: str.optional(),
+      scope: strs.optional(),
+      filter: filter.optional(),
+      limit: z.int().optional(),
+      explain: z.boolean().optional(),
+      focus: z.enum(["open", "named"]).optional(),
+      audience: strs.optional(),
+    }),
+    (api, p, a) => api.recall(p, a),
+  ),
+  retain: tool(
+    z.looseObject({
+      scope: str,
+      body: str,
+      title: str.optional(),
+      kind: z.enum(kinds).optional(),
+      tags: strs.optional(),
+      canonicalName: str.optional(),
+      aliases: strs.optional(),
+      source: z
+        .looseObject({
+          ref: str,
+          seq: z.int().optional(),
+          type: str.optional(),
+          version: str.optional(),
+          visibilityKey: str.nullable().optional(),
+        })
+        .optional(),
+    }),
+    // An MCP client acts for the token holder unattended, so its writes wait for review even with an owner token.
+    (api, p, a) => api.retain(p, { ...a, status: "proposed" }),
+    "write",
+  ),
+  brief: tool(
+    z.looseObject({
+      scope: strs.optional(),
+      topic: str.optional(),
+      tokens: z.int().optional(),
+      audience: strs.optional(),
+    }),
+    (api, p, a) => api.brief(p, a),
+  ),
+  get_memory: tool(z.looseObject({ id: ids }), (api, p, a) => api.get(p, a.id)),
+  report_use: tool(
+    z.looseObject({ ids: z.array(z.int()), event: z.enum(["viewed", "used"]) }),
+    async (api, p, a) => {
+      await api.reportUse(p, a);
+      return { ok: true };
     },
-    ["query"],
-  ],
-  retain: [
-    {
-      scope: string,
-      body: string,
-      title: string,
-      kind: string,
-      tags: strings,
-      canonicalName: string,
-      aliases: strings,
-      source: { type: "object" },
-    },
-    ["scope", "body"],
-  ],
-  brief: [
-    { scope: strings, topic: string, tokens: integer, audience: strings },
-    [],
-  ],
-  get_memory: [{ id: integer }, ["id"]],
-  report_use: [
-    {
-      ids: { type: "array", items: integer },
-      event: { enum: ["viewed", "used"] },
-    },
-    ["ids", "event"],
-  ],
-  list_skills: [{ scope: strings }, []],
-  get_skill: [{ id: integer, version: integer }, ["id"]],
+  ),
+  list_skills: tool(z.looseObject({ scope: strs.optional() }), (api, p, a) =>
+    api.skills.list(p, a),
+  ),
+  get_skill: tool(
+    z.looseObject({ id: ids, version: ids.optional() }),
+    (api, p, a) => api.skills.get(p, a.id, a.version || undefined),
+  ),
 };
-const tools = Object.entries(definitions).map(
-  ([name, [properties, required]]) => ({
-    name: "spiegel_" + name,
-    description: name.replaceAll("_", " ") + " in authorized scopes",
-    inputSchema: { type: "object", properties, required },
-  }),
-);
+const listed = Object.entries(tools).map(([name, t]) => {
+  // MCP clients get a plain object schema: no draft marker and no open-object flag.
+  const { properties, required = [] } = z.toJSONSchema(t.input);
+  return {
+    grant: t.grant,
+    tool: {
+      name: "spiegel_" + name,
+      description: name.replaceAll("_", " ") + " in authorized scopes",
+      inputSchema: { type: "object", properties, required },
+    },
+  };
+});
 export async function mcp(
   api: Spiegel,
   p: Principal,
@@ -85,7 +157,6 @@ export async function mcp(
   if (b.method.startsWith("notifications/"))
     return new Response(null, { status: 202 });
   if (b.method === "initialize") {
-    const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
     const v = b.params?.protocolVersion ?? "";
     return ok({
       protocolVersion: versions.includes(v) ? v : versions[0],
@@ -96,52 +167,16 @@ export async function mcp(
   if (b.method === "ping") return ok({});
   if (b.method === "tools/list")
     return ok({
-      tools: tools.filter((t) =>
-        can(p, t.name === "spiegel_retain" ? "write" : "read"),
-      ),
+      tools: listed.filter((t) => can(p, t.grant)).map((t) => t.tool),
     });
   if (b.method !== "tools/call") return error(-32601, "Method not found");
-  const name = b.params?.name,
-    args = b.params?.arguments ?? {};
-  check(can(p, name === "spiegel_retain" ? "write" : "read"), "FORBIDDEN");
-  let value;
-  switch (name) {
-    case "spiegel_recall":
-      value = await api.recall(p, args as unknown as RecallRequest);
-      break;
-    case "spiegel_retain":
-      // An MCP client acts for the token holder unattended, so its writes wait for review even with an owner token.
-      value = await api.retain(p, {
-        ...(args as unknown as RetainInput),
-        status: "proposed",
-      });
-      break;
-    case "spiegel_brief":
-      value = await api.brief(p, args as BriefRequest);
-      break;
-    case "spiegel_get_memory":
-      value = await api.get(p, Number(args.id));
-      break;
-    case "spiegel_report_use":
-      await api.reportUse(
-        p,
-        args as { ids: number[]; event: "viewed" | "used" },
-      );
-      value = { ok: true };
-      break;
-    case "spiegel_list_skills":
-      value = await api.skills.list(p, args);
-      break;
-    case "spiegel_get_skill":
-      value = await api.skills.get(
-        p,
-        Number(args.id),
-        args.version ? Number(args.version) : undefined,
-      );
-      break;
-    default:
-      return error(-32602, "Unknown tool");
-  }
+  const key = b.params?.name?.match(/^spiegel_(\w+)$/)?.[1] ?? "";
+  const t = Object.hasOwn(tools, key)
+    ? tools[key as keyof typeof tools]
+    : undefined;
+  check(can(p, t?.grant ?? "read"), "FORBIDDEN");
+  if (!t) return error(-32602, "Unknown tool");
+  const value = await t.call(api, p, b.params?.arguments ?? {});
   return ok({
     content: [
       { type: "text", text: boundary + "\n" + quote(JSON.stringify(value)) },

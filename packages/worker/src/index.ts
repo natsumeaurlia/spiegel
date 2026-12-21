@@ -1,4 +1,9 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
+import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import type { ContentfulStatusCode } from "hono/utils/http-status";
+import { z } from "zod";
 import {
   sql,
   stmt,
@@ -17,9 +22,8 @@ import {
   type SourceChange,
   type MemoryKind,
   type MemoryStatus,
-  type ListRequest,
   type Principal,
-  type Settings,
+  type Spiegel,
 } from "@natsumeaurlia/spiegel-core";
 import { service, type Env } from "./ports";
 import {
@@ -33,24 +37,36 @@ import {
   pruneSessions,
   audit,
 } from "./auth";
-import { mcp } from "./mcp";
-const versions = new WeakMap<Env["DB"], Promise<void>>();
+import { mcp, versions } from "./mcp";
+const schemas = new WeakMap<Env["DB"], Promise<void>>();
 async function open(e: Env) {
   const ctx = service(e);
-  let init = versions.get(e.DB);
+  let init = schemas.get(e.DB);
   if (!init) {
     init = ensureSchema(ctx.db);
-    versions.set(e.DB, init);
+    schemas.set(e.DB, init);
   }
   try {
     await init;
   } catch (error) {
-    versions.delete(e.DB);
+    schemas.delete(e.DB);
     throw error;
   }
   return ctx;
 }
-const codes: Record<string, number> = {
+type P = Principal & { tokenId: number };
+type App = {
+  Bindings: Env;
+  Variables: Omit<Awaited<ReturnType<typeof open>>, "deps"> & {
+    ip: string;
+    // Parsed JSON; core validates each request type.
+    body: any;
+    p: P;
+    id: number;
+  };
+};
+type C = Context<App>;
+const codes: Record<string, ContentfulStatusCode> = {
   UNAUTHORIZED: 401,
   FORBIDDEN: 403,
   NOT_FOUND: 404,
@@ -63,23 +79,35 @@ const codes: Record<string, number> = {
   TOO_LARGE: 413,
   UNSUPPORTED: 415,
 };
-const json = (
-  value: unknown,
-  headers: Record<string, string> = {},
-  status = 200,
-) =>
-  Response.json(value, {
-    status,
-    headers: { "Cache-Control": "no-store", ...headers },
-  });
-function failure(err: unknown, headers?: Record<string, string>) {
-  const reason = err instanceof Error ? err.message : "";
-  const code = Object.hasOwn(codes, reason) ? reason : "INTERNAL_ERROR";
-  return json({ error: { code, message: code } }, headers, codes[code] ?? 500);
-}
-const cookie = (value: string, age: number) => ({
-  "Set-Cookie": `spiegel=${value}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${age}`,
-});
+const cookie = {
+  path: "/",
+  httpOnly: true,
+  secure: true,
+  sameSite: "Strict",
+} as const;
+const id = z.coerce.number().pipe(z.int().positive());
+const term = z.string().max(64).trim().min(1);
+// Same limits as the privacy policy reads: 4096 terms of up to 64 characters.
+const terms = z
+  .object({
+    names: z.array(term).default([]),
+    private: z.array(term).default([]),
+  })
+  .refine((t) => t.names.length + t.private.length <= 4096);
+// Import checks only what it uses itself: retain() validates the rest of each row.
+const rows = z
+  .array(
+    z
+      .looseObject({
+        scope: z.string(),
+        body: z.string(),
+        internal: z.boolean().optional(),
+      })
+      .refine(
+        (r) => r.internal === undefined || r.internal === internal(r.scope),
+      ),
+  )
+  .max(100);
 function valid(value: unknown, depth = 0) {
   check(depth <= 12);
   if (value && typeof value === "object") {
@@ -91,41 +119,151 @@ function valid(value: unknown, depth = 0) {
     }
   }
 }
-async function input(r: Request) {
-  if (["GET", "HEAD", "DELETE"].includes(r.method) || !r.body) return {};
-  const type = r.headers.get("content-type")?.split(";")[0]?.trim();
-  const lines =
-    new URL(r.url).pathname === "/api/import" &&
-    ["application/x-ndjson", "application/jsonl"].includes(type ?? "");
-  check(type === "application/json" || lines, "UNSUPPORTED");
-  const reader = r.body.getReader(),
-    decoder = new TextDecoder();
-  let size = 0,
-    text = "";
-  for (;;) {
-    const chunk = await reader.read();
-    if (chunk.done) break;
-    size += chunk.value.length;
-    check(size <= 262144, "TOO_LARGE");
-    text += decoder.decode(chunk.value, { stream: true });
-  }
-  let value;
-  try {
-    text += decoder.decode();
-    value = lines
-      ? text
-          .split(/\r?\n/)
-          .filter((s) => s.trim())
-          .map((s) => JSON.parse(s))
-      : JSON.parse(text);
-  } catch {
-    throw Error("INVALID_INPUT");
-  }
-  check(value && typeof value === "object");
-  valid(value);
-  return value;
-}
-const paths = [
+const type = (c: C) =>
+  c.req.header("content-type")?.split(";")[0]?.trim() ?? "";
+const lines = (c: C) =>
+  c.req.path === "/api/import" &&
+  ["application/x-ndjson", "application/jsonl"].includes(type(c));
+const bodied = (c: C) =>
+  !["GET", "HEAD", "DELETE"].includes(c.req.method) && !!c.req.raw.body;
+const bearer = (c: C) =>
+  c.req.header("Authorization")?.match(/^Bearer (\S+)$/i)?.[1];
+const signingIn = (c: C) =>
+  c.req.path === "/api/session" && c.req.method === "POST";
+const verify = (c: C, fallback: unknown) => {
+  const value = bearer(c) ?? fallback;
+  return verifyToken(
+    c.var.db,
+    typeof value === "string" ? value : "",
+    c.var.ip,
+  );
+};
+const admin = (c: C) => check(can(c.var.p, "admin"), "FORBIDDEN");
+const number = (v?: string) => (v === undefined ? undefined : Number(v));
+const page = (c: C) => ({
+  scope: c.req.queries("scope"),
+  cursor: c.req.query("cursor"),
+  limit: number(c.req.query("limit")),
+});
+type Run = (api: Spiegel, p: P, b: any, c: C) => Promise<object | null>;
+const json = (run: Run) => async (c: C) =>
+  c.json(await run(c.var.api, c.var.p, c.var.body, c));
+const done = (run: (...a: Parameters<Run>) => Promise<unknown>) =>
+  json(async (...a) => {
+    await run(...a);
+    return { ok: true };
+  });
+const owner = (run: Run) =>
+  json((...a) => {
+    admin(a[3]);
+    return run(...a);
+  });
+const app = new Hono<App>();
+app.onError((err, c) => {
+  const reason = err instanceof z.ZodError ? "INVALID_INPUT" : err.message;
+  const code = Object.hasOwn(codes, reason) ? reason : "INTERNAL_ERROR";
+  return c.json({ error: { code, message: code } }, codes[code] ?? 500, {
+    "Cache-Control": "no-store",
+  });
+});
+// Only /api/ and /mcp reach the API. Every other path is a dashboard asset.
+app.use(async (c, next) => {
+  const path = c.req.path;
+  if (path !== "/mcp" && !path.startsWith("/api/"))
+    return c.env.ASSETS.fetch(c.req.raw);
+  const origin = c.req.header("Origin");
+  check(!origin || origin === new URL(c.req.url).origin, "FORBIDDEN");
+  if (path === "/mcp" && c.req.method !== "POST")
+    return c.body(null, 405, { Allow: "POST", "Cache-Control": "no-store" });
+  const { db, api } = await open(c.env);
+  c.set("db", db);
+  c.set("api", api);
+  if (bodied(c))
+    check(type(c) === "application/json" || lines(c), "UNSUPPORTED");
+  await next();
+  c.header("Cache-Control", "no-store");
+});
+app.use(
+  bodyLimit({
+    maxSize: 262144,
+    onError: () => {
+      throw Error("TOO_LARGE");
+    },
+  }),
+  async (c, next) => {
+    let body = {};
+    if (bodied(c)) {
+      const text = await c.req.text();
+      try {
+        body = lines(c)
+          ? text
+              .split(/\r?\n/)
+              .filter((s) => s.trim())
+              .map((s) => JSON.parse(s))
+          : JSON.parse(text);
+      } catch {
+        throw Error("INVALID_INPUT");
+      }
+      check(body && typeof body === "object");
+      valid(body);
+    }
+    c.set("body", body);
+    c.set(
+      "ip",
+      await hash("ip:" + (c.req.header("cf-connecting-ip") ?? "local")),
+    );
+    await next();
+  },
+);
+app.get("/api/status", async (c) =>
+  c.json({ setup: await initialized(c.var.db), version: "0.1.0" }),
+);
+for (const path of ["/api/setup", "/api/setup/recover", "/api/recover"])
+  app.post(path, async (c) =>
+    c.json(
+      await setup(
+        c.var.db,
+        c.env.SETUP_TOKEN,
+        c.var.body.setup_token,
+        path !== "/api/setup",
+        c.var.ip,
+      ),
+    ),
+  );
+// A cookie request other than GET must come from the dashboard itself. Signing in sends the pasted token in the body.
+app.use(async (c, next) => {
+  if (!bearer(c) && c.req.method !== "GET" && !signingIn(c))
+    check(
+      c.req.header("Origin") === new URL(c.req.url).origin &&
+        c.req.header("X-Spiegel") === "1",
+      "FORBIDDEN",
+    );
+  await next();
+});
+// The cookie holds its own short-lived token, so signing out revokes it without touching the pasted one. A cookie that no longer verifies is cleared all the same.
+app.delete("/api/session", async (c) => {
+  const sent = deleteCookie(c, "spiegel", cookie);
+  await verify(c, sent);
+  if (sent) await signOut(c.var.db, sent);
+  return c.json({ ok: true });
+});
+app.use(async (c, next) => {
+  const sent = c.req.path === "/mcp" ? "" : getCookie(c, "spiegel");
+  c.set("p", await verify(c, signingIn(c) ? c.var.body.token : sent));
+  await next();
+});
+app.post("/api/session", async (c) => {
+  const value = await signIn(c.var.db, c.var.p.tokenId);
+  setCookie(c, "spiegel", value, { ...cookie, maxAge: 43200 });
+  return c.json({ ok: true });
+});
+app.post("/mcp", (c) => {
+  const version = c.req.header("MCP-Protocol-Version");
+  check(!version || versions.includes(version));
+  return mcp(c.var.api, c.var.p, c.var.body);
+});
+// A resource path checks its id before the grant, so a malformed id is a 400 for every token.
+for (const path of [
   "/api/memories/:id",
   "/api/memories/:id/revisions",
   "/api/edges/:id/decision",
@@ -134,387 +272,342 @@ const paths = [
   "/api/skills/:id/decision",
   "/api/skills/:id/report",
   "/api/tokens/:id",
-].map((pathname) => ({ pathname, pattern: new URLPattern({ pathname }) }));
-async function route(r: Request, e: Env) {
-  const u = new URL(r.url),
-    path = u.pathname,
-    method = r.method,
-    origin = r.headers.get("origin");
-  if (path !== "/mcp" && !path.startsWith("/api/")) return e.ASSETS.fetch(r);
-  if (origin && origin !== u.origin) throw Error("FORBIDDEN");
-  if (path === "/mcp" && method !== "POST")
-    return new Response(null, { status: 405, headers: { Allow: "POST" } });
-  const { db, api } = await open(e),
-    b = await input(r),
-    args = u.searchParams;
-  const ip = await hash("ip:" + (r.headers.get("cf-connecting-ip") ?? "local"));
-  if (path === "/api/status" && method === "GET")
-    return json({ setup: await initialized(db), version: "0.1.0" });
-  if (
-    ["/api/setup", "/api/setup/recover", "/api/recover"].includes(path) &&
-    method === "POST"
-  )
-    return json(
-      await setup(db, e.SETUP_TOKEN, b.setup_token, path !== "/api/setup", ip),
+])
+  app.use(path, async (c, next) => {
+    c.set("id", id.parse(c.req.param("id")));
+    await next();
+  });
+app.use(async (c, next) => {
+  const reads =
+    c.req.method === "GET" ||
+    ["/api/brief", "/api/recall", "/api/usage"].includes(c.req.path);
+  check(can(c.var.p, reads ? "read" : "write"), "FORBIDDEN");
+  // HEAD is routed like GET, so it would run GET handlers with their audit writes.
+  check(c.req.method !== "HEAD", "NOT_FOUND");
+  await next();
+});
+app.post("/api/retain", async (c) => {
+  const result = await c.var.api.retain(c.var.p, c.var.body);
+  // retain() stored the held candidate, so the caller gets its ID to review or forget it.
+  if (result.privacy_state === "held" && !c.var.body.confirmPrivacy)
+    return c.json(
+      {
+        error: { code: "PRIVACY_HOLD", message: "PRIVACY_HOLD" },
+        memory: result,
+      },
+      409,
     );
-  const session = path === "/api/session",
-    bearer = r.headers.get("Authorization")?.match(/^Bearer (\S+)$/i)?.[1];
-  const sent = r.headers.get("Cookie")?.match(/(?:^|;\s*)spiegel=([^;]+)/)?.[1];
-  const value =
-    bearer ??
-    (session && method === "POST" ? b.token : path === "/mcp" ? "" : sent);
-  if (!bearer && method !== "GET" && (!session || method !== "POST"))
-    check(
-      origin === u.origin && r.headers.get("X-Spiegel") === "1",
-      "FORBIDDEN",
-    );
-  const verify = () =>
-    verifyToken(db, typeof value === "string" ? value : "", ip);
-  if (session && method === "DELETE") {
-    // The cookie holds its own short-lived token, so signing out revokes it without touching the pasted one. A cookie that no longer verifies is cleared all the same.
+  return c.json(result);
+});
+app.post(
+  "/api/recall",
+  json((api, p, b) => api.recall(p, b)),
+);
+app.post(
+  "/api/brief",
+  json((api, p, b) => api.brief(p, b)),
+);
+app.get(
+  "/api/memories",
+  json((api, p, _, c) =>
+    api.list(p, {
+      ...page(c),
+      kind: c.req.query("kind") as MemoryKind | undefined,
+      status: c.req.query("status") as MemoryStatus | undefined,
+    }),
+  ),
+);
+app.get(
+  "/api/memories/:id",
+  json(async (api, p, _, c) => {
+    const m = await api.get(p, c.var.id);
+    check(m, "NOT_FOUND");
+    return m;
+  }),
+);
+app.get(
+  "/api/memories/:id/revisions",
+  json((api, p, _, c) => api.revisions(p, c.var.id)),
+);
+app.patch(
+  "/api/memories/:id",
+  json((api, p, b, c) =>
+    b.action
+      ? api.decide(p, c.var.id, b.action, b)
+      : api.revise(p, c.var.id, b),
+  ),
+);
+app.delete(
+  "/api/memories/:id",
+  json((api, p, _, c) => api.forget(p, { id: c.var.id })),
+);
+app.get(
+  "/api/tags",
+  json((api, p, _, c) =>
+    api.tags(p, {
+      key: c.req.query("key"),
+      q: c.req.query("q"),
+      limit: number(c.req.query("limit")),
+    }),
+  ),
+);
+app.get(
+  "/api/graph",
+  json((api, p, _, c) =>
+    api.graph(p, {
+      scope: c.req.queries("scope"),
+      limit: number(c.req.query("limit")),
+      center: Number(c.req.query("center")) || undefined,
+      relations: c.req.queries("relation"),
+    }),
+  ),
+);
+app.get(
+  "/api/review",
+  json((api, p, _, c) => {
+    check(can(p, "write"), "FORBIDDEN");
+    return api.review(p, page(c));
+  }),
+);
+app.post(
+  "/api/edges/:id/decision",
+  done((api, p, b, c) => api.decideEdge(p, c.var.id, b.action)),
+);
+app.post(
+  "/api/proposals/:id/decision",
+  json((api, p, b, c) => api.decideProposal(p, c.var.id, b.action)),
+);
+app.get(
+  "/api/skills",
+  json((api, p, _, c) => api.skills.list(p, { scope: c.req.queries("scope") })),
+);
+app.post(
+  "/api/skills",
+  json((api, p, b) => api.skills.propose(p, b)),
+);
+app.get(
+  "/api/skills/:id",
+  json((api, p, _, c) =>
+    api.skills.get(p, c.var.id, Number(c.req.query("version")) || undefined),
+  ),
+);
+app.post(
+  "/api/skills/:id/decision",
+  json((api, p, b, c) => api.skills.decide(p, c.var.id, b.version, b.action)),
+);
+app.post(
+  "/api/skills/:id/report",
+  done((api, p, b, c) => api.skills.report(p, c.var.id, b.version, b.outcome)),
+);
+app.post(
+  "/api/usage",
+  done((api, p, b) => api.reportUse(p, b)),
+);
+app.get(
+  "/api/stats",
+  json((api, p, _, c) => api.admin.stats(p, Number(c.req.query("days") ?? 7))),
+);
+app.get(
+  "/api/health",
+  json((api, p) => api.admin.health(p)),
+);
+app.get(
+  "/api/dreaming",
+  owner(async (api, p, _, c) => ({
+    state: (
+      await read(
+        c.var.db,
+        stmt(
+          "night.status",
+          sql`SELECT * FROM sp_consolidation_state WHERE id=1 LIMIT 1`,
+        ),
+      )
+    )[0],
+    cards: (await api.list(p, { scope: c.req.queries("scope"), kind: "card" }))
+      .items,
+  })),
+);
+app.post(
+  "/api/dream",
+  owner((api) => api.jobs.nightly()),
+);
+app.get(
+  "/api/settings",
+  json(async (api, p, _, c) => {
+    const summary = await api.admin.overview(p);
+    return {
+      settings: await api.admin.settings(p),
+      ...summary,
+      bindings: {
+        ...summary.bindings,
+        SETUP_TOKEN: c.env.SETUP_TOKEN ? "ok" : "missing",
+        ASSETS: c.env.ASSETS ? "ok" : "missing",
+      },
+    };
+  }),
+);
+app.get(
+  "/api/settings/terms",
+  owner((_a, _p, _b, c) =>
+    read(
+      c.var.db,
+      stmt(
+        "terms.list",
+        sql`SELECT term,kind FROM sp_private_terms ORDER BY kind,term LIMIT 4096`,
+      ),
+    ),
+  ),
+);
+app.put(
+  "/api/settings/terms",
+  owner(async (_, p, b, c) => {
+    const t = terms.parse(b);
+    await c.var.db.batch([
+      stmt("terms.clear", sql`DELETE FROM sp_private_terms`),
+      stmt(
+        "terms.names",
+        sql`INSERT OR IGNORE INTO sp_private_terms(term,kind) SELECT value,'name' FROM json_each(${JSON.stringify(t.names)})`,
+      ),
+      stmt(
+        "terms.private",
+        sql`INSERT OR IGNORE INTO sp_private_terms(term,kind) SELECT value,'private' FROM json_each(${JSON.stringify(t.private)})`,
+      ),
+      audit(p.ref, "settings.terms", ""),
+    ]);
+    return { ok: true };
+  }),
+);
+app.patch(
+  "/api/settings",
+  json((api, p, b) => api.admin.updateSettings(p, b)),
+);
+app.get(
+  "/api/tokens",
+  owner((_a, _p, _b, c) =>
+    read(
+      c.var.db,
+      stmt(
+        "tokens.list",
+        sql`SELECT id,label,scope_keys,grants,expires_at,revoked_at,created_at FROM sp_tokens WHERE label<>'dashboard' ORDER BY id DESC LIMIT 100`,
+      ),
+    ),
+  ),
+);
+app.post(
+  "/api/tokens",
+  owner((_, p, b, c) => issue(c.var.db, p, b)),
+);
+app.delete(
+  "/api/tokens/:id",
+  owner((_, p, _b, c) => revoke(c.var.db, p, c.var.id)),
+);
+app.post(
+  "/api/sync",
+  owner((api, p, b) =>
+    b.what ? api.admin.backfill(p, b.what, b) : api.admin.processNow(p, b),
+  ),
+);
+app.get("/api/export", async (c) => {
+  admin(c);
+  const { api, p, db } = c.var;
+  const list = await api.list(p, { ...page(c), limit: 100 });
+  const sources = await read<{
+    memory_id: number;
+    source_type: string;
+    source_ref: string;
+    source_version: string | null;
+    visibility_key: string | null;
+  }>(
+    db,
+    stmt(
+      "export.sources",
+      sql`SELECT memory_id,source_type,source_ref,source_version,visibility_key FROM sp_memory_sources WHERE memory_id IN (SELECT value FROM json_each(${JSON.stringify(list.items.map((m) => m.id))}))`,
+    ),
+  );
+  // A line can carry one source, and import sets is_internal by the scope name. Memories that
+  // need more (held text, several sources, an internal flag set by a source change) are counted, not widened.
+  const items = list.items.filter(
+    (m) =>
+      m.privacy_state !== "held" &&
+      sources.filter((x) => x.memory_id === m.id).length <= 1 &&
+      m.is_internal === internal(m.scope),
+  );
+  await write(db, audit(p.ref, "export", items.length));
+  return c.body(
+    items
+      .map((m) => {
+        const s = sources.find((x) => x.memory_id === m.id);
+        return (
+          JSON.stringify({
+            scope: m.scope,
+            title: m.title,
+            body: m.body,
+            kind: m.kind,
+            tags: m.tags,
+            aliases: m.aliases,
+            canonicalName: m.canonical_name ?? undefined,
+            occurred: { start: m.occurred_start, end: m.occurred_end },
+            mentionedAt: m.mentioned_at,
+            valid: { from: m.valid_from, until: m.valid_until },
+            lifecycle:
+              m.lifecycle === "superseded" ? "historical" : m.lifecycle,
+            internal: m.is_internal,
+            // The source keeps its visibility key, so an import stays as narrow as the original.
+            source: s && {
+              ref: s.source_ref,
+              seq: m.source_seq ?? undefined,
+              type: s.source_type,
+              version: s.source_version ?? undefined,
+              visibilityKey: s.visibility_key,
+            },
+            idempotencyKey: "export:" + m.id + ":" + m.version,
+          }) + "\n"
+        );
+      })
+      .join(""),
+    200,
+    {
+      "Content-Type": "application/x-ndjson",
+      "X-Next-Cursor": list.next_cursor ?? "",
+      "X-Skipped": String(list.items.length - items.length),
+    },
+  );
+});
+app.post(
+  "/api/import",
+  owner(async (api, p, b, c) => {
+    // All rows are validated before any is saved. A failure part way still writes the saved count to the audit log.
+    const list = rows.parse(b);
+    const results = [];
     try {
-      await verify();
-      if (sent) await signOut(db, sent);
-    } catch (error) {
-      return failure(error, cookie("", 0));
+      for (const { internal: _flag, ...i } of list)
+        results.push(await api.retain(p, i));
+    } finally {
+      await write(c.var.db, audit(p.ref, "import", results.length));
     }
-    return json({ ok: true }, cookie("", 0));
-  }
-  const p = await verify();
-  if (session && method === "POST")
-    return json({ ok: true }, cookie(await signIn(db, p.tokenId), 43200));
-  if (path === "/mcp") {
-    const version = r.headers.get("MCP-Protocol-Version");
-    check(
-      !version || ["2025-11-25", "2025-06-18", "2025-03-26"].includes(version),
-    );
-    return mcp(api, p, b);
-  }
-  const matched = paths.find((x) => x.pattern.test(u.href));
-  const id = Number(matched?.pattern.exec(u.href)?.pathname.groups.id);
-  if (matched) check(Number.isSafeInteger(id) && id > 0);
-  const key = method + " " + (matched?.pathname ?? path);
-  const scope = args.has("scope") ? args.getAll("scope") : undefined;
-  const limit = args.has("limit") ? Number(args.get("limit")) : undefined;
-  const cursor = args.get("cursor") ?? undefined;
-  const admin = () => check(can(p, "admin"), "FORBIDDEN");
-  const grant =
-    method === "GET" ||
-    ["/api/brief", "/api/recall", "/api/usage"].includes(path)
-      ? "read"
-      : "write";
-  check(can(p, grant), "FORBIDDEN");
-  switch (key) {
-    case "POST /api/retain": {
-      const result = await api.retain(p, b);
-      // retain() stored the held candidate, so the caller gets its ID to review or forget it.
-      if (result.privacy_state === "held" && !b.confirmPrivacy)
-        return Response.json(
-          {
-            error: { code: "PRIVACY_HOLD", message: "PRIVACY_HOLD" },
-            memory: result,
-          },
-          { status: 409, headers: { "Cache-Control": "no-store" } },
-        );
-      return json(result);
-    }
-    case "POST /api/recall":
-      return json(await api.recall(p, b));
-    case "POST /api/brief":
-      return json(await api.brief(p, b));
-    case "GET /api/memories": {
-      const req: ListRequest = {
-        scope,
-        limit,
-        cursor,
-        kind: (args.get("kind") ?? undefined) as MemoryKind | undefined,
-        status: (args.get("status") ?? undefined) as MemoryStatus | undefined,
-      };
-      return json(await api.list(p, req));
-    }
-    case "GET /api/memories/:id": {
-      const m = await api.get(p, id);
-      check(m, "NOT_FOUND");
-      return json(m);
-    }
-    case "GET /api/memories/:id/revisions":
-      return json(await api.revisions(p, id));
-    case "PATCH /api/memories/:id":
-      return json(
-        b.action
-          ? await api.decide(p, id, b.action, b)
-          : await api.revise(p, id, b),
-      );
-    case "DELETE /api/memories/:id":
-      return json(await api.forget(p, { id }));
-    case "GET /api/tags":
-      return json(
-        await api.tags(p, {
-          key: args.get("key") ?? undefined,
-          q: args.get("q") ?? undefined,
-          limit,
-        }),
-      );
-    case "GET /api/graph":
-      return json(
-        await api.graph(p, {
-          scope,
-          limit,
-          center: Number(args.get("center")) || undefined,
-          relations: args.has("relation") ? args.getAll("relation") : undefined,
-        }),
-      );
-    case "GET /api/review":
-      check(can(p, "write"), "FORBIDDEN");
-      return json(await api.review(p, { scope, cursor, limit }));
-    case "POST /api/edges/:id/decision":
-      await api.decideEdge(p, id, b.action);
-      return json({ ok: true });
-    case "POST /api/proposals/:id/decision":
-      return json(await api.decideProposal(p, id, b.action));
-    case "GET /api/skills":
-      return json(await api.skills.list(p, { scope }));
-    case "POST /api/skills":
-      return json(await api.skills.propose(p, b));
-    case "GET /api/skills/:id":
-      return json(
-        await api.skills.get(p, id, Number(args.get("version")) || undefined),
-      );
-    case "POST /api/skills/:id/decision":
-      return json(await api.skills.decide(p, id, b.version, b.action));
-    case "POST /api/skills/:id/report":
-      await api.skills.report(p, id, b.version, b.outcome);
-      return json({ ok: true });
-    case "POST /api/usage":
-      await api.reportUse(p, b);
-      return json({ ok: true });
-    case "GET /api/stats":
-      return json(await api.admin.stats(p, Number(args.get("days") ?? 7)));
-    case "GET /api/health":
-      return json(await api.admin.health(p));
-    case "GET /api/dreaming":
-      admin();
-      return json({
-        state: (
-          await read(
-            db,
-            stmt(
-              "night.status",
-              sql`SELECT * FROM sp_consolidation_state WHERE id=1 LIMIT 1`,
-            ),
-          )
-        )[0],
-        cards: (await api.list(p, { scope, kind: "card" })).items,
-      });
-    case "POST /api/dream":
-      admin();
-      return json(await api.jobs.nightly());
-    case "GET /api/settings": {
-      const summary = await api.admin.overview(p);
-      return json({
-        settings: await api.admin.settings(p),
-        ...summary,
-        bindings: {
-          ...summary.bindings,
-          SETUP_TOKEN: e.SETUP_TOKEN ? "ok" : "missing",
-          ASSETS: e.ASSETS ? "ok" : "missing",
-        },
-      });
-    }
-    case "GET /api/settings/terms":
-      admin();
-      return json(
-        await read(
-          db,
-          stmt(
-            "terms.list",
-            sql`SELECT term,kind FROM sp_private_terms ORDER BY kind,term LIMIT 4096`,
-          ),
-        ),
-      );
-    case "PUT /api/settings/terms": {
-      admin();
-      // Same limits as the privacy policy reads: 4096 terms of up to 64 characters.
-      const list = (x: unknown = []) => {
-        check(
-          Array.isArray(x) &&
-            x.every((t) => typeof t === "string" && t.trim() && t.length <= 64),
-        );
-        return JSON.stringify((x as string[]).map((t) => t.trim()));
-      };
-      const names = list(b.names),
-        terms = list(b.private);
-      check((b.names?.length ?? 0) + (b.private?.length ?? 0) <= 4096);
-      await db.batch([
-        stmt("terms.clear", sql`DELETE FROM sp_private_terms`),
-        stmt(
-          "terms.names",
-          sql`INSERT OR IGNORE INTO sp_private_terms(term,kind) SELECT value,'name' FROM json_each(${names})`,
-        ),
-        stmt(
-          "terms.private",
-          sql`INSERT OR IGNORE INTO sp_private_terms(term,kind) SELECT value,'private' FROM json_each(${terms})`,
-        ),
-        audit(p.ref, "settings.terms", ""),
-      ]);
-      return json({ ok: true });
-    }
-    case "PATCH /api/settings":
-      return json(await api.admin.updateSettings(p, b as Partial<Settings>));
-    case "GET /api/tokens":
-      admin();
-      return json(
-        await read(
-          db,
-          stmt(
-            "tokens.list",
-            sql`SELECT id,label,scope_keys,grants,expires_at,revoked_at,created_at FROM sp_tokens WHERE label<>'dashboard' ORDER BY id DESC LIMIT 100`,
-          ),
-        ),
-      );
-    case "POST /api/tokens":
-      admin();
-      return json(await issue(db, p, b));
-    case "DELETE /api/tokens/:id":
-      admin();
-      return json(await revoke(db, p, id));
-    case "POST /api/sync":
-      admin();
-      return json(
-        b.what
-          ? await api.admin.backfill(p, b.what, b)
-          : await api.admin.processNow(p, b),
-      );
-    case "GET /api/export": {
-      admin();
-      const page = await api.list(p, { scope, cursor, limit: 100 });
-      const sources = await read<{
-        memory_id: number;
-        source_type: string;
-        source_ref: string;
-        source_version: string | null;
-        visibility_key: string | null;
-      }>(
-        db,
-        stmt(
-          "export.sources",
-          sql`SELECT memory_id,source_type,source_ref,source_version,visibility_key FROM sp_memory_sources WHERE memory_id IN (SELECT value FROM json_each(${JSON.stringify(page.items.map((m) => m.id))}))`,
-        ),
-      );
-      // A line can carry one source, and import sets is_internal by the scope name. Memories that
-      // need more (held text, several sources, an internal flag set by a source change) are counted, not widened.
-      const items = page.items.filter(
-        (m) =>
-          m.privacy_state !== "held" &&
-          sources.filter((x) => x.memory_id === m.id).length <= 1 &&
-          m.is_internal === internal(m.scope),
-      );
-      await write(db, audit(p.ref, "export", items.length));
-      return new Response(
-        items
-          .map((m) => {
-            const s = sources.find((x) => x.memory_id === m.id);
-            return (
-              JSON.stringify({
-                scope: m.scope,
-                title: m.title,
-                body: m.body,
-                kind: m.kind,
-                tags: m.tags,
-                aliases: m.aliases,
-                canonicalName: m.canonical_name ?? undefined,
-                occurred: { start: m.occurred_start, end: m.occurred_end },
-                mentionedAt: m.mentioned_at,
-                valid: { from: m.valid_from, until: m.valid_until },
-                lifecycle:
-                  m.lifecycle === "superseded" ? "historical" : m.lifecycle,
-                internal: m.is_internal,
-                // The source keeps its visibility key, so an import stays as narrow as the original.
-                source: s && {
-                  ref: s.source_ref,
-                  seq: m.source_seq ?? undefined,
-                  type: s.source_type,
-                  version: s.source_version ?? undefined,
-                  visibilityKey: s.visibility_key,
-                },
-                idempotencyKey: "export:" + m.id + ":" + m.version,
-              }) + "\n"
-            );
-          })
-          .join(""),
-        {
-          headers: {
-            "Content-Type": "application/x-ndjson",
-            "Cache-Control": "no-store",
-            "X-Next-Cursor": page.next_cursor ?? "",
-            "X-Skipped": String(page.items.length - items.length),
-          },
-        },
-      );
-    }
-    case "POST /api/import": {
-      admin();
-      check(Array.isArray(b) && b.length <= 100);
-      // All rows are validated before any is saved. A failure part way still writes the saved count to the audit log.
-      const rows = (b as unknown[]).map((x) => {
-        check(!!x && typeof x === "object" && !Array.isArray(x));
-        const { internal: flag, ...i } = x as RetainInput & {
-          internal?: unknown;
-        };
-        check(
-          typeof i.scope === "string" &&
-            typeof i.body === "string" &&
-            (flag === undefined || flag === internal(i.scope)),
-        );
-        return i;
-      });
-      const results = [];
-      try {
-        for (const i of rows) results.push(await api.retain(p, i));
-      } finally {
-        await write(db, audit(p.ref, "import", results.length));
-      }
-      return json(results);
-    }
-    default:
-      throw Error("NOT_FOUND");
-  }
+    return results;
+  }),
+);
+app.all("*", () => {
+  throw Error("NOT_FOUND");
+});
+async function scheduled(controller: { cron: string }, e: Env) {
+  const { api, db } = await open(e);
+  if (controller.cron === "0 18 * * *") return void (await api.jobs.nightly());
+  const results = await Promise.allSettled([
+    api.jobs.queue(),
+    write(db, pruneSessions()),
+  ]);
+  const errors = results.flatMap((r, i) =>
+    r.status === "rejected"
+      ? [{ task: i === 0 ? "queue" : "pruneSessions", reason: r.reason }]
+      : [],
+  );
+  for (const err of errors)
+    console.error("scheduled task failed:", err.task, err.reason);
+  if (errors.length) throw errors[0].reason;
 }
-export default {
-  async fetch(r: Request, e: Env) {
-    try {
-      const response = await route(r, e);
-      if (new URL(r.url).pathname === "/mcp")
-        response.headers.set("Cache-Control", "no-store");
-      return response;
-    } catch (err) {
-      return failure(err);
-    }
-  },
-  async scheduled(controller: { cron: string }, e: Env) {
-    const { api, db } = await open(e);
-    if (controller.cron === "0 18 * * *") await api.jobs.nightly();
-    else {
-      const results = await Promise.allSettled([
-        api.jobs.queue(),
-        write(db, pruneSessions()),
-      ]);
-      const errors = results.flatMap((r, i) =>
-        r.status === "rejected"
-          ? [
-              {
-                task: i === 0 ? "queue" : "pruneSessions",
-                reason: r.reason,
-              },
-            ]
-          : [],
-      );
-      for (const err of errors)
-        console.error("scheduled task failed:", err.task, err.reason);
-      if (errors.length) throw errors[0].reason;
-    }
-  },
-};
+export default { fetch: app.fetch, scheduled };
 function claim(p: PrincipalClaim): Principal {
   check(
     ["owner", "member", "agent", "link"].includes(p.kind) &&
