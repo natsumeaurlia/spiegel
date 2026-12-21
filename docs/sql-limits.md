@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 584 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 585 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,7 +41,7 @@ queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIM
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
-checked_shapes 584
+checked_shapes 585
 optimize available
 ```
 
@@ -359,7 +359,7 @@ optimize available
 | session.drop                  |      2 |    16 |    15 | write   |
 | session.find                  |      2 |    13 |     4 | visible |
 | session.flush_due             |      1 |    11 |     2 | system  |
-| session.flushed               |      3 |    15 |    16 | write   |
+| session.flushed               |      4 |    15 |    16 | write   |
 | session.index                 |      1 |    10 |     7 | write   |
 | session.issue                 |      1 |     5 |     4 | system  |
 | session.lease_check           |      1 |    21 |    11 | system  |

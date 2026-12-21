@@ -664,6 +664,28 @@ function buildFlushUnits(
 
 const FLUSH_LEASE_MS = 30000;
 
+function sliceFlushBatch(rows: (TurnRow & { force_proposed: number })[]) {
+  const turns: FlushTurn[] = [];
+  let size = 0,
+    used = 0;
+  for (const r of rows) {
+    if (used >= FLUSH_TURNS) break;
+    const text = render(r);
+    if (turns.length && size + text.length > FLUSH_CHARS) break;
+    used++;
+    size += text.length;
+    if (text)
+      turns.push({
+        seq: r.seq,
+        role: r.role,
+        text,
+        createdAt: r.created_at,
+        forceProposed: !!r.force_proposed,
+      });
+  }
+  return { turns, used };
+}
+
 async function flushSession(
   d: SpiegelDeps,
   p: Principal,
@@ -697,7 +719,7 @@ async function flushSession(
     });
     check(
       scopeDecision.allowed &&
-        (!scopeDecision.forceScope || scopeDecision.forceScope === s.scope_key),
+        (scopeDecision.forceScope ?? s.scope_key) === s.scope_key,
       "FORBIDDEN",
     );
   }
@@ -731,6 +753,14 @@ async function flushSession(
       },
     },
   };
+  if (
+    d1Budget !== undefined &&
+    d1Budget < (opts.status === "proposed" ? 4 : 3)
+  ) {
+    if (meta) meta.calls = d1Calls;
+    check(opts.status !== "proposed", "CONFLICT");
+    return result;
+  }
   const lockKey = "session_flush:" + s.id,
     holder = crypto.randomUUID(),
     start = now(d);
@@ -794,27 +824,15 @@ async function flushSession(
       { turn_seq: number; chunk_index: number } | undefined;
     const rows = turnsRes.rows as (TurnRow & { force_proposed: number })[];
     // Held turns and tool results are passed over too, or the session would stay due forever.
-    let upto = rows.length < FLUSH_TURNS ? fresh.last_seq : rows.at(-1)!.seq,
-      size = 0,
-      consumedRows = 0;
-    const turns: FlushTurn[] = [];
-    for (const r of rows) {
-      const text = render(r);
-      if (turns.length && size + text.length > FLUSH_CHARS) {
-        upto = r.seq - 1;
-        break;
-      }
-      consumedRows++;
-      size += text.length;
-      if (text)
-        turns.push({
-          seq: r.seq,
-          role: r.role,
-          text,
-          createdAt: r.created_at,
-          forceProposed: !!r.force_proposed,
-        });
-    }
+    const firstBatch = sliceFlushBatch(rows);
+    const turns = firstBatch.turns;
+    const consumedRows = firstBatch.used;
+    const upto =
+      consumedRows < rows.length
+        ? rows[consumedRows].seq - 1
+        : rows.length < FLUSH_TURNS
+          ? fresh.last_seq
+          : rows.at(-1)!.seq;
     const allUnits = buildFlushUnits(turns, fresh.chunking);
     const activeProgress =
       progress && progress.turn_seq > fresh.flushed_seq ? progress : undefined;
@@ -839,43 +857,59 @@ async function flushSession(
     const MAX_SAFE = Number.MAX_SAFE_INTEGER;
     const maxRow = maxSeqRes.rows[0] as
       { seq: number | null; unsafe: number | null } | undefined;
+    const prevMaxSeq = maxRow?.seq ?? null;
     const hasTrailingRows =
       consumedRows < rows.length ||
       (rows.length === FLUSH_TURNS &&
         (rows.at(-1)?.seq ?? fresh.flushed_seq) < fresh.last_seq);
     const needSeq =
       units.length > 0 || (opts.status === "proposed" && hasTrailingRows);
+    const allocateSeqRange = (
+      prevMax: number | null,
+      batchNum: number,
+      baseOffset: number,
+      count: number,
+    ) => {
+      const planned = Math.max(1, count);
+      let startSeq: number;
+      if (prevMax !== null) {
+        check(
+          Number.isSafeInteger(prevMax) &&
+            prevMax < MAX_SAFE &&
+            (prevMax < 0 || MAX_SAFE - prevMax >= planned),
+          "CONFLICT",
+        );
+        startSeq = prevMax + 1;
+      } else {
+        const batchBase = batchNum * 1000;
+        check(
+          Number.isSafeInteger(batchNum) &&
+            Number.isSafeInteger(batchBase) &&
+            Number.isSafeInteger(baseOffset) &&
+            (batchBase < 0 || MAX_SAFE - batchBase >= baseOffset) &&
+            (batchBase + baseOffset < 0 ||
+              MAX_SAFE - (batchBase + baseOffset) >= planned - 1),
+          "CONFLICT",
+        );
+        startSeq = batchBase + baseOffset;
+      }
+      check(
+        Number.isSafeInteger(startSeq) &&
+          Number.isSafeInteger(startSeq + planned - 1),
+        "CONFLICT",
+      );
+      return startSeq;
+    };
     let seqStart = 0;
     if (needSeq) {
       check(!maxRow?.unsafe, "CONFLICT");
-      const prevMaxSeq = maxRow?.seq ?? null;
-      const plannedCount = Math.max(1, units.length);
-      if (prevMaxSeq !== null) {
-        check(
-          Number.isSafeInteger(prevMaxSeq) &&
-            prevMaxSeq < MAX_SAFE &&
-            (prevMaxSeq < 0 || MAX_SAFE - prevMaxSeq >= plannedCount),
-          "CONFLICT",
+      if (units.length > 0)
+        seqStart = allocateSeqRange(
+          prevMaxSeq,
+          fresh.flush_batch,
+          seqBase,
+          units.length,
         );
-        seqStart = prevMaxSeq + 1;
-      } else {
-        const batchBase = fresh.flush_batch * 1000;
-        check(
-          Number.isSafeInteger(fresh.flush_batch) &&
-            Number.isSafeInteger(batchBase) &&
-            Number.isSafeInteger(seqBase) &&
-            (batchBase < 0 || MAX_SAFE - batchBase >= seqBase) &&
-            (batchBase + seqBase < 0 ||
-              MAX_SAFE - (batchBase + seqBase) >= plannedCount - 1),
-          "CONFLICT",
-        );
-        seqStart = batchBase + seqBase;
-      }
-      check(
-        Number.isSafeInteger(seqStart) &&
-          Number.isSafeInteger(seqStart + plannedCount - 1),
-        "CONFLICT",
-      );
     }
     const unitRetainInput = (
       u: (typeof units)[number],
@@ -927,8 +961,7 @@ async function flushSession(
         });
         check(
           freshDecision.allowed &&
-            (!freshDecision.forceScope ||
-              freshDecision.forceScope === fresh.scope_key),
+            (freshDecision.forceScope ?? fresh.scope_key) === fresh.scope_key,
           "FORBIDDEN",
         );
       }
@@ -939,14 +972,15 @@ async function flushSession(
           unitRetainInput(u, seqStart + ui, "proposed"),
         );
         check(
-          ud.allowed && (!ud.forceScope || ud.forceScope === fresh.scope_key),
+          ud.allowed && (ud.forceScope ?? fresh.scope_key) === fresh.scope_key,
           "FORBIDDEN",
         );
       }
       let pendingRows = rows.slice(consumedRows);
       let scanAfter = rows.length ? rows.at(-1)!.seq : fresh.flushed_seq;
       let morePages = rows.length === FLUSH_TURNS && scanAfter < fresh.last_seq;
-      let checkSeq = seqStart + units.length;
+      let simMaxSeq = units.length ? seqStart + units.length - 1 : prevMaxSeq;
+      let simBatch = fresh.flush_batch + 1;
       while (pendingRows.length || morePages) {
         while (morePages && pendingRows.length < FLUSH_TURNS) {
           // Reserve 3 calls: this page read + review_mark_flush batch + finally lock_release.
@@ -969,37 +1003,34 @@ async function flushSession(
             pageRows.length === FLUSH_TURNS && scanAfter < fresh.last_seq;
         }
         if (!pendingRows.length) break;
-        const batchTurns: FlushTurn[] = [];
-        let batchSize = 0,
-          batchUsed = 0;
-        for (const r of pendingRows) {
-          const text = render(r);
-          if (batchTurns.length && batchSize + text.length > FLUSH_CHARS) break;
-          batchUsed++;
-          batchSize += text.length;
-          if (text)
-            batchTurns.push({
-              seq: r.seq,
-              role: r.role,
-              text,
-              createdAt: r.created_at,
-              forceProposed: !!r.force_proposed,
-            });
-        }
-        pendingRows = pendingRows.slice(batchUsed);
-        for (const u of buildFlushUnits(batchTurns, fresh.chunking)) {
-          check(Number.isSafeInteger(checkSeq), "CONFLICT");
-          const ud = await d.scope.writable(
-            p,
-            fresh.scope_key,
-            unitRetainInput(u, checkSeq++, "proposed"),
+        const batch = sliceFlushBatch(pendingRows);
+        pendingRows = pendingRows.slice(batch.used);
+        const batchUnits = buildFlushUnits(batch.turns, fresh.chunking);
+        if (batchUnits.length > 0) {
+          const batchSeqStart = allocateSeqRange(
+            simMaxSeq,
+            simBatch,
+            0,
+            batchUnits.length,
           );
-          check(
-            ud.allowed && (!ud.forceScope || ud.forceScope === fresh.scope_key),
-            "FORBIDDEN",
-          );
+          for (const [bi, u] of batchUnits.entries()) {
+            const ud = await d.scope.writable(
+              p,
+              fresh.scope_key,
+              unitRetainInput(u, batchSeqStart + bi, "proposed"),
+            );
+            check(
+              ud.allowed &&
+                (ud.forceScope ?? fresh.scope_key) === fresh.scope_key,
+              "FORBIDDEN",
+            );
+          }
+          simMaxSeq = batchSeqStart + batchUnits.length - 1;
         }
+        simBatch++;
       }
+      if (d1Budget !== undefined && d1Budget - d1Calls < 2)
+        check(false, "CONFLICT");
       const lg = leaseGuard();
       const [callerCheck, , leaseCheck] = await fd.db.batch([
         stmt(
@@ -1019,6 +1050,7 @@ async function flushSession(
       check(leaseCheck.rows.length > 0, "CONFLICT");
     }
     if (!units.length) {
+      if (d1Budget !== undefined && d1Budget - d1Calls < 2) return result;
       const lg = leaseGuard();
       const active = sessionActiveGuard(lg);
       const batchStmts = [
@@ -1316,8 +1348,15 @@ export function sessions(d: SpiegelDeps): SessionsApi {
     const mustReview =
       req.status === "proposed" ||
       (decision.status === "proposed" && decision.autoApproveEligible !== true);
-    const key = decision.forceScope ?? req.scope,
-      terms = await checkSessionId(d, req.sessionId);
+    const key = decision.forceScope ?? req.scope;
+    check(
+      typeof key === "string" &&
+        key.length > 0 &&
+        key.length <= 64 &&
+        !key.startsWith("!"),
+      "FORBIDDEN",
+    );
+    const terms = await checkSessionId(d, req.sessionId);
     for (const m of req.messages) {
       check(redactSourceRef(m.id, terms).state === "clean", "PRIVACY_HOLD");
       if (m.toolCallId !== undefined)

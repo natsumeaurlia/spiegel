@@ -577,6 +577,13 @@ export function media(d: SpiegelDeps): MediaApi {
       const given = input.tags ?? [];
       const { media: _media, ...rest } = input;
       const scopeKey = decision.forceScope ?? input.scope;
+      check(
+        typeof scopeKey === "string" &&
+          scopeKey.length > 0 &&
+          scopeKey.length <= 64 &&
+          !scopeKey.startsWith("!"),
+        "FORBIDDEN",
+      );
       const part = encodeURIComponent(d.scope.partitionOf(scopeKey));
       const time = now(d);
       const rows = images.map((x, i) => [

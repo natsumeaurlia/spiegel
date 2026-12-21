@@ -477,13 +477,16 @@ export function store(d: SpiegelDeps) {
     }
     const decision = await d.scope.writable(p, i.scope, i);
     check(decision.allowed, "FORBIDDEN");
-    if (derived?.requireScopeMatch)
-      check(
-        !decision.forceScope || decision.forceScope === i.scope,
-        "FORBIDDEN",
-      );
-    const key = decision.forceScope ?? i.scope,
-      time = now(d),
+    const key = decision.forceScope ?? i.scope;
+    check(
+      typeof key === "string" &&
+        key.length > 0 &&
+        key.length <= 64 &&
+        !key.startsWith("!"),
+      "FORBIDDEN",
+    );
+    if (derived?.requireScopeMatch) check(key === i.scope, "FORBIDDEN");
+    const time = now(d),
       terms = await safeTerms(d.privacy);
     const isDerived = !!(derived?.origin && derived?.members);
     const prepared = prepare(

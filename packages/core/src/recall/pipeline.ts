@@ -1310,6 +1310,24 @@ export async function recall(
       .slice(0, 8)
       .filter((m) => m.source_ref != null && m.source_seq != null);
     if (targets.length) {
+      const sourceTypeOf = (t: RecalledMemory) => {
+        const matches = t.sources
+          .filter((s) => s.ref === t.source_ref)
+          .sort((a, b) =>
+            a.cited !== b.cited
+              ? +b.cited - +a.cited
+              : a.type < b.type
+                ? -1
+                : a.type > b.type
+                  ? 1
+                  : 0,
+          );
+        return matches[0]?.type ?? null;
+      };
+      const sourceTypeExpr = (alias: string) =>
+        raw(
+          `(SELECT ${alias}s.source_type FROM sp_memory_sources ${alias}s WHERE ${alias}s.memory_id=${alias}.id AND ${alias}s.source_ref=${alias}.source_ref ORDER BY ${alias}s.cited DESC,${alias}s.source_type LIMIT 1)`,
+        );
       const frameWhere = and(
         visible(d, p, "m"),
         scopeClause(req.scope),
@@ -1321,7 +1339,7 @@ export async function recall(
       const [framed] = await db.batch([
         stmt(
           "recall.frame",
-          sql`SELECT m.id,m.scope_key,m.source_ref,m.source_seq,m.title,m.body,m.canonical_name,m.aliases,(SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json FROM sp_memories s CROSS JOIN sp_memories m ON m.source_ref=s.source_ref AND m.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND m.scope_key=s.scope_key AND m.id<>s.id WHERE s.id IN ${ids(targets.map((x) => x.id))} AND s.source_ref IS NOT NULL AND s.source_seq IS NOT NULL AND ${frameWhere} LIMIT 16`,
+          sql`SELECT m.id,m.scope_key,${sourceTypeExpr("m")} source_type,m.source_ref,m.source_seq,m.title,m.body,m.canonical_name,m.aliases,(SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json FROM sp_memories s CROSS JOIN sp_memories m ON m.source_ref=s.source_ref AND m.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND m.scope_key=s.scope_key AND m.id<>s.id AND ${sourceTypeExpr("m")} IS ${sourceTypeExpr("s")} WHERE s.id IN ${ids(targets.map((x) => x.id))} AND s.source_ref IS NOT NULL AND s.source_seq IS NOT NULL AND ${frameWhere} LIMIT 16`,
           "visible",
         ),
       ]);
@@ -1331,6 +1349,7 @@ export async function recall(
           framed.rows as {
             id: number;
             scope_key: string;
+            source_type: string | null;
             source_ref: string;
             source_seq: number;
             title: string;
@@ -1353,23 +1372,32 @@ export async function recall(
               ),
           )
           .map((row) => [
-            JSON.stringify([row.scope_key, row.source_ref, row.source_seq]),
+            JSON.stringify([
+              row.scope_key,
+              row.source_type ?? null,
+              row.source_ref,
+              row.source_seq,
+            ]),
             row,
           ]),
       );
       const frameBudget = Math.min(frameTokens, cap - spent);
       let budgetTokens = frameBudget;
       for (const target of targets) {
+        const targetType = sourceTypeOf(target);
         const fr: { before?: string; after?: string } = {};
         for (const [side, offset] of [
           ["before", -1],
           ["after", 1],
         ] as const) {
+          const wantedSeq = target.source_seq! + offset;
+          if (!Number.isSafeInteger(wantedSeq)) continue;
           const nb = neighbors.get(
             JSON.stringify([
               target.scope,
+              targetType,
               target.source_ref,
-              target.source_seq! + offset,
+              wantedSeq,
             ]),
           );
           if (!nb || emitted.has(nb.id)) continue;
