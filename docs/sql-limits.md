@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 581 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 584 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,7 +41,7 @@ queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIM
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
-checked_shapes 581
+checked_shapes 584
 optimize available
 ```
 
@@ -151,7 +151,7 @@ optimize available
 | memory.edit                   |      1 |    35 |    27 | write   |
 | memory.finish                 |      1 |     4 |     2 | write   |
 | memory.forget                 |      2 |    35 |     8 | write   |
-| memory.insert                 |      7 |    23 |    47 | write   |
+| memory.insert                 |      8 |    23 |    47 | write   |
 | memory.list                   |      4 |    36 |     9 | visible |
 | memory.listed                 |      1 |    35 |     8 | visible |
 | memory.manage                 |      3 |    35 |     8 | review  |
@@ -362,8 +362,9 @@ optimize available
 | session.flushed               |      3 |    15 |    16 | write   |
 | session.index                 |      1 |    10 |     7 | write   |
 | session.issue                 |      1 |     5 |     4 | system  |
+| session.lease_check           |      1 |    21 |    11 | system  |
 | session.list                  |      3 |    13 |     6 | visible |
-| session.max_seq               |      1 |     4 |     2 | system  |
+| session.max_seq               |      1 |    12 |     3 | system  |
 | session.open                  |      2 |    13 |     5 | visible |
 | session.progress              |      1 |     2 |     1 | system  |
 | session.progress_clear        |      2 |    16 |    11 | write   |
@@ -388,6 +389,7 @@ optimize available
 | session.turn                  |      1 |     9 |    16 | write   |
 | session.turns                 |      1 |     6 |     4 | visible |
 | session.unflushed             |      1 |    10 |     5 | system  |
+| session.unflushed_page        |      1 |     9 |     5 | system  |
 | settings                      |      1 |     2 |     0 | system  |
 | skill.activate                |      1 |    10 |     4 | system  |
 | skill.append                  |      1 |     9 |     6 | system  |

@@ -101,21 +101,34 @@ export async function settleAccepting(d: SpiegelDeps, limit = 20) {
     ),
   );
   if (!rows.length) return;
-  const resolved = await Promise.all(
+  const settled = await Promise.allSettled(
     rows.map(async ({ id }) => ({
       id,
       result: await d.proposals?.find("proposal:" + id),
     })),
   );
-  const time = now(d);
-  await d.db.batch(
-    resolved.map(({ id, result }) =>
-      stmt(
-        "proposal.settle",
-        sql`UPDATE sp_proposals SET state=${result ? "accepted" : "failed_accept"},result_ref=${result?.ref ?? null},decided_at=${time} WHERE state='accepting' AND id=${id}`,
+  const ok: { id: number; result: { ref: string } | null | undefined }[] = [];
+  let firstError: unknown;
+  let hasError = false;
+  for (const s of settled) {
+    if (s.status === "fulfilled") ok.push(s.value);
+    else if (!hasError) {
+      hasError = true;
+      firstError = s.reason;
+    }
+  }
+  if (ok.length) {
+    const time = now(d);
+    await d.db.batch(
+      ok.map(({ id, result }) =>
+        stmt(
+          "proposal.settle",
+          sql`UPDATE sp_proposals SET state=${result ? "accepted" : "failed_accept"},result_ref=${result?.ref ?? null},decided_at=${time} WHERE state='accepting' AND id=${id}`,
+        ),
       ),
-    ),
-  );
+    );
+  }
+  if (hasError) throw firstError;
 }
 export async function review(
   d: SpiegelDeps,

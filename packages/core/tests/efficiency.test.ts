@@ -1641,3 +1641,97 @@ test("Round 5 (4): settleAccepting batches updates so 12 stuck accepting proposa
   );
   expect(JSON.parse(state.health_json).queue).toBe(clockNow);
 });
+
+test("Round 6 E: settleAccepting commits fulfilled lookups even when one ProposalSink.find throws", async () => {
+  const rawDb = sqlite(new Database(":memory:"));
+  await ensureSchema(rawDb);
+  let clockNow = 1_700_000_000_000;
+  let calls = 0;
+  let strict = false;
+  let sinkDown = true;
+  const queried: string[] = [];
+  const limitedDb: typeof rawDb = {
+    all: async (q, b) => {
+      if (strict && ++calls > 16) throw Error("D1_LIMIT_16");
+      return rawDb.all(q, b);
+    },
+    run: async (q, b) => {
+      if (strict && ++calls > 16) throw Error("D1_LIMIT_16");
+      return rawDb.run(q, b);
+    },
+    batch: async (ss) => {
+      if (strict && ss.length && ++calls > 16) throw Error("D1_LIMIT_16");
+      return rawDb.batch(ss);
+    },
+  };
+  const api = createSpiegel({
+    db: limitedDb,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(limitedDb),
+    clock: () => clockNow,
+    config: freePreset(),
+    proposals: {
+      create: async () => {
+        throw Error("remote unavailable");
+      },
+      find: async (key) => {
+        queried.push(key);
+        const id = Number(key.split(":")[1]);
+        if (id <= 5) return { ref: "remote:" + id };
+        if (id <= 11) return null;
+        if (sinkDown) throw Error("sink down");
+        return { ref: "remote:12" };
+      },
+    },
+  });
+  await rawDb.run(
+    "INSERT INTO sp_memories(id,scope_key,status,privacy_state,content_hash,body) VALUES (1,'space','approved','clean','h-prop-e','source memory')",
+  );
+  for (let i = 1; i <= 12; i++) {
+    await rawDb.run(
+      "INSERT INTO sp_proposals(id,scope_key,title,body,fingerprint,state,accepting_at,created_at) VALUES (?,?,?,?,'fpe-' || ?,'accepting',?,?)",
+      [i, "space", `Prop ${i}`, `Body ${i}`, i, clockNow, clockNow],
+    );
+    await rawDb.run(
+      "INSERT INTO sp_proposal_sources(proposal_id,memory_id,memory_version,cited) VALUES (?,1,1,1)",
+      [i],
+    );
+  }
+  clockNow += 11 * 60_000;
+  calls = 0;
+  strict = true;
+  const tick1 = await api.jobs.queue({ d1Budget: 16 });
+  strict = false;
+  expect(tick1).toEqual({ done: 0, failed: 1 });
+  expect(calls).toBeLessThanOrEqual(16);
+  expect(await rawDb.all("SELECT * FROM sp_queue_locks")).toEqual([]);
+  expect(
+    await rawDb.all<{ state: string; n: number }>(
+      "SELECT state,count(*) n FROM sp_proposals GROUP BY state ORDER BY state",
+    ),
+  ).toEqual([
+    { state: "accepted", n: 5 },
+    { state: "accepting", n: 1 },
+    { state: "failed_accept", n: 6 },
+  ]);
+
+  // Tick 2 only queries the single remaining accepting proposal.
+  queried.length = 0;
+  sinkDown = false;
+  clockNow += 5 * 60_000;
+  calls = 0;
+  strict = true;
+  const tick2 = await api.jobs.queue({ d1Budget: 16 });
+  strict = false;
+  expect(tick2).toEqual({ done: 0, failed: 0 });
+  expect(calls).toBeLessThanOrEqual(16);
+  expect(queried).toEqual(["proposal:12"]);
+  expect(
+    await rawDb.all<{ state: string; n: number }>(
+      "SELECT state,count(*) n FROM sp_proposals GROUP BY state ORDER BY state",
+    ),
+  ).toEqual([
+    { state: "accepted", n: 6 },
+    { state: "failed_accept", n: 6 },
+  ]);
+});

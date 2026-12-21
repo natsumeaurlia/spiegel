@@ -477,6 +477,11 @@ export function store(d: SpiegelDeps) {
     }
     const decision = await d.scope.writable(p, i.scope, i);
     check(decision.allowed, "FORBIDDEN");
+    if (derived?.requireScopeMatch)
+      check(
+        !decision.forceScope || decision.forceScope === i.scope,
+        "FORBIDDEN",
+      );
     const key = decision.forceScope ?? i.scope,
       time = now(d),
       terms = await safeTerms(d.privacy);

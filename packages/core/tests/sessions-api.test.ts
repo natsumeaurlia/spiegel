@@ -2091,3 +2091,381 @@ test("Round 5 (3): sweeping expired partial progress never reuses source_seq and
   });
   expect(recalled.memories[0]?.frame?.after).toContain("NewHarborManifest");
 });
+
+test("Round 6 A: lease expiry before session.review_mark_flush returns CONFLICT under low d1Budget and preserves valid-lease controls", async () => {
+  const { d, db, clock, api, memories } = await fixture();
+  const base = keysetPolicy();
+  const spiegel = createSpiegel(d);
+  await spiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "r6.lease.exp",
+    messages: [say("a1", "user", "Clean turn before lease expiry")],
+  });
+  let advanced = false;
+  const expirePolicy = {
+    ...base,
+    async writable(
+      p: Principal,
+      k: string,
+      input: Parameters<typeof base.writable>[2],
+    ) {
+      if (!advanced && input.body.includes("Clean turn before lease expiry")) {
+        advanced = true;
+        clock.now += 30_001;
+      }
+      return base.writable(p, k, input);
+    },
+  };
+  await expect(
+    sessions({ ...d, scope: expirePolicy }).flush(owner, "r6.lease.exp", {
+      status: "proposed",
+      d1Budget: 8,
+    }),
+  ).rejects.toThrow("CONFLICT");
+  expect(advanced).toBe(true);
+  expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+
+  // Control: 29,999 ms elapsed keeps the lease valid, marks the turn proposed, and cron saves proposed.
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "r6.lease.ok",
+    messages: [say("a2", "user", "Clean turn within lease window")],
+  });
+  let okAdvanced = false;
+  const okPolicy = {
+    ...base,
+    async writable(
+      p: Principal,
+      k: string,
+      input: Parameters<typeof base.writable>[2],
+    ) {
+      if (
+        !okAdvanced &&
+        input.body.includes("Clean turn within lease window")
+      ) {
+        okAdvanced = true;
+        clock.now += 29_999;
+      }
+      return base.writable(p, k, input);
+    },
+  };
+  const okRes = await sessions({ ...d, scope: okPolicy }).flush(
+    owner,
+    "r6.lease.ok",
+    { status: "proposed", d1Budget: 8 },
+  );
+  expect(okRes).toMatchObject({ flushedSeq: 0, chunks: 0, retained: 0 });
+  expect(
+    await db.all<{ seq: number }>(
+      "SELECT seq FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r6.lease.ok')",
+    ),
+  ).toEqual([{ seq: 1 }]);
+
+  // Control: pre-existing sp_session_review row with an active lease succeeds cleanly.
+  const preRes = await api.flush(owner, "r6.lease.ok", {
+    status: "proposed",
+    d1Budget: 8,
+  });
+  expect(preRes).toMatchObject({ flushedSeq: 0, chunks: 0, retained: 0 });
+
+  clock.now += 11 * MIN;
+  await flushDueSessions(d, { idleMs: 600_000 });
+  expect(
+    (await memories()).find((m) => m.source_ref === "session:r6.lease.ok")
+      ?.status,
+  ).toBe("proposed");
+});
+
+test("Round 6 B: pre-check passes extractFacts and session retain rejects forceScope mismatch", async () => {
+  const { d, db, clock, api, memories } = await fixture();
+  const base = keysetPolicy();
+  const spiegel = createSpiegel({
+    ...d,
+    config: { ...d.config, extract: { enabled: true, maxFacts: 12 } },
+  });
+  await spiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+  await db.run(
+    "UPDATE sp_settings SET config_json=json_set(config_json,'$.extract.enabled',json('true')) WHERE id=1",
+  );
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "r6.extract",
+    messages: [say("b1", "user", "Extract policy test message")],
+  });
+  const bot: Principal = {
+    kind: "agent",
+    ref: "agent:ext-bot",
+    scopeKeys: ["space", "team"],
+    grants: ["read", "write"],
+  };
+  const denyExtract = sessions({
+    ...d,
+    scope: {
+      ...base,
+      async writable(p, k, input) {
+        if (p.ref === bot.ref && input.extractFacts === true)
+          return { allowed: false, status: "proposed" };
+        return base.writable(p, k, input);
+      },
+    },
+  });
+  for (const extra of [{}, { d1Budget: 8 }]) {
+    await expect(
+      denyExtract.flush(bot, "r6.extract", { status: "proposed", ...extra }),
+    ).rejects.toThrow("FORBIDDEN");
+    expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+  }
+
+  // forceScope mismatch on extractFacts=true must fail FORBIDDEN for both proposed and normal flush.
+  const forceScopePolicy = sessions({
+    ...d,
+    scope: {
+      ...base,
+      async writable(p, k, input) {
+        if (p.ref === bot.ref && input.extractFacts === true)
+          return { allowed: true, status: "proposed", forceScope: "team" };
+        return base.writable(p, k, input);
+      },
+    },
+  });
+  await expect(
+    forceScopePolicy.flush(bot, "r6.extract", { status: "proposed" }),
+  ).rejects.toThrow("FORBIDDEN");
+  await expect(forceScopePolicy.flush(bot, "r6.extract")).rejects.toThrow(
+    "FORBIDDEN",
+  );
+  expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+  expect(
+    await db.all("SELECT id FROM sp_memories WHERE scope_key='team'"),
+  ).toEqual([]);
+  expect((await api.get(owner, "r6.extract"))!.session.flushedSeq).toBe(0);
+
+  // Subsequent idle cron approves the unmarked owner turn.
+  clock.now += 11 * MIN;
+  await flushDueSessions(d, { idleMs: 600_000 });
+  expect(
+    (await memories()).find((m) => m.source_ref === "session:r6.extract")
+      ?.status,
+  ).toBe("approved");
+});
+
+test("Round 6 C: review marks cover only fully verified turns across 501-turn and 16k-char cutoffs", async () => {
+  const { d, db, clock, api, memories } = await fixture();
+  const base = keysetPolicy();
+  const spiegel = createSpiegel(d);
+  await spiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+  const bot: Principal = {
+    kind: "agent",
+    ref: "agent:window-bot",
+    scopeKeys: ["space"],
+    grants: ["read", "write"],
+  };
+  const bodyDeny = sessions({
+    ...d,
+    scope: {
+      ...base,
+      async writable(p, k, input) {
+        if (p.ref === bot.ref && input.body.includes("Restricted example"))
+          return { allowed: false, status: "proposed" };
+        return base.writable(p, k, input);
+      },
+    },
+  });
+
+  // 501 turns where turn 501 is denied -> FORBIDDEN, 0 marks, 0 memories saved.
+  const win501Msgs = [
+    ...Array.from({ length: 500 }, (_, i) =>
+      say(`w${i + 1}`, "user", `Routine note ${i + 1}`),
+    ),
+    say("w501", "user", "Restricted example on turn 501"),
+  ];
+  for (let i = 0; i < win501Msgs.length; i += 100) {
+    await api.append(owner, {
+      scope: "space",
+      sessionId: "r6.win501",
+      messages: win501Msgs.slice(i, i + 100),
+    });
+  }
+  await expect(
+    bodyDeny.flush(bot, "r6.win501", { status: "proposed" }),
+  ).rejects.toThrow("FORBIDDEN");
+  expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+  expect(
+    await db.all(
+      "SELECT id FROM sp_memories WHERE source_ref='session:r6.win501'",
+    ),
+  ).toEqual([]);
+
+  // 501 turns with tiny d1Budget=4 fails CONFLICT before writing any marks.
+  await expect(
+    api.flush(owner, "r6.win501", { status: "proposed", d1Budget: 4 }),
+  ).rejects.toThrow("CONFLICT");
+  expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+  expect(
+    await db.all(
+      "SELECT id FROM sp_memories WHERE source_ref='session:r6.win501'",
+    ),
+  ).toEqual([]);
+
+  // 15,975-char turn 1 + denied 20-char turn 2 -> FORBIDDEN with both default budget and d1Budget:8.
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "r6.charcut",
+    messages: [
+      say("c1", "user", "p".repeat(15_975)),
+      say("c2", "user", "Restricted example!!"),
+    ],
+  });
+  for (const extra of [{}, { d1Budget: 8 }]) {
+    await expect(
+      bodyDeny.flush(bot, "r6.charcut", { status: "proposed", ...extra }),
+    ).rejects.toThrow("FORBIDDEN");
+    expect(await db.all("SELECT * FROM sp_session_review")).toEqual([]);
+    expect(
+      await db.all(
+        "SELECT id FROM sp_memories WHERE source_ref='session:r6.charcut'",
+      ),
+    ).toEqual([]);
+  }
+
+  // Control: 501 permitted turns mark all 501 and cron preserves turn 501 as proposed.
+  const ok501Msgs = Array.from({ length: 501 }, (_, i) =>
+    say(`ok${i + 1}`, "user", `Allowed note ${i + 1}`),
+  );
+  for (let i = 0; i < ok501Msgs.length; i += 100) {
+    await api.append(owner, {
+      scope: "space",
+      sessionId: "r6.ok501",
+      messages: ok501Msgs.slice(i, i + 100),
+    });
+  }
+  await api.flush(bot, "r6.ok501", { status: "proposed" });
+  expect(
+    await db.all<{ seq: number }>(
+      "SELECT seq FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r6.ok501') ORDER BY seq",
+    ),
+  ).toEqual([{ seq: 501 }]);
+  clock.now += 11 * MIN;
+  await flushDueSessions(d, { idleMs: 600_000 });
+  const okMems = (await memories()).filter(
+    (m) => m.source_ref === "session:r6.ok501",
+  );
+  expect(okMems.length).toBeGreaterThan(0);
+  expect(okMems.every((m) => m.status === "proposed")).toBe(true);
+});
+
+test("Round 6 D: session source_seq ignores external sources, rejects MAX_SAFE_INTEGER overflow, and preserves frame order", async () => {
+  const { d, db, api } = await fixture();
+  const spiegel = createSpiegel(d);
+  await spiegel.admin.updateSettings(owner, {
+    auto_approve_agent_writes: true,
+  });
+
+  // External document source using the same source.ref="session:high" at MAX_SAFE_INTEGER.
+  await spiegel.retain(owner, {
+    scope: "space",
+    body: "External archival document sharing the session ref name",
+    source: {
+      type: "document",
+      ref: "session:high",
+      seq: Number.MAX_SAFE_INTEGER,
+    },
+    chunk: "none",
+  });
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "high",
+    messages: [
+      say("h1", "user", "HarborCargo " + "alpha ".repeat(156)),
+      say("h2", "assistant", "CedarHarvest " + "beta ".repeat(156)),
+      say("h3", "user", "OceanCeremony " + "gamma ".repeat(156)),
+    ],
+  });
+  await api.flush(owner, "high");
+  const highSeqs = await db.all<{ source_seq: number }>(
+    "SELECT m.source_seq FROM sp_memories m WHERE m.source_ref='session:high' AND EXISTS(SELECT 1 FROM sp_memory_sources ms WHERE ms.memory_id=m.id AND ms.source_type='session') ORDER BY m.id",
+  );
+  expect(highSeqs.map((r) => r.source_seq)).toEqual([0, 1, 2]);
+  const highRecalled = await spiegel.recall(owner, {
+    query: "CedarHarvest",
+    limit: 1,
+    frame: true,
+    frameTokens: 2000,
+    abstain: "off",
+    maxTokens: 4000,
+  });
+  expect(highRecalled.memories[0]?.frame?.before).toContain("HarborCargo");
+  expect(highRecalled.memories[0]?.frame?.after).toContain("OceanCeremony");
+
+  // Existing source_type='session' at MAX_SAFE_INTEGER and MAX_SAFE_INTEGER - 1 reject with CONFLICT.
+  for (const [sid, existingSeq] of [
+    ["ovf.max", Number.MAX_SAFE_INTEGER],
+    ["ovf.near", Number.MAX_SAFE_INTEGER - 1],
+  ] as const) {
+    await spiegel.retain(owner, {
+      scope: "space",
+      body: "Pre-existing out-of-range session memory",
+      source: {
+        type: "session",
+        ref: "session:" + sid,
+        seq: existingSeq,
+      },
+      chunk: "none",
+    });
+    await api.append(owner, {
+      scope: "space",
+      sessionId: sid,
+      messages: [
+        say("o1", "user", "OverflowA " + "one ".repeat(220)),
+        say("o2", "assistant", "OverflowB " + "two ".repeat(220)),
+        say("o3", "user", "OverflowC " + "three ".repeat(220)),
+      ],
+    });
+    await expect(api.flush(owner, sid)).rejects.toThrow("CONFLICT");
+    expect(
+      await db.all<{ n: number }>(
+        "SELECT count(*) n FROM sp_memories WHERE source_ref=?",
+        ["session:" + sid],
+      ),
+    ).toEqual([{ n: 1 }]);
+  }
+
+  // Control: existing session source_seq=12 advances to [13, 14, 15] with accurate frame ordering.
+  await spiegel.retain(owner, {
+    scope: "space",
+    body: "Prior session entry twelve",
+    source: { type: "session", ref: "session:twelve", seq: 12 },
+    chunk: "none",
+  });
+  await api.append(owner, {
+    scope: "space",
+    sessionId: "twelve",
+    messages: [
+      say("t1", "user", "HarborTwelve " + "alpha ".repeat(156)),
+      say("t2", "assistant", "CedarTwelve " + "beta ".repeat(156)),
+      say("t3", "user", "OceanTwelve " + "gamma ".repeat(156)),
+    ],
+  });
+  await api.flush(owner, "twelve");
+  const twelveSeqs = await db.all<{ source_seq: number }>(
+    "SELECT source_seq FROM sp_memories WHERE source_ref='session:twelve' ORDER BY id",
+  );
+  expect(twelveSeqs.map((r) => r.source_seq)).toEqual([12, 13, 14, 15]);
+  const twelveRecalled = await spiegel.recall(owner, {
+    query: "CedarTwelve",
+    limit: 1,
+    frame: true,
+    frameTokens: 2000,
+    abstain: "off",
+    maxTokens: 4000,
+  });
+  expect(twelveRecalled.memories[0]?.frame?.before).toContain("HarborTwelve");
+  expect(twelveRecalled.memories[0]?.frame?.after).toContain("OceanTwelve");
+});

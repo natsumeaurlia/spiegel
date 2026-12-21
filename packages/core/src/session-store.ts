@@ -1,7 +1,7 @@
 import type {
-  MemoryStatus,
   Principal,
   PrivacyTerms,
+  RetainInput,
   SpiegelDeps,
   SqlDriver,
   SqlFragment,
@@ -691,6 +691,9 @@ async function flushSession(
       body: "session",
       status: "proposed",
       source: { type: "session", ref: "session:" + s.session_id },
+      ...(d.config?.extract?.enabled !== undefined
+        ? { extractFacts: d.config.extract.enabled }
+        : {}),
     });
     check(
       scopeDecision.allowed &&
@@ -771,7 +774,7 @@ async function flushSession(
       ),
       stmt(
         "session.max_seq",
-        sql`SELECT max(source_seq) seq FROM sp_memories WHERE scope_key=${s.scope_key} AND source_ref=${"session:" + s.session_id} AND source_ref IS NOT NULL`,
+        sql`SELECT max(m.source_seq) seq,max(CASE WHEN m.source_seq>=9007199254740991 OR m.source_seq<-9007199254740991 THEN 1 ELSE 0 END) unsafe FROM sp_memories m WHERE m.scope_key=${s.scope_key} AND m.source_ref=${"session:" + s.session_id} AND m.source_ref IS NOT NULL AND EXISTS(SELECT 1 FROM sp_memory_sources ms WHERE ms.memory_id=m.id AND ms.source_type='session' AND ms.source_ref=${"session:" + s.session_id})`,
       ),
       settingsStatement(),
     ]);
@@ -792,7 +795,8 @@ async function flushSession(
     const rows = turnsRes.rows as (TurnRow & { force_proposed: number })[];
     // Held turns and tool results are passed over too, or the session would stay due forever.
     let upto = rows.length < FLUSH_TURNS ? fresh.last_seq : rows.at(-1)!.seq,
-      size = 0;
+      size = 0,
+      consumedRows = 0;
     const turns: FlushTurn[] = [];
     for (const r of rows) {
       const text = render(r);
@@ -800,6 +804,7 @@ async function flushSession(
         upto = r.seq - 1;
         break;
       }
+      consumedRows++;
       size += text.length;
       if (text)
         turns.push({
@@ -824,19 +829,84 @@ async function flushSession(
             ),
         )
       : allUnits;
-    const flushSettings = units.length
-      ? unpack(settingsRes.rows[0] as SettingsRow, fd)
-      : undefined;
-    const extractFacts = flushSettings?.config.extract?.enabled;
+    const flushSettings = unpack(settingsRes.rows[0] as SettingsRow, fd);
+    const extractFacts = flushSettings.config.extract?.enabled;
     const memories = store(fd);
     const nextBatch = fresh.flush_batch + 1;
     let curFlushedSeq = fresh.flushed_seq;
     let chunksDone = 0;
     const seqBase = activeProgress ? activeProgress.chunk_index : 0;
-    const prevMaxSeq = (maxSeqRes.rows[0] as { seq: number | null } | undefined)
-      ?.seq;
-    const seqStart =
-      prevMaxSeq != null ? prevMaxSeq + 1 : fresh.flush_batch * 1000 + seqBase;
+    const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+    const maxRow = maxSeqRes.rows[0] as
+      { seq: number | null; unsafe: number | null } | undefined;
+    const hasTrailingRows =
+      consumedRows < rows.length ||
+      (rows.length === FLUSH_TURNS &&
+        (rows.at(-1)?.seq ?? fresh.flushed_seq) < fresh.last_seq);
+    const needSeq =
+      units.length > 0 || (opts.status === "proposed" && hasTrailingRows);
+    let seqStart = 0;
+    if (needSeq) {
+      check(!maxRow?.unsafe, "CONFLICT");
+      const prevMaxSeq = maxRow?.seq ?? null;
+      const plannedCount = Math.max(1, units.length);
+      if (prevMaxSeq !== null) {
+        check(
+          Number.isSafeInteger(prevMaxSeq) &&
+            prevMaxSeq < MAX_SAFE &&
+            (prevMaxSeq < 0 || MAX_SAFE - prevMaxSeq >= plannedCount),
+          "CONFLICT",
+        );
+        seqStart = prevMaxSeq + 1;
+      } else {
+        const batchBase = fresh.flush_batch * 1000;
+        check(
+          Number.isSafeInteger(fresh.flush_batch) &&
+            Number.isSafeInteger(batchBase) &&
+            Number.isSafeInteger(seqBase) &&
+            (batchBase < 0 || MAX_SAFE - batchBase >= seqBase) &&
+            (batchBase + seqBase < 0 ||
+              MAX_SAFE - (batchBase + seqBase) >= plannedCount - 1),
+          "CONFLICT",
+        );
+        seqStart = batchBase + seqBase;
+      }
+      check(
+        Number.isSafeInteger(seqStart) &&
+          Number.isSafeInteger(seqStart + plannedCount - 1),
+        "CONFLICT",
+      );
+    }
+    const unitRetainInput = (
+      u: (typeof units)[number],
+      seq: number,
+      status: RetainInput["status"],
+    ): RetainInput => ({
+      scope: fresh.scope_key,
+      body: u.text,
+      chunk: "none",
+      source: {
+        type: "session",
+        ref: "session:" + fresh.session_id,
+        seq,
+      },
+      idempotencyKey:
+        "session:" +
+        fresh.id +
+        ":" +
+        fresh.scope_key +
+        ":" +
+        fresh.session_id +
+        ":" +
+        u.startSeq +
+        ":" +
+        u.endSeq +
+        ":" +
+        u.chunkIdx,
+      mentionedAt: u.start,
+      status,
+      extractFacts,
+    });
     const ownerActiveGuard =
       fresh.owner_ref !== null
         ? sql`NOT EXISTS(SELECT 1 FROM sp_principals su WHERE su.ref=${fresh.owner_ref} AND su.state='suspended')`
@@ -853,6 +923,7 @@ async function flushSession(
           body: "session",
           status: "proposed",
           source: { type: "session", ref: "session:" + fresh.session_id },
+          extractFacts,
         });
         check(
           freshDecision.allowed &&
@@ -862,38 +933,75 @@ async function flushSession(
         );
       }
       for (const [ui, u] of units.entries()) {
-        const ud = await d.scope.writable(p, fresh.scope_key, {
-          scope: fresh.scope_key,
-          body: u.text,
-          chunk: "none",
-          source: {
-            type: "session",
-            ref: "session:" + fresh.session_id,
-            seq: seqStart + ui,
-          },
-          idempotencyKey:
-            "session:" +
-            fresh.id +
-            ":" +
-            fresh.scope_key +
-            ":" +
-            fresh.session_id +
-            ":" +
-            u.startSeq +
-            ":" +
-            u.endSeq +
-            ":" +
-            u.chunkIdx,
-          mentionedAt: u.start,
-          status: "proposed",
-        });
+        const ud = await d.scope.writable(
+          p,
+          fresh.scope_key,
+          unitRetainInput(u, seqStart + ui, "proposed"),
+        );
         check(
           ud.allowed && (!ud.forceScope || ud.forceScope === fresh.scope_key),
           "FORBIDDEN",
         );
       }
+      let pendingRows = rows.slice(consumedRows);
+      let scanAfter = rows.length ? rows.at(-1)!.seq : fresh.flushed_seq;
+      let morePages = rows.length === FLUSH_TURNS && scanAfter < fresh.last_seq;
+      let checkSeq = seqStart + units.length;
+      while (pendingRows.length || morePages) {
+        while (morePages && pendingRows.length < FLUSH_TURNS) {
+          // Reserve 3 calls: this page read + review_mark_flush batch + finally lock_release.
+          if (d1Budget !== undefined && d1Budget - d1Calls < 3)
+            check(false, "CONFLICT");
+          const pageRows = await read<TurnRow & { force_proposed: number }>(
+            fd.db,
+            stmt(
+              "session.unflushed_page",
+              sql`SELECT seq,role,content,tool_calls_json,created_at,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${scanAfter} AND t.seq<=${fresh.last_seq} AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
+            ),
+          );
+          if (!pageRows.length) {
+            morePages = false;
+            break;
+          }
+          pendingRows.push(...pageRows);
+          scanAfter = pageRows.at(-1)!.seq;
+          morePages =
+            pageRows.length === FLUSH_TURNS && scanAfter < fresh.last_seq;
+        }
+        if (!pendingRows.length) break;
+        const batchTurns: FlushTurn[] = [];
+        let batchSize = 0,
+          batchUsed = 0;
+        for (const r of pendingRows) {
+          const text = render(r);
+          if (batchTurns.length && batchSize + text.length > FLUSH_CHARS) break;
+          batchUsed++;
+          batchSize += text.length;
+          if (text)
+            batchTurns.push({
+              seq: r.seq,
+              role: r.role,
+              text,
+              createdAt: r.created_at,
+              forceProposed: !!r.force_proposed,
+            });
+        }
+        pendingRows = pendingRows.slice(batchUsed);
+        for (const u of buildFlushUnits(batchTurns, fresh.chunking)) {
+          check(Number.isSafeInteger(checkSeq), "CONFLICT");
+          const ud = await d.scope.writable(
+            p,
+            fresh.scope_key,
+            unitRetainInput(u, checkSeq++, "proposed"),
+          );
+          check(
+            ud.allowed && (!ud.forceScope || ud.forceScope === fresh.scope_key),
+            "FORBIDDEN",
+          );
+        }
+      }
       const lg = leaseGuard();
-      const [callerCheck] = await fd.db.batch([
+      const [callerCheck, , leaseCheck] = await fd.db.batch([
         stmt(
           "session.caller_check",
           sql`SELECT 1 suspended FROM sp_principals WHERE ref=${p.ref} AND state='suspended' LIMIT 1`,
@@ -902,8 +1010,13 @@ async function flushSession(
           "session.review_mark_flush",
           sql`INSERT OR IGNORE INTO sp_session_review(session_pk,seq) SELECT t.session_pk,t.seq FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${fresh.flushed_seq} AND t.seq<=${fresh.last_seq} AND EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref}) AND (${ownerActiveGuard}) AND (${callerActiveGuard}) AND (${lg})`,
         ),
+        stmt(
+          "session.lease_check",
+          sql`SELECT 1 ok FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref} AND (${ownerActiveGuard}) AND (${callerActiveGuard}) AND (${lg}) AND NOT EXISTS(SELECT 1 FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${fresh.flushed_seq} AND t.seq<=${fresh.last_seq} AND NOT EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq)) LIMIT 1`,
+        ),
       ]);
       check(!callerCheck.rows.length, "FORBIDDEN");
+      check(leaseCheck.rows.length > 0, "CONFLICT");
     }
     if (!units.length) {
       const lg = leaseGuard();
@@ -953,23 +1066,10 @@ async function flushSession(
         (!!expectedProgress &&
           expectedProgress.turn_seq === u.startSeq &&
           progressForceProposed);
-      const unitStatus: MemoryStatus | undefined =
-        flushSettings?.auto_approve_agent_writes && !unitForceProposed
+      const unitStatus: RetainInput["status"] =
+        flushSettings.auto_approve_agent_writes && !unitForceProposed
           ? undefined
           : "proposed";
-      const idempotencyKey =
-        "session:" +
-        fresh.id +
-        ":" +
-        fresh.scope_key +
-        ":" +
-        fresh.session_id +
-        ":" +
-        u.startSeq +
-        ":" +
-        u.endSeq +
-        ":" +
-        u.chunkIdx;
       const lg = leaseGuard();
       const active = sessionActiveGuard(lg);
       const progressGuard =
@@ -979,20 +1079,7 @@ async function flushSession(
       const extraGuard = sql`EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref} AND sx.flushed_seq=${curFlushedSeq}) AND (${ownerActiveGuard}) AND (${lg}) AND (${progressGuard})`;
       const retained = await memories.retain(
         p,
-        {
-          scope: fresh.scope_key,
-          body: u.text,
-          chunk: "none",
-          source: {
-            type: "session",
-            ref: "session:" + fresh.session_id,
-            seq: seqStart + chunksDone,
-          },
-          idempotencyKey,
-          mentionedAt: u.start,
-          status: unitStatus,
-          extractFacts,
-        },
+        unitRetainInput(u, seqStart + chunksDone, unitStatus),
         {
           forceInternal: !!fresh.is_internal,
           forceOwnerRef: fresh.owner_ref,

@@ -957,3 +957,84 @@ test("Round 5 (1) and (2): HTTP concurrent proposed flush returns 409 and mid-fl
       .all(),
   ).toEqual([]);
 });
+
+test("Round 6 A: HTTP flush with status proposed and d1Budget=8 returns 409 CONFLICT when lease expires before marking", async () => {
+  const raw = new Database(":memory:");
+  const db = sqlite(raw);
+  let onBatchHook: ((sqls: string[]) => Promise<void>) | undefined;
+  const meta = (changes = 0, last_row_id = 0) => ({ changes, last_row_id });
+  const prepare = (sql: string, binds: SqlValue[] = []) => ({
+    sql,
+    binds,
+    bind: (...v: SqlValue[]) => prepare(sql, v),
+    all: async () => ({ results: await db.all(sql, binds), meta: meta() }),
+    run: async () => {
+      const r = await db.run(sql, binds);
+      return { results: [], meta: meta(r.changes, r.lastRowId) };
+    },
+  });
+  const env = {
+    DB: {
+      prepare,
+      async batch(list: ReturnType<typeof prepare>[]) {
+        if (onBatchHook) await onBatchHook(list.map((x) => x.sql));
+        return (await db.batch(list.map((x) => ({ name: "", ...x })))).map(
+          (r) => ({ results: r.rows, meta: meta(r.changes, r.lastRowId) }),
+        );
+      },
+    } as unknown as Env["DB"],
+    ASSETS: { fetch: async () => new Response("asset") },
+    SETUP_TOKEN: "s".repeat(32),
+  } as Env;
+  const req = (path: string, token?: string, method = "GET", json?: unknown) =>
+    worker.fetch(
+      new Request("https://spiegel.example.invalid" + path, {
+        method,
+        headers: {
+          ...(token ? { Authorization: "Bearer " + token } : {}),
+          ...(json !== undefined ? { "Content-Type": "application/json" } : {}),
+        },
+        body: json === undefined ? undefined : JSON.stringify(json),
+      }),
+      env,
+    );
+  const { token: ownerTok } = (await (
+    await req("/api/setup", undefined, "POST", { setup_token: "s".repeat(32) })
+  ).json()) as { token: string };
+  await req("/api/settings", ownerTok, "PATCH", {
+    auto_approve_agent_writes: true,
+  });
+  await req("/api/sessions/lease-exp/append", ownerTok, "POST", {
+    scope: "space",
+    messages: [
+      { id: "le1", role: "user", content: "Clean turn awaiting mark" },
+    ],
+  });
+  let expired = false;
+  onBatchHook = async (sqls) => {
+    if (
+      !expired &&
+      sqls.some((s) => s.includes("INSERT OR IGNORE INTO sp_session_review"))
+    ) {
+      expired = true;
+      onBatchHook = undefined;
+      raw.run(
+        "UPDATE sp_queue_locks SET expires_at=0 WHERE name LIKE 'session_flush:%'",
+      );
+    }
+  };
+  const res = await req("/api/sessions/lease-exp/flush", ownerTok, "POST", {
+    scope: ["space"],
+    status: "proposed",
+    d1Budget: 8,
+  });
+  expect(expired).toBe(true);
+  expect(res.status).toBe(409);
+  expect(
+    raw
+      .query(
+        "SELECT * FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='lease-exp')",
+      )
+      .all(),
+  ).toEqual([]);
+});
