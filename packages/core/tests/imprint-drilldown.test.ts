@@ -893,3 +893,55 @@ test("recall.profile_cards selects newest profile + timeline across 4 rows and r
     "Timeline: oldest milestone.",
   ]);
 });
+
+test("P2 R5: 4 newer card:profile rows never crowd out a valid card:timeline", async () => {
+  const { h, db, api } = await base();
+  const baseTime = Date.UTC(2025, 0, 1);
+  const addCard = async (body: string, tag: string, updatedAt: number) => {
+    const id = (
+      await api.retain(owner, {
+        scope: "space",
+        kind: "card",
+        body,
+        tags: [tag],
+      })
+    ).memories[0].id;
+    await db.run("UPDATE sp_memories SET updated_at=? WHERE id=?", [
+      updatedAt,
+      id,
+    ]);
+    return id;
+  };
+  await addCard("Timeline: valid milestone.", "card:timeline", baseTime);
+  for (let i = 1; i <= 4; i++)
+    await addCard(
+      `Profile: revision ${i}.`,
+      "card:profile",
+      baseTime + i * 1000,
+    );
+  await api.retain(owner, {
+    scope: "space",
+    body: "Drydock gantry crane inspection log.",
+  });
+  for (let i = 0; i < 4; i++)
+    await api.retain(owner, {
+      scope: "space",
+      body: `Unrelated berth memo ${i}.`,
+    });
+
+  const res = await api.recall(reader, {
+    query: "drydock gantry crane",
+    includeProfile: true,
+  });
+  const cardBodies = res.memories
+    .filter((m) => m.match_legs.includes("profile"))
+    .map((m) => m.body)
+    .sort();
+  expect(cardBodies).toEqual([
+    "Profile: revision 4.",
+    "Timeline: valid milestone.",
+  ]);
+  const steps = plan(h, "recall.profile_cards");
+  expect(steps.some((x) => x.startsWith("SEARCH v USING"))).toBe(true);
+  expect(steps.some((x) => /^SCAN (m|v|t)\b/.test(x))).toBe(false);
+});
