@@ -31,6 +31,7 @@ import {
   type Authority,
   type MediaAttachmentInput,
   type MediaMimeType,
+  type MemoryExchange,
   type Principal,
   type Spiegel,
 } from "@natsumeaurlia/spiegel-core";
@@ -150,6 +151,15 @@ const rows = z
         internal: z.boolean().optional(),
         authority: z.enum(["stated", "candidate", "observed"]).optional(),
         proposedBy: z.string().max(128).nullable().optional(),
+        exchange: z
+          .object({
+            thread: z.string().min(1).max(4096),
+            exchange: z.number().int(),
+            turn: z.number().int(),
+            piece: z.number().int().min(0),
+            part: z.enum(["whole", "ask", "work", "answer"]),
+          })
+          .optional(),
       })
       .refine(
         (r) => r.internal === undefined || r.internal === internal(r.scope),
@@ -825,6 +835,14 @@ app.get("/api/export", async (c) => {
   admin(c);
   const { api, p, db } = c.var;
   const list = await api.list(p, { ...page(c), limit: 100 });
+  const ids = JSON.stringify(list.items.map((m) => m.id));
+  const exchanges = await read<MemoryExchange & { memory_id: number }>(
+    db,
+    stmt(
+      "export.exchanges",
+      sql`SELECT memory_id,thread,exchange,turn,piece,part FROM sp_memory_exchange WHERE memory_id IN (SELECT value FROM json_each(${ids}))`,
+    ),
+  );
   const sources = await read<{
     memory_id: number;
     source_type: string;
@@ -835,7 +853,7 @@ app.get("/api/export", async (c) => {
     db,
     stmt(
       "export.sources",
-      sql`SELECT memory_id,source_type,source_ref,source_version,visibility_key FROM sp_memory_sources WHERE memory_id IN (SELECT value FROM json_each(${JSON.stringify(list.items.map((m) => m.id))}))`,
+      sql`SELECT memory_id,source_type,source_ref,source_version,visibility_key FROM sp_memory_sources WHERE memory_id IN (SELECT value FROM json_each(${ids}))`,
     ),
   );
   // A line can carry one source, and import sets is_internal by the scope name. Memories that
@@ -853,7 +871,9 @@ app.get("/api/export", async (c) => {
   return c.body(
     items
       .map((m) => {
-        const s = sources.find((x) => x.memory_id === m.id);
+        const s = sources.find((x) => x.memory_id === m.id),
+          { memory_id: _id, ...exchange } =
+            exchanges.find((x) => x.memory_id === m.id) ?? {};
         return (
           JSON.stringify({
             scope: m.scope,
@@ -879,6 +899,7 @@ app.get("/api/export", async (c) => {
               version: s.source_version ?? undefined,
               visibilityKey: s.visibility_key,
             },
+            exchange: _id === undefined ? undefined : exchange,
             idempotencyKey: "export:" + m.id + ":" + m.version,
           }) + "\n"
         );
@@ -949,9 +970,15 @@ app.post("/api/import", async (c) => {
   }
   const results = [];
   try {
-    for (const { internal: _flag, authority, proposedBy, ...i } of list)
+    for (const {
+      internal: _flag,
+      authority,
+      proposedBy,
+      exchange,
+      ...i
+    } of list)
       results.push(
-        await api.admin.importMemory(p, i, { authority, proposedBy }),
+        await api.admin.importMemory(p, i, { authority, proposedBy, exchange }),
       );
   } finally {
     await write(db, audit(p.ref, "import", results.length));

@@ -253,6 +253,8 @@ try {
       "recall.frame": "SEARCH s USING INTEGER PRIMARY KEY",
       "recall.exchange": "SEARCH x USING INDEX idx_sp_memory_exchange",
       "recall.drilldown": "SEARCH m USING INTEGER PRIMARY KEY",
+      "recall.opening": "SEARCH m USING INDEX idx_sp_memories_",
+      "recall.within": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.profile_cards": "SEARCH ",
       "session.search": "SEARCH t USING INTEGER PRIMARY KEY",
       "session.flush_due": "SEARCH s USING INDEX idx_sp_sessions_flush",
@@ -348,6 +350,9 @@ try {
         /^schema\.0014\.\d+$/.test(name) &&
         /^SCAN (?:sp_memories|sp_audit_log)\b/.test(detail)
       )
+        return true;
+      // One-time migration 0016 check that nobody chose the search settings by hand.
+      if (name === "schema.0016.3" && /^SCAN sp_audit_log\b/.test(detail))
         return true;
       if (isConstantFalse(sql)) return true;
       return false;

@@ -1,4 +1,5 @@
 import type { SessionsApi } from "./session-store";
+import type { ExchangePart } from "./sessions";
 
 export interface SpiegelDeps {
   db: SqlDriver;
@@ -1162,8 +1163,20 @@ export interface AdminApi {
   importMemory(
     p: Principal,
     i: RetainInput,
-    meta?: { authority?: Authority; proposedBy?: string | null },
+    meta?: {
+      authority?: Authority;
+      proposedBy?: string | null;
+      exchange?: MemoryExchange;
+    },
   ): Promise<RetainResult>;
+}
+/** Where a memory sits in its conversation. */
+export interface MemoryExchange {
+  thread: string;
+  exchange: number;
+  turn: number;
+  piece: number;
+  part: ExchangePart;
 }
 export interface Health {
   fallback_rate: number | null;

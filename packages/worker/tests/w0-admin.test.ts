@@ -550,3 +550,65 @@ test("R4-4: GET /api/principals after seeks raw b64:-prefixed refs and rejects c
   }
   expect(walked).toEqual(["b64:YWJj", "b64:bot", "bot name", "owner"]);
 });
+
+test("an exported conversation still shows its requests and replies after an import", async () => {
+  const boot = async () => {
+    const h = makeInstance(),
+      { token } = (await (
+        await h.req("/api/setup", undefined, "POST", {
+          setup_token: "s".repeat(32),
+        })
+      ).json()) as any;
+    return { ...h, token: token as string };
+  };
+  const a = await boot(),
+    b = await boot();
+  const said = [
+    ["user", "Which crate holds the brass lanterns for the harbour festival?"],
+    ["assistant", "Let me look through the inventory sheets. ".repeat(60)],
+    ["assistant", "The brass lanterns are in crate 42 by the north door."],
+    ["user", "Please move them to the pier before noon tomorrow."],
+    ["assistant", "They are booked on the ten o'clock cart."],
+  ];
+  await a.req("/api/settings", a.token, "PATCH", {
+    auto_approve_agent_writes: true,
+  });
+  await a.req("/api/sessions/lamps/append", a.token, "POST", {
+    scope: "space",
+    turnEnd: true,
+    messages: said.map(([role, content], i) => ({
+      id: "m" + i,
+      role,
+      content,
+      createdAt: Date.now() - 60_000 + i * 1000,
+    })),
+  });
+  await a.req("/api/sessions/lamps/flush", a.token, "POST", { force: true });
+  const lines = await (await a.req("/api/export", a.token)).text();
+  expect(lines.trim().split("\n").length).toBeGreaterThan(1);
+  const send = (text: string) =>
+    b.req("/api/import", b.token, "POST", text, "application/x-ndjson");
+  expect((await send(lines)).status).toBe(200);
+  // The same file again adds nothing.
+  expect((await send(lines)).status).toBe(200);
+
+  const ask = async (h: typeof a) => {
+    const res = (await (
+      await h.req("/api/recall", h.token, "POST", {
+        query: "brass lanterns crate",
+        scope: ["space"],
+        frame: "exchange",
+        limit: 1,
+      })
+    ).json()) as any;
+    const { ids: _ids, ...beside } = res.memories[0].exchange;
+    return [res.memories[0].body, ...Object.values(beside)].sort();
+  };
+  const there = await ask(b);
+  expect(there).toEqual(await ask(a));
+  expect(there).toHaveLength(3);
+
+  const [row] = lines.trim().split("\n");
+  const bad = { ...JSON.parse(row!), exchange: { thread: "x", part: "none" } };
+  expect((await send(JSON.stringify(bad))).status).toBe(400);
+});

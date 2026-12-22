@@ -350,7 +350,7 @@ export const cellSchema: readonly string[] = [
 // Generated from migrations/0016_exchanges.sql.
 export const exchangesSchema = [
   "CREATE TABLE IF NOT EXISTS sp_memory_exchange (\n  memory_id INTEGER PRIMARY KEY REFERENCES sp_memories(id) ON DELETE CASCADE,\n  thread TEXT NOT NULL,\n  exchange INTEGER NOT NULL,\n  turn INTEGER NOT NULL,\n  piece INTEGER NOT NULL DEFAULT 0,\n  part TEXT NOT NULL CHECK (part IN ('whole', 'ask', 'work', 'answer'))\n);",
-  "CREATE INDEX IF NOT EXISTS idx_sp_memory_exchange\n  ON sp_memory_exchange(thread, exchange, turn, piece);",
+  "CREATE INDEX IF NOT EXISTS idx_sp_memory_exchange\n  ON sp_memory_exchange(thread, exchange, part, piece, turn);",
   "CREATE TABLE IF NOT EXISTS sp_session_exchange (\n  session_pk INTEGER PRIMARY KEY REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  open INTEGER,\n  by_exchange INTEGER NOT NULL DEFAULT 1 CHECK (by_exchange IN (0, 1))\n);",
   "UPDATE sp_settings SET rerank_mode='on', search_daily_calls=2000, search_daily_tokens=10000000\nWHERE id=1 AND consent_at IS NULL AND rerank_mode='off' AND search_daily_calls=500 AND search_daily_tokens=500000 AND consent_generation=0\n  AND NOT EXISTS (SELECT 1 FROM sp_audit_log WHERE action IN ('consent.grant', 'consent.withdraw')\n    OR (action='settings.update' AND (target LIKE '%rerank_mode%' OR target LIKE '%search_daily_%')))\n  AND NOT EXISTS (SELECT 1 FROM sp_migrations WHERE name='0016_exchanges');",
   "INSERT OR IGNORE INTO sp_migrations (name) VALUES ('0016_exchanges');",

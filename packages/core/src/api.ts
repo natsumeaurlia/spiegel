@@ -2,6 +2,7 @@ import type {
   SpiegelDeps,
   Principal,
   Authority,
+  MemoryExchange,
   CellMode,
   RetainInput,
   RetainResult,
@@ -1446,23 +1447,33 @@ function admin(d: SpiegelDeps): AdminApi {
     async importMemory(
       p: Principal,
       i: RetainInput,
-      meta?: { authority?: Authority; proposedBy?: string | null },
+      meta?: {
+        authority?: Authority;
+        proposedBy?: string | null;
+        exchange?: MemoryExchange;
+      },
     ): Promise<RetainResult> {
       requireOwnerAdmin(p);
       if (meta?.proposedBy !== undefined && meta?.proposedBy !== null)
         check(validPrincipalRef(meta.proposedBy, true));
+      // The numbers of a conversation elsewhere must not run into those of one that goes on here.
+      const exchange = meta?.exchange && {
+        ...meta.exchange,
+        thread: "import:" + meta.exchange.thread,
+      };
       if (meta?.authority === "observed")
         return store(d).retain(p, i, {
           forceAuthority: "observed",
           author: meta.proposedBy?.trim() || p.ref,
+          exchange,
         });
       if (meta?.authority === "candidate")
         return store(d).retain(
           p,
           { ...i, status: "proposed" },
-          { author: meta.proposedBy?.trim() || p.ref },
+          { author: meta.proposedBy?.trim() || p.ref, exchange },
         );
-      return store(d).retain(p, i);
+      return store(d).retain(p, i, { exchange });
     },
   };
 }

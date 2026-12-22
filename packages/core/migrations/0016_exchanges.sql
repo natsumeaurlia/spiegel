@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS sp_memory_exchange (
   part TEXT NOT NULL CHECK (part IN ('whole', 'ask', 'work', 'answer'))
 );
 CREATE INDEX IF NOT EXISTS idx_sp_memory_exchange
-  ON sp_memory_exchange(thread, exchange, turn, piece);
+  ON sp_memory_exchange(thread, exchange, part, piece, turn);
 -- Where the next flush of a session goes on: the exchange its last flushed turn belongs to, and whether a turn stored in
 -- part was cut by exchange. Both outlive the memories, which a person can forget at any time.
 CREATE TABLE IF NOT EXISTS sp_session_exchange (
