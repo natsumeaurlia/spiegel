@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Phase 0 S6 (Benchmark Guardrails, Replay Export & Scaffolding)
+
+- Hardened `scripts/no-benchmark-strings.ts` to cover the new coding and stream benchmark suites, `.mjs`/`.toml`/`.md`/`.py` extensions, and `benchmarks/registry.json` forbidden IDs/fragments.
+- Added text-free candidate/rank/logit replay export (`candidates` and optional NDJSON via `replayPath` / `SPIEGEL_REPLAY_OUT`) to `benchmarks/amb/spiegel_bridge.ts`.
+- Added `benchmarks/registry.json`, `benchmarks/lib/` (deterministic cluster-paired bootstrap, Wilson intervals, leakage metrics, resumable hash-locked JSONL ledger, model-free gate replay, tests), and dry-run/approval-gated scaffolding under `benchmarks/coding/`, `benchmarks/stream/`, and `benchmarks/spikes/` (S1–S4, not deployed).
+
 ### Phase 0 S5 (Recall Read Reduction)
 
 - Rewrote `leg.ident`, `leg.body_strict`, `leg.body_loose` (bounded FTS-first CTEs with pigeonhole/df-capped `body_loose`), `recall.imprint` (single-pass bounded `imprintRowsQuery` scored with `imprintLeg`, skipping the separate `recall.profile_df` round trip), `graph.G1` (materialized `top_e`/`cand` before `visible()`), and `recall.recheck` (`json_each` join instead of `MULTI-INDEX OR`), with `runtime.legacyReads: true` kept as a rollback flag.

@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "frozen_baseline_commit": "ed0d14a",
+  "forbidden_ids": [],
+  "forbidden_fragments": [],
+  "gates": {
+    "improved_ci_lb": 0,
+    "non_inferiority_lb": -0.02,
+    "min_paired_n_for_non_inferiority": 982,
+    "max_variants_per_change": 3,
+    "zero_leaks": true
+  },
+  "suites": {
+    "jp": {
+      "path": "benchmarks/jp",
+      "license": "MIT",
+      "cost_tier": "free",
+      "sealed": false,
+      "splits": {
+        "core": 85,
+        "structural": 21
+      },
+      "forbidden_ids": [],
+      "forbidden_fragments": []
+    },
+    "amb-precision": {
+      "path": "benchmarks/amb",
+      "license": "upstream-benchmark",
+      "cost_tier": "free",
+      "sealed": false,
+      "disclosure": "dev-only; no held-out split exists",
+      "splits": {
+        "dev": 77
+      },
+      "scale_ladder": [35, 50, 100, 200, 350, 3500, 25008],
+      "forbidden_ids": [],
+      "forbidden_fragments": []
+    },
+    "amb-locomo": {
+      "path": "benchmarks/amb",
+      "license": "upstream-benchmark",
+      "cost_tier": "free",
+      "sealed": true,
+      "seal_policy": "one-shot per release on heldout split",
+      "splits": {
+        "dev_conversations": 5,
+        "dev_queries": 739,
+        "heldout_conversations": 5
+      },
+      "forbidden_ids": [],
+      "forbidden_fragments": []
+    },
+    "amb-longmemeval": {
+      "path": "benchmarks/amb",
+      "license": "upstream-benchmark",
+      "cost_tier": "free",
+      "sealed": true,
+      "seal_policy": "one-shot per release on heldout split",
+      "splits": {
+        "dev_conversations": 100,
+        "heldout_conversations": 379
+      },
+      "forbidden_ids": [],
+      "forbidden_fragments": []
+    },
+    "amb-recall-eval": {
+      "path": "benchmarks/amb",
+      "license": "upstream-benchmark",
+      "cost_tier": "free",
+      "sealed": true,
+      "seal_policy": "one-shot per release on heldout splits; pt is 100% unseen",
+      "datasets": {
+        "funes-memory": {
+          "dev": 72,
+          "heldout": 168
+        },
+        "swe-chat-zh": {
+          "dev": 30,
+          "heldout": 70
+        },
+        "swe-chat-pt": {
+          "dev": 0,
+          "heldout": 36
+        }
+      },
+      "forbidden_ids": [],
+      "forbidden_fragments": []
+    },
+    "coding-sdebench": {
+      "path": "benchmarks/coding",
+      "upstream_commit": "52bcb159492d951ab2265f0fbd213357fb6255cc",
+      "license": "upstream-benchmark",
+      "cost_tier": "paid",
+      "est_usd_per_run": [11.5, 38.7],
+      "repeats": 3,
+      "requires_owner_approval": true,
+      "sealed": false,
+      "splits": {
+        "total": 61,
+        "history": 27,
+        "conversation": 27,
+        "amended": 6,
+        "other": 1
+      },
+      "forbidden_ids": [],
+      "forbidden_fragments": []
+    },
+    "stream-triagebench": {
+      "path": "benchmarks/stream",
+      "license": "upstream-benchmark",
+      "cost_tier": "paid_or_local",
+      "requires_owner_approval_for_paid": true,
+      "sealed": true,
+      "seal_policy": "hidden split requires workflow approval and matching run fingerprint; aggregate metrics only",
+      "splits": {
+        "smoke": "local-dev",
+        "stream": "dev",
+        "hidden": "sealed-one-shot"
+      },
+      "forbidden_ids": [],
+      "forbidden_fragments": []
+    }
+  }
+}

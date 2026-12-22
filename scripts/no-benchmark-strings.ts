@@ -1,10 +1,14 @@
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 const deny =
-  /precision[-_ ]?mem(?:ory)?[-_ ]?bench|locomo(?:[-_]?fixed)?|long[-_]?mem[-_]?eval|recall[-_]eval|funes-memory|swe-chat-(?:zh|pt)|conv-\d{2}\b/i;
+  /precision[-_ ]?mem(?:ory)?[-_ ]?bench|locomo(?:[-_]?fixed)?|long[-_]?mem[-_]?eval|recall[-_]eval|funes-memory|swe-chat-(?:zh|pt)|sde[-_ ]?bench|triage[-_ ]?bench|conv-\d{2}\b/i;
 const files = [
-  ...new Bun.Glob("packages/**/*.{ts,tsx,js,css,html,sql,json}").scanSync("."),
-  ...new Bun.Glob("deploy/**/*.json").scanSync("."),
+  ...new Bun.Glob(
+    "packages/**/*.{ts,tsx,js,mjs,css,html,sql,json,toml,md,py}",
+  ).scanSync("."),
+  ...new Bun.Glob("deploy/**/*.{json,jsonc,toml,mjs,js,ts,md,py}").scanSync(
+    ".",
+  ),
   "wrangler.jsonc",
 ].filter((f) => !/(?:dist|node_modules)\//.test(f));
 const home = process.env.AMB_BENCH_HOME ?? process.env.B;
@@ -31,7 +35,34 @@ if (home) {
   if (!guard.ids.length || !guard.fragments.length) throw Error("Empty guard");
 }
 const ids = new Set(guard.ids),
-  fragments = new Set(guard.fragments);
+  fragments = new Set(guard.fragments),
+  registryFragments: string[] = [];
+if (existsSync("benchmarks/registry.json")) {
+  const reg = JSON.parse(readFileSync("benchmarks/registry.json", "utf8")) as {
+    forbidden_ids?: unknown;
+    forbidden_fragments?: unknown;
+    suites?: Record<
+      string,
+      { forbidden_ids?: unknown; forbidden_fragments?: unknown }
+    >;
+  };
+  const addIds = (list: unknown) => {
+    if (Array.isArray(list))
+      for (const v of list) if (typeof v === "string" && v) ids.add(v);
+  };
+  const addFragments = (list: unknown) => {
+    if (Array.isArray(list))
+      for (const v of list)
+        if (typeof v === "string" && v.length >= 6) registryFragments.push(v);
+  };
+  addIds(reg.forbidden_ids);
+  addFragments(reg.forbidden_fragments);
+  if (reg.suites && typeof reg.suites === "object")
+    for (const suite of Object.values(reg.suites)) {
+      addIds(suite?.forbidden_ids);
+      addFragments(suite?.forbidden_fragments);
+    }
+}
 for (const path of files) {
   const source = readFileSync(path, "utf8");
   // Ignore two standardized JSON property names that collide with prose. Every value remains in scope.
@@ -45,12 +76,15 @@ for (const path of files) {
     for (let i = 0; i <= body.length - 12; i++)
       if (fragments.has(body.slice(i, i + 12)))
         throw Error(path + " contains a query fragment at " + i);
+  for (const frag of registryFragments)
+    if (body.includes(frag))
+      throw Error(path + " contains a registry fragment at " + frag);
 }
 console.log(
   files.length,
   "files,",
   ids.size,
   "development IDs and",
-  fragments.size,
+  fragments.size + registryFragments.length,
   "fragments checked",
 );

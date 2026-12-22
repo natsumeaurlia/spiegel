@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createInterface } from "node:readline";
-import { existsSync, renameSync, unlinkSync } from "node:fs";
+import { appendFileSync, existsSync, renameSync, unlinkSync } from "node:fs";
 import { sqlite } from "../../packages/core/src/drivers/sqlite";
 import { store } from "../../packages/core/src/store";
 import { ensureSchema } from "../../packages/core/src/schema";
@@ -49,6 +49,7 @@ function baseline(
 }
 interface Input {
   path: string;
+  replayPath?: string;
   documents: RetainInput[];
   queries: (RecallRequest & { scope: string[] })[];
   config: SpiegelConfig;
@@ -193,7 +194,8 @@ async function search(
     );
   }
   const result = [];
-  for (const req of input.queries) {
+  const replayOut = input.replayPath || process.env.SPIEGEL_REPLAY_OUT || "";
+  for (const [queryIndex, req] of input.queries.entries()) {
     const t = performance.now();
     const r = await recall(d, principal(req.scope[0]), req, {
       baseline: input.port ? baseline : undefined,
@@ -216,6 +218,37 @@ async function search(
         ? [[x.source_ref, x.source_seq, fr]]
         : [];
     });
+    const leaks = [
+      ...r.memories,
+      ...(extra.context ?? []),
+      ...r.open_questions,
+    ].filter((m) => m.scope !== req.scope[0]).length;
+    const degraded = Object.values(r.degraded).some(Boolean);
+    const candidates = (r.explain?.results ?? []).map((x) => ({
+      id: x.id,
+      ref: input.documents[x.id - 1]?.source?.ref ?? null,
+      seq: input.documents[x.id - 1]?.source?.seq ?? null,
+      score: x.score,
+      rrf: x.rrf,
+      convex: x.convex,
+      ln_e: x.ln_e ?? null,
+      rerank_logit: x.rerank_logit,
+      rule: x.rule,
+      legs: x.legs,
+    }));
+    if (replayOut)
+      appendFileSync(
+        replayOut,
+        JSON.stringify({
+          index: queryIndex,
+          abstained: r.abstained,
+          gate: r.explain?.gate ?? null,
+          rt: r.explain?.d1_round_trips ?? null,
+          leaks,
+          degraded,
+          candidates,
+        }) + "\n",
+      );
     result.push({
       hits,
       context,
@@ -226,14 +259,10 @@ async function search(
         x.score,
       ]),
       ms: performance.now() - t,
-      leaks: [
-        ...r.memories,
-        ...(extra.context ?? []),
-        ...r.open_questions,
-      ].filter((m) => m.scope !== req.scope[0]).length,
+      leaks,
       reason: r.abstained,
       rt: r.explain?.d1_round_trips,
-      degraded: Object.values(r.degraded).some(Boolean),
+      degraded,
       logits: r.explain?.results
         .filter((x) => x.rerank_logit !== null)
         .map((x) => [input.documents[x.id - 1]?.source?.ref, x.rerank_logit]),
@@ -241,6 +270,7 @@ async function search(
       evidence: [...r.memories, ...(extra.context ?? [])].map(
         (x) => x.evidence + ":" + x.match_legs.join("+"),
       ),
+      candidates,
     });
   }
   h.close();
