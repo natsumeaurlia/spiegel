@@ -17,6 +17,7 @@ const api = {
   retain: echo,
   brief: echo,
   reflect: echo,
+  undo: echo,
   reportUse: echo,
   skills: { list: echo, get: echo },
   decisions: { auditTrajectory: echo, distill: echo },
@@ -70,7 +71,12 @@ test("MCP omits null options only at the top level and requires IDs", async () =
 });
 test("MCP schemas omit unconstrained object flags and implementation limits", async () => {
   const { result } = await (
-    await mcp(api, p, { jsonrpc: "2.0", method: "tools/list" })
+    await mcp(
+      api,
+      p,
+      { jsonrpc: "2.0", method: "tools/list" },
+      { toolset: "full" },
+    )
   ).json();
   const json = JSON.stringify(result);
   expect(json).not.toMatch(/additionalProperties|9007199254740991|"type":\[/);
@@ -188,7 +194,12 @@ test("MCP accepts frame and frameTokens and omits null options", async () => {
 });
 test("MCP exposes audit_trajectory and distill with strict schemas", async () => {
   const { result } = await (
-    await mcp(api, p, { jsonrpc: "2.0", method: "tools/list" })
+    await mcp(
+      api,
+      p,
+      { jsonrpc: "2.0", method: "tools/list" },
+      { toolset: "full" },
+    )
   ).json();
   const names = result.tools.map((t: { name: string }) => t.name);
   expect(names).toContain("spiegel_audit_trajectory");
@@ -317,7 +328,12 @@ function* paths(s: Schema, at: Key[] = []): Generator<[Key[], Schema]> {
 }
 test("every tool accepts exactly what tools/list publishes, at every depth", async () => {
   const { result } = await (
-    await mcp(api, p, { jsonrpc: "2.0", method: "tools/list" })
+    await mcp(
+      api,
+      p,
+      { jsonrpc: "2.0", method: "tools/list" },
+      { toolset: "full" },
+    )
   ).json();
   // Every type and enum the schemas publish, with each bound and the value either side of it.
   const pool: unknown[] = [
@@ -352,6 +368,8 @@ test("every tool accepts exactly what tools/list publishes, at every depth", asy
     ]),
   );
   for (const tool of result.tools as { name: string; inputSchema: Schema }[]) {
+    // spiegel_observe is a union of { undo } and { scope, body }; tested explicitly in events.test.ts.
+    if (tool.name === "spiegel_observe") continue;
     const s = tool.inputSchema;
     expect(fits(s, sample(s))).toBe(true);
     for (const [path, leaf] of paths(s)) {
@@ -446,10 +464,15 @@ test("session tools pass their arguments on and need the matching grant", async 
     scopeKeys: ["s"],
     grants: ["read"],
   };
-  const listed = await mcp(api, reader, {
-    jsonrpc: "2.0",
-    method: "tools/list",
-  });
+  const listed = await mcp(
+    api,
+    reader,
+    {
+      jsonrpc: "2.0",
+      method: "tools/list",
+    },
+    { toolset: "full" },
+  );
   const names = (await listed.json()).result.tools.map(
     (t: { name: string }) => t.name,
   );
@@ -502,6 +525,7 @@ test("MCP reflect passes its options on and rejects out-of-range budgets", async
     api,
     { kind: "agent", ref: "agent", scopeKeys: ["s"], grants: ["read"] },
     { jsonrpc: "2.0", method: "tools/list" },
+    { toolset: "full" },
   );
   expect(
     (await reader.json()).result.tools.map((t: { name: string }) => t.name),
@@ -517,7 +541,12 @@ test("MCP published schemas match real SQLite-backed core boundaries", async () 
   });
   const owner: Principal = { kind: "owner", ref: "owner", scopeKeys: ["s"] };
   const listed = (await (
-    await mcp(realApi, owner, { jsonrpc: "2.0", method: "tools/list" })
+    await mcp(
+      realApi,
+      owner,
+      { jsonrpc: "2.0", method: "tools/list" },
+      { toolset: "full" },
+    )
   ).json()) as {
     result: { tools: { name: string; inputSchema: Schema }[] };
   };

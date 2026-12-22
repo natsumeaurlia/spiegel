@@ -10,7 +10,8 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@natsumeaurlia/spiegel-core": "workspace:*"
+    "@natsumeaurlia/spiegel-core": "workspace:*",
+    "@natsumeaurlia/spiegel-harness": "workspace:*"
   },
   "scripts": {
     "build": "bun build src/index.ts --outfile dist/spiegel.js --target node"

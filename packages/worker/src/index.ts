@@ -48,6 +48,7 @@ import {
   audit,
 } from "./auth";
 import { mcp, versions } from "./mcp";
+import { handleEvents } from "./events";
 const schemas = new WeakMap<Env["DB"], Promise<void>>();
 async function open(e: Env, key: Env["DB"] = e.DB) {
   const ctx = service(e);
@@ -380,6 +381,7 @@ app.post("/mcp", (c) => {
   const version = c.req.header("MCP-Protocol-Version");
   check(!version || versions.includes(version));
   return mcp(c.var.api, c.var.p, c.var.body, {
+    toolset: c.req.query("tools") === "full" ? "full" : "slim",
     autoApprove: async () =>
       (await settings(c.var.deps)).auto_approve_agent_writes,
     isolateOwner: true,
@@ -643,6 +645,10 @@ app.post(
 app.post(
   "/api/usage",
   done((api, p, b) => api.reportUse(p, b)),
+);
+app.post(
+  "/api/events",
+  json((api, p, b, c) => handleEvents(api, c.var.deps, p, b)),
 );
 app.get(
   "/api/stats",

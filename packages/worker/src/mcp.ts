@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isExternalCopy } from "@natsumeaurlia/spiegel-harness/protocol";
 import {
   check,
   boundary,
@@ -13,7 +14,27 @@ import {
   type Spiegel,
   type UndoTarget,
 } from "@natsumeaurlia/spiegel-core";
-export const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
+export const versions = [
+  "2025-11-25",
+  "2025-06-18",
+  "2025-03-26",
+  "2026-07-28",
+];
+const SLIM_TOOLS = new Set([
+  "recall",
+  "reflect",
+  "get_memory",
+  "search_sessions",
+  "observe",
+]);
+const EXTERNAL_SOURCE_TYPES = new Set([
+  "web",
+  "issue",
+  "pr",
+  "comment",
+  "email",
+  "external",
+]);
 const str = z.string(),
   strs = z.array(str),
   ids = z.union([
@@ -292,6 +313,132 @@ const tools = {
       ),
     "write",
   ),
+  observe: tool(
+    z.looseObject({
+      scope: str.optional(),
+      body: str.optional(),
+      title: str.optional(),
+      kind: z.enum(kinds).optional(),
+      tags: strs.optional(),
+      supersedes: z
+        .array(z.looseObject({ id: ids, version: ids }))
+        .max(16)
+        .optional(),
+      source: z
+        .looseObject({
+          ref: str,
+          seq: z.int().optional(),
+          type: str.optional(),
+          version: str.optional(),
+          visibilityKey: str.nullable().optional(),
+        })
+        .optional(),
+      externalTexts: strs.max(32).optional(),
+      undo: z
+        .looseObject({
+          commit: ids.optional(),
+          memory: ids.optional(),
+          run: str.optional(),
+        })
+        .optional(),
+      mentionedAt: str.optional(),
+      occurred: z
+        .looseObject({ start: str.optional(), end: str.optional() })
+        .optional(),
+      valid: z
+        .looseObject({ from: str.optional(), until: str.optional() })
+        .optional(),
+      idempotencyKey: msgName.optional(),
+    }),
+    async (api, p, a, ctx) => {
+      const known = new Set([
+        "scope",
+        "body",
+        "title",
+        "kind",
+        "tags",
+        "supersedes",
+        "source",
+        "externalTexts",
+        "undo",
+        "mentionedAt",
+        "occurred",
+        "valid",
+        "idempotencyKey",
+      ]);
+      const ignored = Object.keys(a).filter(
+        (k) => (a as Record<string, unknown>)[k] !== undefined && !known.has(k),
+      );
+      if (a.undo && a.body === undefined) {
+        const target = Object.fromEntries(
+          Object.entries({
+            commit: a.undo.commit,
+            memory: a.undo.memory,
+            run: a.undo.run,
+          }).filter(([, v]) => v !== undefined),
+        ) as UndoTarget;
+        const undone = await api.undo(p, target);
+        return ignored.length ? { ...undone, ignored } : undone;
+      }
+      check(typeof a.scope === "string" && typeof a.body === "string");
+      const externalCopy = isExternalCopy(a.body, a.externalTexts ?? [], 12);
+      const sourceType = a.source?.type?.toLowerCase();
+      const isExternal =
+        externalCopy ||
+        (sourceType !== undefined && EXTERNAL_SOURCE_TYPES.has(sourceType));
+      const auto = await ctx.autoApprove();
+      const input: RetainInput = {
+        scope: a.scope,
+        body: a.body,
+        ...(a.title !== undefined ? { title: a.title } : {}),
+        kind: isExternal ? "observation" : (a.kind ?? "observation"),
+        ...(a.tags !== undefined ? { tags: a.tags } : {}),
+        ...(a.supersedes !== undefined && !isExternal
+          ? {
+              supersedes: a.supersedes.map(({ id, version }) => ({
+                id,
+                version,
+              })),
+            }
+          : {}),
+        ...(isExternal
+          ? {
+              source: {
+                ref: a.source?.ref ?? "external:detected",
+                type: a.source?.type ?? "external",
+                ...(a.source?.seq !== undefined ? { seq: a.source.seq } : {}),
+                ...(a.source?.version !== undefined
+                  ? { version: a.source.version }
+                  : {}),
+                ...(a.source?.visibilityKey !== undefined
+                  ? { visibilityKey: a.source.visibilityKey }
+                  : {}),
+              },
+            }
+          : a.source !== undefined
+            ? { source: pickSource(a.source, true) }
+            : {}),
+        ...(a.mentionedAt !== undefined ? { mentionedAt: a.mentionedAt } : {}),
+        ...(a.occurred !== undefined
+          ? { occurred: { start: a.occurred.start, end: a.occurred.end } }
+          : {}),
+        ...(a.valid !== undefined
+          ? { valid: { from: a.valid.from, until: a.valid.until } }
+          : {}),
+        ...(a.idempotencyKey !== undefined
+          ? { idempotencyKey: a.idempotencyKey }
+          : {}),
+        ...(!auto ? { status: "proposed" } : {}),
+      };
+      const saved = await ctx.retain(p, input, auto && !isExternal);
+      return {
+        ...saved,
+        ...(externalCopy ? { downgraded: "external" } : {}),
+        ...(ignored.length ? { ignored } : {}),
+      };
+    },
+    "write",
+  ),
   get_memory: tool(z.looseObject({ id: ids }), (api, p, a) => api.get(p, a.id)),
   report_use: tool(
     z.looseObject({
@@ -488,6 +635,8 @@ const about: Partial<Record<keyof typeof tools, string>> = {
   retain:
     "save a memory in an authorized scope. It applies at once, and the commit_id in the answer is what spiegel_undo takes back. To replace older memories, name them in supersedes with the version you read; they stay hidden while the new one is in force. Text from a web page, issue, pull request, comment or e-mail needs source.type; it is kept as a note and directs nobody",
   undo: "take back what you saved by mistake: give exactly one of commit, memory or run. Whatever it replaced is in force again",
+  observe:
+    "record an observation, correction or note in an authorized scope (external text matching 12+ consecutive words is downgraded to external observation), or pass undo to revert a commit, memory or run",
   distill:
     "scan a session transcript and extract durable long-term memories that it states word for word. Send turns as an array with roles, because only what the user typed can become a rule. Everything one call stores shares the run it returns, which spiegel_undo takes back",
   list_sessions:
@@ -547,6 +696,7 @@ const listed = Object.entries(tools).map(([name, t]) => {
 export interface McpOptions {
   autoApprove?: boolean | (() => boolean | Promise<boolean>);
   isolateOwner?: boolean;
+  toolset?: "slim" | "full";
   retain?: (
     p: Principal,
     input: RetainInput,
@@ -601,10 +751,19 @@ export async function mcp(
     });
   }
   if (b.method === "ping") return ok({});
-  if (b.method === "tools/list")
+  if (b.method === "tools/list") {
+    const mode = opts.toolset ?? "slim";
     return ok({
-      tools: listed.filter((t) => can(p, t.grant)).map((t) => t.tool),
+      tools: listed
+        .filter(
+          (t) =>
+            can(p, t.grant) &&
+            (mode === "full" ||
+              SLIM_TOOLS.has(t.tool.name.replace("spiegel_", ""))),
+        )
+        .map((t) => t.tool),
     });
+  }
   if (b.method !== "tools/call") return error(-32601, "Method not found");
   const key = b.params?.name?.match(/^spiegel_(\w+)$/)?.[1] ?? "";
   const t = Object.hasOwn(tools, key)

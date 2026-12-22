@@ -160,8 +160,22 @@ test("the plugin's MCP mode keeps its contract with /mcp", async () => {
 test("tool names and fields of /mcp stay as published", async () => {
   const s = await setup();
   try {
-    const { result } = await s.body(
+    const slim = await s.body(
       await s.send("/mcp", s.agent, {
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/list",
+      }),
+    );
+    expect(slim.result.tools.map((t: any) => t.name).sort()).toEqual([
+      "spiegel_get_memory",
+      "spiegel_observe",
+      "spiegel_recall",
+      "spiegel_reflect",
+      "spiegel_search_sessions",
+    ]);
+    const { result } = await s.body(
+      await s.send("/mcp?tools=full", s.agent, {
         jsonrpc: "2.0",
         id: 1,
         method: "tools/list",
@@ -176,9 +190,11 @@ test("tool names and fields of /mcp stay as published", async () => {
         ],
       ]),
     );
-    // Phase 0.5 adds one tool and one field. The rest stays as published.
-    const { undo, ...rest } = fields as Record<string, string[]>;
+    // Phase 0.5 adds undo and supersedes; Phase 3 adds observe. The rest stays as published.
+    const { undo, observe, ...rest } = fields as Record<string, string[]>;
     expect(undo).toEqual(["commit,memory,run", ""]);
+    expect(observe[0]).toContain("undo");
+    expect(observe[0]).toContain("externalTexts");
     const before = rest.retain[0].replace(",supersedes", "");
     expect(before).not.toBe(rest.retain[0]);
     expect({ ...rest, retain: [before, rest.retain[1]] }).toMatchSnapshot();

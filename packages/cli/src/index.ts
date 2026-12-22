@@ -15,11 +15,13 @@ import {
   type UndoResult,
 } from "@natsumeaurlia/spiegel-core";
 import { deploy } from "./deploy";
+import { indexGit, readGitCommits } from "./git";
+import { replayGuardsOnCommits } from "@natsumeaurlia/spiegel-harness/guard";
 const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|reflect|brief|recent|undo|mode|dream|health|sync|principals|revoke|sessions|deploy [--free] [--url URL] [--json]\nrecent [--scope SCOPE] [--limit N] [--cursor TOKEN] lists what applied without a person\nundo c12 | m34 | s5 | RUN takes back one change, one memory, one skill version or a whole run\nmode [SCOPE auto|approve] shows or sets which scopes wait for a person\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor TOKEN | --after REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+  "spiegel retain|recall|reflect|brief|recent|undo|mode|dream|health|sync|principals|revoke|sessions|index-git|init|doctor|verify|deploy [--free] [--url URL] [--json]\nindex-git --scope SCOPE [--repo PATH] [--diff] [--max-commits N] indexes commits without author/email, deduped by patch-id\ninit prints starter config and hook template (0600); doctor [--live] checks Node >=20, hook bundle, and local health\nverify [--replay N] [--repo PATH] [--guards FILE] replays declarative guard rules on git commit history\nrecent [--scope SCOPE] [--limit N] [--cursor TOKEN] lists what applied without a person\nundo c12 | m34 | s5 | RUN takes back one change, one memory, one skill version or a whole run\nmode [SCOPE auto|approve] shows or sets which scopes wait for a person\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor TOKEN | --after REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
 /** The raster type named by the leading bytes, which the server checks again. */
 function rasterType(b: Uint8Array): MediaMimeType | undefined {
   const head = Buffer.from(b.subarray(0, 12)).toString("latin1");
@@ -102,6 +104,12 @@ export async function main(args: string[]) {
       expected: string,
       execute: flag,
       "write-status": string,
+      repo: string,
+      diff: flag,
+      "max-commits": string,
+      replay: string,
+      guards: string,
+      live: flag,
     },
   });
   if (v.help || !cmd) {
@@ -120,6 +128,65 @@ export async function main(args: string[]) {
       !!v["dry-run"],
       show,
     );
+  if (cmd === "init") {
+    return show({
+      config_path: join(homedir(), ".config", "spiegel", "config.json"),
+      permissions: "0600",
+      sample_config: {
+        url: "https://spiegel.example.workers.dev",
+        token: "sp_agent_REPLACE_ME",
+      },
+      hook_command: "node packages/harness/dist/hook.mjs --adapter claude-code",
+      mcp_default_tools: [
+        "spiegel_recall",
+        "spiegel_reflect",
+        "spiegel_get_memory",
+        "spiegel_search_sessions",
+        "spiegel_observe",
+      ],
+      mcp_full_url_suffix: "?tools=full",
+    });
+  }
+  if (cmd === "doctor") {
+    const major = Number(process.versions.node.split(".")[0]);
+    const cfgPath = join(homedir(), ".config", "spiegel", "config.json");
+    let configMode: string | null = null;
+    try {
+      const s = await stat(cfgPath);
+      configMode = "0" + (s.mode & 0o777).toString(8);
+    } catch {
+      configMode = null;
+    }
+    return show({
+      node: process.version,
+      node_ok: major >= 20,
+      config_mode: configMode,
+      live_delivery: v.live ? "unverified" : "not_requested",
+      note: "Live model-delivery recording is deferred until normal agent usage captures a real hook turn.",
+    });
+  }
+  if (cmd === "verify") {
+    const repoDir = v.repo ?? process.cwd();
+    const limitCommits = v.replay ? Number(v.replay) : 300;
+    const commits = readGitCommits(repoDir, {
+      maxCommits: limitCommits,
+      diff: !!v.diff,
+    });
+    const guardList = v.guards
+      ? JSON.parse(await readFile(v.guards, "utf8"))
+      : [];
+    const report = replayGuardsOnCommits(
+      guardList,
+      commits.map((c) => ({
+        id: c.sha,
+        diff: c.diff,
+        violated: false,
+      })),
+    );
+    show({ scanned_commits: commits.length, ...report });
+    if (!report.eligible) process.exitCode = 1;
+    return;
+  }
   const path = join(homedir(), ".config", "spiegel", "config.json");
   let config: { url?: string; token?: string } = {};
   try {
@@ -449,6 +516,19 @@ export async function main(args: string[]) {
           await call("principals/" + encodeURIComponent(ref) + "/" + sub, {}),
         );
       throw Error(usage);
+    }
+    case "index-git": {
+      if (!v.scope) throw Error("--scope SCOPE is required");
+      return show(
+        await indexGit({
+          repoDir: v.repo ?? process.cwd(),
+          scope: v.scope,
+          diff: !!v.diff,
+          maxCommits: v["max-commits"] ? Number(v["max-commits"]) : undefined,
+          call: (path, body) => call(path, body),
+          scrub,
+        }),
+      );
     }
     case "revoke": {
       if (!v.by) throw Error("--by REF is required");

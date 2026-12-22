@@ -4,6 +4,15 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Phase 3 (Harness, Five Slim MCP Tools, Events & CLI Ecosystem)
+
+- Added `packages/core/src/port.ts` (`SpiegelPort`, `EventEnvelopeInput`, `EventItemResult`, `GuardRuleSpec`, `ObserveInput`) and exported it from `@natsumeaurlia/spiegel-core`.
+- Added zero-dependency `@natsumeaurlia/spiegel-harness` (`packages/harness/`) with pure `protocol.ts`, `guard.ts`, `step.ts`, four identical-directive adapters (`claude-code`, `codex`, `opencode`, `hermes`), and single-file Node 20+ `dist/hook.mjs` (`bun run build:harness`, `--health`, `0o600` state, timeout degradation with visible `unverified` line).
+- Added `POST /api/events` and `validateOidcClaims` (`packages/worker/src/events.ts`), rejecting spoofed attestation fields, missing `recallId`, PR workflows, and replayed `jti` values while holding private text before persistence.
+- Slimmed default `POST /mcp` to 5 tools (`recall`, `reflect`, `get_memory`, `search_sessions`, `observe`), added `spiegel_observe` with 12-word EN / 24-char CJK `isExternalCopy` downgrade, `undo`, and `ignored` reporting, preserved legacy tools under `?tools=full`, and added `MCP-Protocol-Version: 2026-07-28`.
+- Added CLI `index-git` (root-commit repo ID, `git patch-id --stable` dedupe, no author/email, diff default OFF, redaction/hold), `init`, `doctor [--live]`, and `verify [--replay N]`.
+- Added `packages/harness/tests/harness.test.ts`, `packages/worker/tests/events.test.ts`, `packages/cli/tests/index-git.test.ts`, and `docs/phase3-gate-report.md`.
+
 ### Phase 2 (Five-Stage Retrieval Engine, Gear-2 Reflect & Model-Free Replay)
 
 - Added five-stage retrieval modules under `packages/core/src/recall/{compile,generate,score,decide,pack}.ts` (`score`, `decide`, and `pack` are pure and I/O-free), exporting helpers from `@natsumeaurlia/spiegel-core` with zero external runtime dependencies.

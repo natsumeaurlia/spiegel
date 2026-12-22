@@ -108,6 +108,20 @@ test("T0-13, T0-16, T0-17, T0-20: MCP instructions/isError/brief unwrap/fields a
     content: [{ text: expect.stringMatching(/^FORBIDDEN:/) }],
   });
 
+  const supported2026 = await a.req(
+    "/mcp",
+    rw,
+    "POST",
+    {
+      jsonrpc: "2.0",
+      id: 30,
+      method: "tools/call",
+      params: { name: "spiegel_recall", arguments: { query: "a" } },
+    },
+    { "MCP-Protocol-Version": "2026-07-28" },
+  );
+  expect(supported2026.status).toBe(200);
+
   const unsupported = await a.req(
     "/mcp",
     rw,
@@ -118,7 +132,7 @@ test("T0-13, T0-16, T0-17, T0-20: MCP instructions/isError/brief unwrap/fields a
       method: "tools/call",
       params: { name: "spiegel_recall", arguments: { query: "a" } },
     },
-    { "MCP-Protocol-Version": "2026-07-28" },
+    { "MCP-Protocol-Version": "2099-01-01" },
   );
   expect(unsupported.status).toBe(400);
 

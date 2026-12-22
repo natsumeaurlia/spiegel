@@ -18,7 +18,8 @@
     "build:dashboard": "bun run --cwd packages/dashboard build",
     "build:worker": "bun run --cwd packages/worker build",
     "build:cli": "bun run --cwd packages/cli build",
-    "build": "bun run build:dashboard && bun run build:worker && bun run build:cli",
+    "build:harness": "bun run --cwd packages/harness build",
+    "build": "bun run build:dashboard && bun run build:worker && bun run build:cli && bun run build:harness",
     "quality": "bun run fmt:check && bun run lint && bun run check && bun run scripts/cell-guards.ts",
     "dev": "node scripts/worker.mjs --serve"
   },

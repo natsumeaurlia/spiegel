@@ -217,3 +217,10 @@ SETUP_TOKEN=$(openssl rand -hex 32) bun run dev
 ```
 
 `bun run dev` builds the Worker and the dashboard and serves them with Miniflare and a local D1 database at `http://127.0.0.1:8796`. Use the `SETUP_TOKEN` value you exported for the first login. Workers AI, Vectorize, R2 and the reranker are not available locally, so recall runs on the lexical, IMPRINT, tag, temporal and graph legs, reflect returns its first pass, facts are not extracted, and a retained image adds no caption and keeps no bytes.
+
+## Hook bundle, slim MCP, and CLI indexing (Phase 3)
+
+- Build the standalone Node 20+ hook bundle with `bun run build:harness` (`packages/harness/dist/hook.mjs`). Verify locally with `node packages/harness/dist/hook.mjs --health`.
+- Configure hooks with `--adapter claude-code|codex|opencode|hermes`, `--url`, `--token` (or `SPIEGEL_URL` / `SPIEGEL_TOKEN`), and `--state` (stored with `0o600` permissions). When the Worker is down or exceeds `--deadline-ms`, the hook exits `0` with `delivery: "unverified"`.
+- Default `POST /mcp` lists five tools (`spiegel_recall`, `spiegel_reflect`, `spiegel_get_memory`, `spiegel_search_sessions`, `spiegel_observe`). Legacy clients may append `?tools=full`.
+- Use `spiegel index-git --scope <scope> [--repo PATH] [--diff] [--max-commits N]` to ingest commit metadata without author/email identifiers and with diffs omitted by default. Use `spiegel init`, `spiegel doctor [--live]`, and `spiegel verify [--replay N] [--guards FILE]` for local setup and guard replay.
