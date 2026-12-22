@@ -591,6 +591,18 @@ export async function distill(
       : req.transcript
           .filter((x) => x.role === "user")
           .map((x) => flat(scrub(d.privacy, terms, x.content).text));
+  const nonTool =
+    typeof req.transcript === "string"
+      ? []
+      : req.transcript
+          .filter((x) => x.role !== "tool")
+          .map((x) => flat(scrub(d.privacy, terms, x.content).text));
+  const toolTurns =
+    typeof req.transcript === "string"
+      ? []
+      : req.transcript
+          .filter((x) => x.role === "tool")
+          .map((x) => flat(scrub(d.privacy, terms, x.content).text));
   const run = "distill:" + crypto.randomUUID();
   const candidates: DistillCandidate[] = [];
   const seen = new Set<string>();
@@ -672,9 +684,13 @@ export async function distill(
     };
     if (propose) {
       const auto = !asks && !windowInjected && req.status !== "proposed";
+      const toolOnly =
+        toolTurns.length > 0 &&
+        !nonTool.some((x) => x.includes(flat(candidate.evidence)));
+      const candidateAuto = auto && !toolOnly;
       // Nobody looks before it applies, so what the window does not say word for word is returned and not stored.
       if (
-        auto &&
+        candidateAuto &&
         ungrounded(
           scrubbed.text,
           candidate.evidence,
@@ -685,7 +701,7 @@ export async function distill(
         continue;
       }
       if (
-        auto &&
+        candidateAuto &&
         directs(candidate.kind) &&
         !typed.some((x) => x.includes(flat(candidate.evidence)))
       )
@@ -697,10 +713,18 @@ export async function distill(
           kind: candidate.kind,
           title: candidate.title,
           body: candidate.body,
-          status: auto ? undefined : "proposed",
-          source: req.source ? { ...req.source, seq: w.index } : undefined,
+          status: candidateAuto ? undefined : "proposed",
+          source: toolOnly
+            ? {
+                ...(req.source ?? { ref: "tool:transcript" }),
+                type: "external",
+                seq: w.index,
+              }
+            : req.source
+              ? { ...req.source, seq: w.index }
+              : undefined,
         },
-        { requireAutoApprove: auto, run },
+        { requireAutoApprove: candidateAuto, run },
       );
       if (saved.memories[0]) {
         candidate.memory_id = saved.memories[0].id;

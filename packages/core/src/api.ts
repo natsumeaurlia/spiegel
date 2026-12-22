@@ -67,6 +67,36 @@ import { undo, commits, commitsStatement, commitView, inUse } from "./undo";
 const person = (p: Principal) => can(p, "write:approved") && p.kind !== "agent";
 export function skills(d: SpiegelDeps): SkillsApi {
   const db = d.db;
+  async function listWithApprover(
+    p: Principal,
+    req: {
+      scope?: string[];
+      status?: SkillView["status"];
+      current?: boolean;
+    } = {},
+    id?: number,
+    version?: number,
+  ): Promise<(SkillView & { _approvedBy: string | null })[]> {
+    const manager = person(p) && !req.current;
+    const scope = keys(p).filter((x) => !req.scope || req.scope.includes(x));
+    const rows = await read<
+      SkillView & { version_json: string; approved_by: string | null }
+    >(
+      db,
+      stmt(
+        "skills.list",
+        sql`SELECT k.id,k.scope_key scope,k.name,k.title,k.status,k.current_version,v.approved_by,json_object('version',v.version,'description',v.description,'body',v.body,'origin',v.origin,'has_internal',json(iif(v.has_internal,'true','false')),'state',v.state,'sources',json((SELECT json_group_array(json_object('memory_id',x.memory_id,'memory_version',x.memory_version)) FROM sp_skill_sources x WHERE x.version_id=v.id))) version_json FROM sp_skills k CROSS JOIN sp_skill_versions v ON v.skill_id=k.id
+ WHERE k.scope_key IN ${ids(scope)} AND ${id ? sql`k.id=${id}` : raw("1")} AND ${req.status ? sql`k.status=${req.status}` : raw("1")} AND ${manager ? (version ? sql`v.version=${version}` : raw("v.version=(SELECT max(version) FROM sp_skill_versions WHERE skill_id=k.id)")) : sql`k.status='active' AND v.version=${inUse(d, "k")}`}
+ AND NOT EXISTS(SELECT 1 FROM sp_skill_sources a LEFT JOIN sp_memories m ON m.id=a.memory_id WHERE a.version_id=v.id AND (m.id IS NULL OR m.version<>a.memory_version OR m.lifecycle='superseded' OR m.valid_until<=${now(d)} OR m.valid_from>${now(d)} OR NOT (${visible(d, p)}))) ORDER BY k.id DESC LIMIT 100`,
+        "visible",
+      ),
+    );
+    return rows.map(({ version_json, approved_by, ...x }) => ({
+      ...x,
+      version: JSON.parse(version_json),
+      _approvedBy: approved_by,
+    }));
+  }
   async function list(
     p: Principal,
     req: {
@@ -76,24 +106,21 @@ export function skills(d: SpiegelDeps): SkillsApi {
     } = {},
     id?: number,
     version?: number,
-  ) {
-    const manager = person(p) && !req.current;
-    const scope = keys(p).filter((x) => !req.scope || req.scope.includes(x));
-    const rows = await read<SkillView & { version_json: string }>(
-      db,
-      stmt(
-        "skills.list",
-        sql`SELECT k.id,k.scope_key scope,k.name,k.title,k.status,k.current_version,json_object('version',v.version,'description',v.description,'body',v.body,'origin',v.origin,'has_internal',json(iif(v.has_internal,'true','false')),'state',v.state,'sources',json((SELECT json_group_array(json_object('memory_id',x.memory_id,'memory_version',x.memory_version)) FROM sp_skill_sources x WHERE x.version_id=v.id))) version_json FROM sp_skills k CROSS JOIN sp_skill_versions v ON v.skill_id=k.id
- WHERE k.scope_key IN ${ids(scope)} AND ${id ? sql`k.id=${id}` : raw("1")} AND ${req.status ? sql`k.status=${req.status}` : raw("1")} AND ${manager ? (version ? sql`v.version=${version}` : raw("v.version=(SELECT max(version) FROM sp_skill_versions WHERE skill_id=k.id)")) : sql`k.status='active' AND v.version=${inUse(d, "k")}`}
- AND NOT EXISTS(SELECT 1 FROM sp_skill_sources a LEFT JOIN sp_memories m ON m.id=a.memory_id WHERE a.version_id=v.id AND (m.id IS NULL OR m.version<>a.memory_version OR m.lifecycle='superseded' OR m.valid_until<=${now(d)} OR m.valid_from>${now(d)} OR NOT (${visible(d, p)}))) ORDER BY k.id DESC LIMIT 100`,
-        "visible",
-      ),
+  ): Promise<SkillView[]> {
+    return (await listWithApprover(p, req, id, version)).map(
+      ({ _approvedBy: _a, ...x }) => x,
     );
-    return rows.map(({ version_json, ...x }) => ({
-      ...x,
-      version: JSON.parse(version_json),
-    }));
   }
+  const hasOwnerVersion = async (scope: string, name: string) =>
+    (
+      await read<{ n: number }>(
+        db,
+        stmt(
+          "skill.owner_check",
+          sql`SELECT 1 n FROM sp_skills k CROSS JOIN sp_skill_versions v ON v.skill_id=k.id LEFT JOIN sp_principals op ON op.ref=v.approved_by WHERE k.scope_key=${scope} AND k.name=${name} AND v.state='approved' AND (v.approved_by='owner' OR op.kind='owner') LIMIT 1`,
+        ),
+      )
+    ).length > 0;
   const get = async (p: Principal, id: number, v?: number) =>
     (await list(p, {}, id, v))[0] ?? null;
   return {
@@ -101,8 +128,12 @@ export function skills(d: SpiegelDeps): SkillsApi {
     get,
     async propose(p, i) {
       check(can(p, "write") && keys(p).includes(i.scope), "FORBIDDEN");
-      const auto = !(await waits(d, i.scope));
-      check(auto || person(p), "FORBIDDEN");
+      const ownerLocked =
+        person(p) &&
+        p.kind !== "owner" &&
+        (await hasOwnerVersion(i.scope, i.name));
+      const auto = !(await waits(d, i.scope)) && !ownerLocked;
+      check(auto || ownerLocked || person(p), "FORBIDDEN");
       const t = await safeTerms(d.privacy);
       const text = [i.name, i.title, i.description, i.body].join("\n");
       check(
@@ -167,6 +198,8 @@ export function skills(d: SpiegelDeps): SkillsApi {
         ["proposed", "approved"].includes(k?.version?.state ?? "") && person(p),
         "FORBIDDEN",
       );
+      if (p.kind !== "owner" && k && (await hasOwnerVersion(k.scope, k.name)))
+        check(false, "FORBIDDEN");
       const ss = [
         stmt(
           "skill.decide",
@@ -230,6 +263,17 @@ export async function brief(
   const s = await settings(d),
     time = now(d),
     segments: BriefResult["segments"] = [];
+  if (p.kind === "link")
+    return {
+      text: boundary + "\n",
+      segments: [],
+      cache: {
+        stable_chars: 0,
+        stable_hash: await hash(""),
+        epoch: s.brief_epoch,
+      },
+      omitted: 0,
+    };
   const max =
     Math.max(200, Math.min(r.tokens ?? s.config.brief.tokens, 8000)) * 3;
   const share = (k: string) =>
@@ -238,7 +282,9 @@ export async function brief(
     );
   const live = and(
     visible(d, p),
-    scopeClause(r.scope),
+    r.scope?.length === 1
+      ? sql`m.scope_key=${r.scope[0]}`
+      : scopeClause(r.scope),
     clean,
     sql`(m.valid_from IS NULL OR m.valid_from<=${time})`,
     sql`(m.valid_until IS NULL OR m.valid_until>${time})`,
@@ -258,7 +304,7 @@ export async function brief(
   // A person stands behind these: neither an agent's own approval nor a sentence a model wrote.
   // Older versions left human-approved rows as `candidate`, so exclude `observed` rather than requiring `stated`.
   const reviewed = raw(
-    "(m.authority<>'observed' AND m.origin NOT IN ('ai','digest','dream') AND NOT (m.origin='agent' AND m.approved_by IS m.proposed_by))",
+    "(m.authority<>'observed' AND m.origin NOT IN ('ai','digest','dream'))",
   );
   const lists = (
     await d.db.batch([
@@ -266,8 +312,10 @@ export async function brief(
       ...STATED.map((k) =>
         newest(sql`m.kind=${k} AND ${reviewed} AND ${settled}`),
       ),
-      newest(
-        sql`m.kind IN ('rule','denial','decision','preference') AND ${reviewed} AND m.approved_at>${s.brief_epoch_at}`,
+      stmt(
+        "brief.kind",
+        sql`SELECT ${columns} FROM sp_memories m INDEXED BY idx_sp_memories_reviewed WHERE m.status='approved' AND m.lifecycle='current' AND m.kind IN ('rule','denial','decision','preference','exception') AND m.kind<>'exception' AND ${reviewed} AND m.approved_at>${s.brief_epoch_at} AND ${live} ORDER BY m.pinned DESC,m.approved_at DESC,m.id DESC LIMIT ${LISTED}`,
+        "visible",
       ),
       newest(sql`m.kind='exception' AND ${reviewed}`),
       newest(raw("m.kind='card'")),
@@ -305,6 +353,34 @@ export async function brief(
     open,
     recent,
   ] = lists.slice(0, 9).map((x) => (x as Row[]).map(view));
+  const fetchedReviewed =
+    rule.length +
+    denial.length +
+    decision.length +
+    preference.length +
+    added.length +
+    exception.length;
+  const totalReviewed = [
+    rule,
+    denial,
+    decision,
+    preference,
+    added,
+    exception,
+  ].some((x) => x.length === LISTED)
+    ? Number(
+        (
+          await read<{ n: number }>(
+            d.db,
+            stmt(
+              "brief.total",
+              sql`SELECT count(*) n FROM sp_memories m INDEXED BY idx_sp_memories_reviewed WHERE m.status='approved' AND m.lifecycle='current' AND m.kind IN ('rule','denial','decision','preference','exception') AND ${reviewed} AND ${live}`,
+              "visible",
+            ),
+          )
+        )[0]?.n ?? 0,
+      )
+    : fetchedReviewed;
   // The brackets say who wrote an entry nobody confirmed and which number takes it back.
   const learned = (lists[9] as (Row & { commit_id: number | null })[]).map(
       (x) => ({
@@ -323,22 +399,93 @@ export async function brief(
         ...x.conflicts.map((id) => "disagrees with locked m" + id),
       ].join(" "),
     }));
+  const skillRows =
+    r.include?.skills === false
+      ? []
+      : (
+          await skills(d).list(p, {
+            status: "active",
+            scope: r.scope,
+            current: true,
+          })
+        ).map((x) => x);
+  let activeSkills: { id: number; title: string; body: string }[] = [];
+  if (r.include?.skills !== false && skillRows.length) {
+    const approvers = new Map(
+      (
+        await read<{
+          id: number;
+          approved_by: string | null;
+          approver_kind: string | null;
+        }>(
+          d.db,
+          stmt(
+            "brief.skill_approvers",
+            sql`SELECT k.id,v.approved_by,op.kind approver_kind FROM sp_skills k CROSS JOIN sp_skill_versions v ON v.skill_id=k.id AND v.version=${inUse(d, "k")} LEFT JOIN sp_principals op ON op.ref=v.approved_by WHERE k.id IN ${ids(skillRows.map((x) => x.id))}`,
+          ),
+        )
+      ).map((x) => [x.id, x]),
+    );
+    const rankSkill = (id: number) => {
+      const a = approvers.get(id);
+      const by = a?.approved_by ?? null;
+      return by && (by === "owner" || a?.approver_kind === "owner")
+        ? 0
+        : by
+          ? 1
+          : 2;
+    };
+    activeSkills = [...skillRows]
+      .sort((a, b) => rankSkill(a.id) - rankSkill(b.id) || b.id - a.id)
+      .map((x) => ({ id: x.id, title: x.title, body: x.version!.description }));
+  }
+  const indexEntries = [
+    ...rule,
+    ...denial,
+    ...decision,
+    ...preference,
+    ...exception,
+  ]
+    .filter((x) => x.canonical_name)
+    .map((x) => ({ ...x, body: x.canonical_name! }));
   const hasReviewed =
     rule.length +
       denial.length +
       decision.length +
       preference.length +
-      added.length >
+      added.length +
+      exception.length >
     0;
   let text = hasReviewed
       ? "A person approved the rules, denials and decisions below. Follow them unless the user says otherwise.\n"
       : "",
-    spare = 0,
+    spare = Object.entries({
+      denial,
+      decision,
+      preference,
+      exception,
+      open,
+      index: indexEntries,
+      recent: r.include?.recent === false ? [] : recent,
+      card: r.include?.cards === false ? [] : card,
+      topic: r.topic ? [1] : [],
+      skills: activeSkills,
+      changes,
+    }).reduce((a, [k, v]) => a + (v.length ? 0 : share(k)), 0),
     omitted = 0;
+  const settledBudget =
+    share("rule") + share("denial") + share("decision") + share("preference");
+  let settledUsed = 0;
   /** Fills one list from its own share plus what earlier lists left over, and notes overflow without a count. */
   function append(name: string, m: BriefEntry[], stable = false, mark = "m") {
     const begin = text.length,
-      room = Math.min(share(name) + spare, max - text.length),
+      own = name === "append",
+      room = Math.min(
+        own
+          ? share(name) + Math.max(0, settledBudget - settledUsed)
+          : share(name) + spare,
+        max - text.length,
+      ),
       picked: BriefEntry[] = [];
     let used = 0;
     for (const x of m) {
@@ -351,8 +498,10 @@ export async function brief(
     for (const x of picked.sort((a, b) => a.id - b.id))
       text += briefLine(x, mark);
     // A fixed line, so the text stays the same while entries nobody sees come and go.
-    if (picked.length < m.length) text += `- more ${name}: use recall\n`;
-    spare = Math.max(0, room - used);
+    if (picked.length < m.length)
+      text += `- more ${name}: use ${name === "skills" ? "list_skills" : "recall"}\n`;
+    if ((STATED as readonly string[]).includes(name)) settledUsed += used;
+    if (!own) spare = Math.max(0, room - used);
     if (picked.length)
       segments.push({
         name,
@@ -367,6 +516,17 @@ export async function brief(
   omitted += append("decision", decision, true);
   omitted += append("preference", preference, true);
   omitted += append("append", added, true);
+  omitted += append("exception", exception, true);
+  omitted += Math.max(
+    0,
+    totalReviewed -
+      (rule.length +
+        denial.length +
+        decision.length +
+        preference.length +
+        added.length +
+        exception.length),
+  );
   const cache = {
     stable_chars: text.length,
     stable_hash: await hash(text),
@@ -381,14 +541,8 @@ export async function brief(
     append("auto", learned);
   }
   text += boundary + "\n";
-  append("exception", exception);
   append("open", open);
-  append(
-    "index",
-    [...rule, ...denial, ...decision, ...preference, ...exception]
-      .filter((x) => x.canonical_name)
-      .map((x) => ({ ...x, body: x.canonical_name! })),
-  );
+  append("index", indexEntries);
   if (r.include?.recent !== false) append("recent", recent);
   if (r.include?.cards !== false) append("card", card);
   if (r.topic)
@@ -414,18 +568,7 @@ export async function brief(
       ).memories,
     );
   if (r.include?.skills !== false)
-    append(
-      "skills",
-      (
-        await skills(d).list(p, {
-          status: "active",
-          scope: r.scope,
-          current: true,
-        })
-      ).map((x) => ({ ...x, body: x.version!.description })),
-      false,
-      "s",
-    );
+    omitted += append("skills", activeSkills, false, "s");
   if (changes.length) {
     text += "Latest automatic changes. Undo one by its c number.\n";
     append("changes", changes, false, "c");
@@ -668,7 +811,7 @@ function admin(d: SpiegelDeps): AdminApi {
           sql`INSERT INTO sp_scope_modes(scope_key,review_mode,set_by,set_at) SELECT ${scope},${review_mode},${p.ref},${time} WHERE coalesce((SELECT review_mode FROM sp_scope_modes WHERE scope_key=${scope}),'auto')=${expected} ON CONFLICT(scope_key) DO UPDATE SET review_mode=excluded.review_mode,set_by=excluded.set_by,set_at=excluded.set_at`,
           "write",
         ),
-        audit(p.ref, "scope.mode", scope + ":" + review_mode),
+        audit(p.ref, "scope.mode", scope + ":" + expected + "->" + review_mode),
       ]);
       check(set.changes, "CONFLICT");
       return { scope, review_mode, set_by: p.ref, set_at: time };
@@ -689,7 +832,8 @@ function admin(d: SpiegelDeps): AdminApi {
         "rerank_mode",
       ] as const;
       const changes = [],
-        values = [];
+        values = [],
+        auditItems: string[] = [];
       for (const k of fields) {
         if (patch[k] === undefined) continue;
         const v = patch[k];
@@ -702,14 +846,43 @@ function admin(d: SpiegelDeps): AdminApi {
         );
         changes.push(k + "=?");
         values.push(typeof v === "boolean" ? +v : v!);
+        auditItems.push(`${k}:${String(prev[k])}->${String(v)}`);
+      }
+      let nextLegacyReads: boolean | undefined = patch.legacy_reads;
+      if (nextLegacyReads !== undefined)
+        check(typeof nextLegacyReads === "boolean");
+      if (patch.config !== undefined) {
+        check(
+          !!patch.config &&
+            typeof patch.config === "object" &&
+            !Array.isArray(patch.config) &&
+            Object.keys(patch.config).every((k) => k === "runtime"),
+        );
+        const rt = patch.config.runtime;
+        if (rt !== undefined) {
+          check(
+            !!rt &&
+              typeof rt === "object" &&
+              !Array.isArray(rt) &&
+              Object.keys(rt).every((k) => k === "legacyReads") &&
+              typeof rt.legacyReads === "boolean",
+          );
+          check(
+            nextLegacyReads === undefined || nextLegacyReads === rt.legacyReads,
+          );
+          nextLegacyReads = rt.legacyReads;
+        }
       }
       if (patch.auto_approve_agent_writes !== undefined) {
         check(typeof patch.auto_approve_agent_writes === "boolean");
-        changes.push(
-          "config_json=json_set(config_json,'$.autoApproveAgentWrites',json(?))",
+        auditItems.push(
+          `auto_approve_agent_writes:${String(prev.auto_approve_agent_writes)}->${String(patch.auto_approve_agent_writes)}`,
         );
-        values.push(JSON.stringify(patch.auto_approve_agent_writes));
       }
+      if (nextLegacyReads !== undefined)
+        auditItems.push(
+          `legacy_reads:${String(!!prev.config.runtime?.legacyReads)}->${String(nextLegacyReads)}`,
+        );
       const consent =
         patch.consent_at !== undefined ? !!patch.consent_at : !!prev.consent_at;
       const rotate =
@@ -727,6 +900,9 @@ function admin(d: SpiegelDeps): AdminApi {
           "consent_by=?",
         );
         values.push(consent ? now(d) : null, consent ? p.ref : null);
+        auditItems.push(
+          `consent:${String(!!prev.consent_at)}->${String(consent)}`,
+        );
       }
       const expectedAutoApprove =
         patch.expected_auto_approve_agent_writes !== undefined
@@ -735,19 +911,29 @@ function admin(d: SpiegelDeps): AdminApi {
             ),
             sql` AND coalesce(json_extract(config_json,'$.autoApproveAgentWrites'),${+(d.config?.autoApproveAgentWrites ?? true)})=${+patch.expected_auto_approve_agent_writes}`)
           : raw("");
-      check(changes.length);
-      const rev = crypto.randomUUID();
-      const autoIdx = changes.findIndex((c) =>
-        c.startsWith("config_json=json_set("),
+      check(
+        changes.length ||
+          patch.auto_approve_agent_writes !== undefined ||
+          nextLegacyReads !== undefined,
       );
-      if (autoIdx >= 0) {
-        changes[autoIdx] =
-          "config_json=json_set(config_json,'$.autoApproveAgentWrites',json(?),'$._rev',?)";
-        values.splice(autoIdx + 1, 0, rev);
-      } else {
-        changes.push("config_json=json_set(config_json,'$._rev',?)");
-        values.push(rev);
+      const rev = crypto.randomUUID();
+      const jsonArgs: string[] = [];
+      const jsonVals: string[] = [];
+      if (patch.auto_approve_agent_writes !== undefined) {
+        jsonArgs.push("'$.autoApproveAgentWrites',json(?)");
+        jsonVals.push(JSON.stringify(patch.auto_approve_agent_writes));
       }
+      if (nextLegacyReads !== undefined) {
+        jsonArgs.push(
+          "'$.runtime',json_set(iif(json_type(config_json,'$.runtime')='object',json_extract(config_json,'$.runtime'),json('{}')),'$.legacyReads',json(?))",
+        );
+        jsonVals.push(JSON.stringify(nextLegacyReads));
+      }
+      jsonArgs.push("'$._rev',?");
+      jsonVals.push(rev);
+      changes.push(`config_json=json_set(config_json,${jsonArgs.join(",")})`);
+      values.push(...jsonVals);
+      const auditTarget = auditItems.join(",").slice(0, 500);
       const applied = sql`EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND json_extract(config_json,'$._rev')=${rev})`;
       const list = [
         stmt(
@@ -756,7 +942,7 @@ function admin(d: SpiegelDeps): AdminApi {
         ),
         stmt(
           "audit.settings.update",
-          sql`INSERT INTO sp_audit_log(actor_ref,action,target) SELECT ${p.ref},'settings.update','' WHERE ${applied}`,
+          sql`INSERT INTO sp_audit_log(actor_ref,action,target) SELECT ${p.ref},'settings.update',${auditTarget} WHERE ${applied}`,
           "write",
         ),
       ];
@@ -1028,7 +1214,7 @@ function admin(d: SpiegelDeps): AdminApi {
       check(
         validPrincipalRef(ref) && (action === "suspend" || action === "resume"),
       );
-      check(ref !== p.ref && ref !== "owner", "FORBIDDEN");
+      check(ref !== p.ref && ref !== "owner" && ref !== "system", "FORBIDDEN");
       const existing = (
         await read<{
           id: number;
@@ -1045,14 +1231,14 @@ function admin(d: SpiegelDeps): AdminApi {
       )[0];
       if (existing) check(existing.kind !== "owner", "FORBIDDEN");
       else {
-        const hasObserved = await read<{ x: number }>(
+        const hasActivity = await read<{ x: number }>(
           db,
           stmt(
             "principal.has_observed",
-            sql`SELECT 1 x FROM sp_memories WHERE authority='observed' AND status='approved' AND proposed_by=${ref} LIMIT 1`,
+            sql`SELECT 1 x FROM sp_memories WHERE proposed_by=${ref} AND status IN ('approved','proposed') UNION ALL SELECT 1 x FROM sp_session_authors WHERE ref=${ref} LIMIT 1`,
           ),
         );
-        check(hasObserved.length > 0, "NOT_FOUND");
+        check(hasActivity.length > 0, "NOT_FOUND");
         await write(
           db,
           stmt(
@@ -1202,6 +1388,12 @@ function admin(d: SpiegelDeps): AdminApi {
           forceAuthority: "observed",
           author: meta.proposedBy?.trim() || p.ref,
         });
+      if (meta?.authority === "candidate")
+        return store(d).retain(
+          p,
+          { ...i, status: "proposed" },
+          { author: meta.proposedBy?.trim() || p.ref },
+        );
       return store(d).retain(p, i);
     },
   };

@@ -23,7 +23,7 @@ const person = (p: Principal) => can(p, "write:approved") && p.kind !== "agent";
  * scope that does not ask first, so stopping its writer brings the version before it back.
  */
 export const inUse = (d: SpiegelDeps, skill: string) =>
-  sql`(SELECT c.version FROM sp_commits c CROSS JOIN sp_skill_versions x ON x.skill_id=c.target_id AND x.version=c.version WHERE c.target_type='skill' AND c.target_id=${raw(skill)}.id AND c.undone_at IS NULL AND x.state IN ('approved','superseded') AND (x.approved_by IS NOT NULL OR NOT (EXISTS(SELECT 1 FROM sp_principals w WHERE w.ref=c.actor_ref AND w.state='suspended') OR ${asksFirst(d, raw(skill + ".scope_key"))})) ORDER BY c.id DESC LIMIT 1)`;
+  sql`(SELECT c.version FROM sp_commits c CROSS JOIN sp_skill_versions x ON x.skill_id=c.target_id AND x.version=c.version WHERE c.target_type='skill' AND c.target_id=${raw(skill)}.id AND c.undone_at IS NULL AND x.state IN ('approved','superseded') AND ((x.approved_by IS NOT NULL AND x.approved_by IS NOT x.created_by) OR NOT (EXISTS(SELECT 1 FROM sp_principals w WHERE w.ref=coalesce(x.created_by,c.actor_ref) AND w.state='suspended') OR (x.approved_by IS NULL AND ${asksFirst(d, raw(skill + ".scope_key"))}))) ORDER BY c.id DESC LIMIT 1)`;
 /** Still what the job left: no person has confirmed, edited or replaced it, and nobody has taken it back. */
 const OPEN = raw(
   "(c.undone_at IS NULL AND iif(c.target_type='skill',EXISTS(SELECT 1 FROM sp_skill_versions x WHERE x.skill_id=c.target_id AND x.version=c.version AND x.approved_by IS NULL AND x.state IN ('approved','superseded')),EXISTS(SELECT 1 FROM sp_memories x WHERE x.id=c.target_id AND x.version=c.version AND x.status='approved' AND x.authority='observed' AND x.superseded_by IS NULL)))",

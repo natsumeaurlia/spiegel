@@ -1,5 +1,6 @@
 import type {
   SpiegelConfig,
+  RuntimeConfig,
   Settings,
   SqlDriver,
   SpiegelDeps,
@@ -195,6 +196,20 @@ function nested(...layers: unknown[]) {
 export function unpack(r: SettingsRow, d: SpiegelDeps) {
   const { config_json, ...x } = r;
   const stored = JSON.parse(config_json) as Record<string, unknown>;
+  const storedRuntime =
+    stored.runtime && typeof stored.runtime === "object"
+      ? (stored.runtime as Partial<RuntimeConfig>)
+      : undefined;
+  const legacyReads =
+    typeof storedRuntime?.legacyReads === "boolean"
+      ? storedRuntime.legacyReads
+      : (d.config?.runtime?.legacyReads ?? defaults.runtime!.legacyReads);
+  const runtime: RuntimeConfig = {
+    ...defaults.runtime!,
+    ...storedRuntime,
+    ...d.config?.runtime,
+    legacyReads,
+  };
   const auto_approve_agent_writes =
     typeof stored.autoApproveAgentWrites === "boolean"
       ? stored.autoApproveAgentWrites
@@ -211,6 +226,7 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
       ...defaults,
       ...stored,
       ...d.config,
+      runtime,
       brief: nested(defaults.brief, stored.brief, d.config?.brief),
       autoApproveAgentWrites: auto_approve_agent_writes,
     } as SpiegelConfig,

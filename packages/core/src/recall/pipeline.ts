@@ -7,6 +7,8 @@ import type {
   RecallResult,
   RecallExplain,
   RecalledMemory,
+  Authority,
+  MemoryOrigin,
   SqlFragment,
   Statement,
 } from "../types";
@@ -313,7 +315,7 @@ export async function recall(
     settingsStatement(),
     stmt(
       "scope.count",
-      sql`SELECT sum(approved_count) n FROM sp_scopes WHERE scope_key IN ${ids(scopeKeys)}`,
+      sql`SELECT sum(approved_count) n,(SELECT sum(approved_count) FROM sp_scopes) total FROM sp_scopes WHERE scope_key IN ${ids(scopeKeys)}`,
     ),
     stmt(
       "scope.stats",
@@ -492,7 +494,17 @@ export async function recall(
     asOf === null &&
     req.focus !== "open" &&
     !NEGATION.test(req.query);
-  const legacyReads = !!c.runtime?.legacyReads;
+  const totalApproved = Number(
+    (batch[1].rows[0] as { total?: number }).total ?? n,
+  );
+  const unread = Math.min(
+    Math.max(0, totalApproved - n),
+    unique([...body, ...ident, ...profiled]).reduce(
+      (a, u) => a + (df.get(u) ?? 0),
+      0,
+    ),
+  );
+  const legacyReads = !!c.runtime?.legacyReads || unread + c.gate.listK > 120;
   const totalBodyDf = body.reduce((a, u) => a + (df.get(u) ?? 0), 0);
   const looseBody = (() => {
     if (legacyReads || df.size === 0 || body.length <= 2 || totalBodyDf <= 1500)
@@ -982,7 +994,13 @@ export async function recall(
           denseRank: rank,
           regime: gap.regime,
           strongPrefix: gap.strong,
-          loneIdent: weights.size === 1 && !!leg("ident") && cov === 1,
+          loneIdent:
+            (weights.size === 1 ||
+              (terms.body.length === 1 &&
+                terms.ident.length > 0 &&
+                terms.names.length <= 1)) &&
+            !!leg("ident") &&
+            cov === 1,
           temporalOnly: !weights.size && !!leg("temporal"),
         });
       if (
@@ -990,7 +1008,12 @@ export async function recall(
           cov >= enoughShare(weights.size) &&
           (weights.size === 1 || shared.length >= 2 || leg("body_strict"))) ||
         // A lone identifier names what the caller wants even when a small corpus mentions it often.
-        (weights.size === 1 && leg("ident") && cov === 1) ||
+        ((weights.size === 1 ||
+          (terms.body.length === 1 &&
+            terms.ident.length > 0 &&
+            terms.names.length <= 1)) &&
+          leg("ident") &&
+          cov === 1) ||
         (!weights.size && leg("temporal"))
       )
         return "R2";
@@ -1018,7 +1041,13 @@ export async function recall(
         denseRank: rank,
         regime: gap.regime,
         strongPrefix: gap.strong,
-        loneIdent: weights.size === 1 && !!leg("ident") && cov === 1,
+        loneIdent:
+          (weights.size === 1 ||
+            (terms.body.length === 1 &&
+              terms.ident.length > 0 &&
+              terms.names.length <= 1)) &&
+          !!leg("ident") &&
+          cov === 1,
         temporalOnly: !weights.size && !!leg("temporal"),
       });
       if (x.rule === "R1") fallbackRule.set(x.id, nonTag(chance));
@@ -1329,6 +1358,12 @@ export async function recall(
     )
     .sort((a, b) => b.score - a.score);
   const selected = mmr(pass, c.mmr.lambda, 60);
+  if (selected.length > 1) {
+    const sure = selected.findIndex(
+      (x) => x.m.authority !== "observed" && x.rule && x.cov >= selected[0].cov,
+    );
+    if (sure > 0) selected.unshift(...selected.splice(sure, 1));
+  }
   const links = relations.rows as { a: number; b: number; relation: string }[];
   const linked = unique(
     links.flatMap((e) => [e.a, e.b]).filter((id) => !rows.has(id)),
@@ -1348,11 +1383,32 @@ export async function recall(
     admittedSources = new Set<string>(),
     emitted = new Set<number>();
   let admittedCount = 0;
-  const support = (item: RecalledMemory, id: number, body: string) => {
+  const evidenceKey = (m: {
+    authority: Authority;
+    proposed_by: string | null;
+    origin: MemoryOrigin;
+    source_ref: string | null;
+    id: number;
+  }) =>
+    m.authority === "observed"
+      ? "writer:" + (m.proposed_by ?? "unknown") + ":" + m.origin
+      : (m.source_ref ?? "#" + m.id);
+  const support = (
+    item: RecalledMemory,
+    id: number,
+    body: string,
+    authority?: Authority,
+    proposed_by?: string | null,
+  ) => {
     const s =
       item.supporting.length < 2 &&
       fits({ title: "", body: body.slice(...safeSpan(body, 0, 300)) });
-    if (s) item.supporting.push({ id, excerpt: s.body });
+    if (s)
+      item.supporting.push(
+        authority === "observed"
+          ? { id, excerpt: s.body, authority, proposed_by: proposed_by ?? null }
+          : { id, excerpt: s.body },
+      );
   };
   for (const x of selected) {
     if (emitted.has(x.id)) continue;
@@ -1360,7 +1416,7 @@ export async function recall(
       source = full.source_ref ?? "#" + full.id,
       prev = sources.get(source);
     if (prev && req.dedupe !== "none") {
-      support(prev, x.id, full.body);
+      support(prev, x.id, full.body, full.authority, full.proposed_by);
       continue;
     }
     if (out.memories.length + out.open_questions.length >= limit) continue;
@@ -1392,7 +1448,7 @@ export async function recall(
     };
     sources.set(source, item);
     if (x.rule) {
-      admittedSources.add(source);
+      admittedSources.add(evidenceKey(full));
       admittedCount++;
     }
     emitted.add(x.id);
@@ -1402,7 +1458,7 @@ export async function recall(
     for (const m of companions) {
       if (emitted.has(m.id) || isProfileCardRow(m)) continue;
       if (out.memories.length + out.open_questions.length >= limit) {
-        support(item, m.id, m.body);
+        support(item, m.id, m.body, m.authority, m.proposed_by);
         continue;
       }
       const shown = fits(view(m));
@@ -1419,7 +1475,7 @@ export async function recall(
       const otherSource = m.source_ref ?? "#" + m.id;
       emitted.add(m.id);
       sources.set(otherSource, other);
-      if (x.rule) admittedSources.add(otherSource);
+      if (x.rule) admittedSources.add(evidenceKey(m));
       out.memories.push(other);
     }
   }
@@ -1498,7 +1554,7 @@ export async function recall(
       const [framed] = await db.batch([
         stmt(
           "recall.frame",
-          sql`SELECT m.id,m.scope_key,${sourceTypeExpr("m")} source_type,m.source_ref,m.source_seq,m.title,m.body,m.canonical_name,m.aliases,(SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json FROM sp_memories s CROSS JOIN sp_memories m ON m.source_ref=s.source_ref AND m.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND m.scope_key=s.scope_key AND m.id<>s.id AND ${sourceTypeExpr("m")} IS ${sourceTypeExpr("s")} WHERE s.id IN ${ids(targets.map((x) => x.id))} AND s.source_ref IS NOT NULL AND s.source_seq IS NOT NULL AND ${frameWhere} LIMIT 16`,
+          sql`SELECT m.id,m.scope_key,${sourceTypeExpr("m")} source_type,m.source_ref,m.source_seq,m.title,m.body,m.canonical_name,m.aliases,(SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json FROM sp_memories s CROSS JOIN sp_memories m ON m.source_ref=s.source_ref AND m.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND m.scope_key=s.scope_key AND m.id<>s.id AND ${sourceTypeExpr("m")} IS ${sourceTypeExpr("s")} WHERE s.id IN ${ids(targets.map((x) => x.id))} AND s.source_ref IS NOT NULL AND s.source_seq IS NOT NULL AND (m.authority<>'observed' OR m.proposed_by IS s.proposed_by) AND ${frameWhere} LIMIT 16`,
           "visible",
         ),
       ]);

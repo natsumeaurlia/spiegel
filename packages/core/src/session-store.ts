@@ -268,6 +268,9 @@ const CUE =
   /^(?:#{1,6}\s|(?:new|next|another|different)\s+(?:task|topic|question|issue)\b|(?:next|task)\s*:|moving on\b|switching (?:to|gears)\b|別の(?:タスク|話|件|質問)|次に|次は|新しい(?:タスク|話題)|話は変わ|ところで|另外|下一个|新任务)/i;
 const put = (name: string, s: SqlFragment) => stmt(name, s, "write");
 const shown = raw("t.privacy_state IN ('clean','redacted')");
+const turnNotSuspended = raw(
+  "NOT EXISTS(SELECT 1 FROM sp_session_authors a CROSS JOIN sp_principals u ON u.ref=a.ref WHERE a.session_pk=t.session_pk AND a.seq_from=(SELECT max(a2.seq_from) FROM sp_session_authors a2 WHERE a2.session_pk=t.session_pk AND a2.seq_from<=t.seq) AND u.state='suspended')",
+);
 const clip = (s: string, n: number) =>
   s.length <= n ? s : s.slice(0, /[\uD800-\uDBFF]/.test(s[n - 1]) ? n - 1 : n);
 function cut(text: string, max: number) {
@@ -1442,7 +1445,7 @@ export async function flushDueSessions(
     d.db,
     stmt(
       "session.flush_due",
-      sql`SELECT s.* FROM sp_sessions s WHERE s.document_enabled=1 AND s.flushed_seq<s.last_seq AND s.last_activity_at<=${now(d) - idle} AND NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=s.owner_ref AND u.state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_session_authors a CROSS JOIN sp_principals u ON u.ref=a.ref WHERE a.session_pk=s.id AND u.state='suspended') ORDER BY s.last_activity_at LIMIT ${bounded(opts.limit, 20, 100)}`,
+      sql`SELECT s.* FROM sp_sessions s WHERE s.document_enabled=1 AND s.flushed_seq<s.last_seq AND s.last_activity_at<=${now(d) - idle} AND NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=s.owner_ref AND u.state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_session_authors a CROSS JOIN sp_principals u ON u.ref=a.ref WHERE a.session_pk=s.id AND u.state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_session_backoff b WHERE b.session_pk=s.id AND b.retry_after>${now(d)}) ORDER BY s.last_activity_at LIMIT ${bounded(opts.limit, 20, 100)}`,
     ),
   );
   const out = { sessions: 0, chunks: 0, retained: 0, failed: 0 };
@@ -1471,6 +1474,20 @@ export async function flushDueSessions(
       }
     } catch {
       out.failed++;
+      if (remaining === undefined || remaining >= 2) {
+        try {
+          await write(
+            d.db,
+            stmt(
+              "session.backoff",
+              sql`INSERT INTO sp_session_backoff(session_pk,retry_after) VALUES(${s.id},${now(d) + 300000}) ON CONFLICT(session_pk) DO UPDATE SET retry_after=excluded.retry_after`,
+            ),
+          );
+          if (remaining !== undefined) remaining = Math.max(0, remaining - 1);
+        } catch {
+          /* Best-effort backoff recording. */
+        }
+      }
     } finally {
       if (remaining !== undefined)
         remaining = Math.max(0, remaining - meta.calls);
@@ -1987,7 +2004,10 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       );
       for (const [i, m] of fresh.entries()) {
         const back = fresh.length - 1 - i,
-          created = m.createdAt ?? time;
+          created =
+            m.createdAt !== null
+              ? Math.min(m.createdAt, time + 86400000)
+              : time;
         ss.push(
           put(
             "session.turn",
@@ -2092,7 +2112,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         db,
         stmt(
           "session.turns",
-          sql`SELECT * FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>${after} AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${now(d)}) ORDER BY t.seq LIMIT ${limit + 1}`,
+          sql`SELECT * FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>${after} AND ${shown} AND ${turnNotSuspended} AND (t.expires_at IS NULL OR t.expires_at>${now(d)}) ORDER BY t.seq LIMIT ${limit + 1}`,
           "visible",
         ),
       );
@@ -2129,6 +2149,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       const where = [
         access(d, p, scope),
         shown,
+        turnNotSuspended,
         sql`(t.expires_at IS NULL OR t.expires_at>${time})`,
       ];
       if (req.sessionId) where.push(sql`s.session_id=${req.sessionId}`);
@@ -2151,7 +2172,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
               db,
               stmt(
                 "session.context",
-                sql`SELECT j.key k,t.seq,t.role,t.content,t.tool_calls_json,t.tool_name,t.created_at FROM json_each(${JSON.stringify(rows.map((r) => [r.session_pk, r.seq]))}) j CROSS JOIN sp_session_turns t ON t.session_pk=j.value->>0 AND t.seq BETWEEN (j.value->>1)-${around} AND (j.value->>1)+${around} WHERE t.seq<>j.value->>1 AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY j.key,t.seq LIMIT 500`,
+                sql`SELECT j.key k,t.seq,t.role,t.content,t.tool_calls_json,t.tool_name,t.created_at FROM json_each(${JSON.stringify(rows.map((r) => [r.session_pk, r.seq]))}) j CROSS JOIN sp_session_turns t ON t.session_pk=j.value->>0 AND t.seq BETWEEN (j.value->>1)-${around} AND (j.value->>1)+${around} WHERE t.seq<>j.value->>1 AND ${shown} AND ${turnNotSuspended} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY j.key,t.seq LIMIT 500`,
                 "visible",
               ),
             )
@@ -2190,6 +2211,12 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       );
       const s = await find(p, sessionId, opts.scope);
       check(s, "FORBIDDEN");
+      if (opts.force && !s.document_enabled)
+        check(
+          (can(p, "write:approved") && p.kind !== "agent") ||
+            s.owner_ref === p.ref,
+          "FORBIDDEN",
+        );
       return flushSession(d, p, s, opts.force, {
         maxChunks: opts.maxChunks,
         d1Budget: opts.d1Budget,

@@ -35,6 +35,18 @@ export function compareBilling(
   remote: readonly OpCounts[],
   tolerance = 0.1,
 ): ComparisonRow[] {
+  if (!local.length || !remote.length) {
+    return [
+      {
+        op: "append",
+        metric: "rowsRead",
+        local: 0,
+        remote: 0,
+        relDiff: 1,
+        pass: false,
+      },
+    ];
+  }
   const byOp = new Map(remote.map((r) => [r.op, r]));
   const rows: ComparisonRow[] = [];
   for (const l of local) {
@@ -60,8 +72,45 @@ export function compareBilling(
 
 async function runLocalProbe(): Promise<OpCounts[]> {
   const raw = new Database(":memory:");
-  const db = sqlite(raw);
-  await ensureSchema(db);
+  const base = sqlite(raw);
+  let rowsRead = 0;
+  let rowsWritten = 0;
+  const reset = () => {
+    rowsRead = 0;
+    rowsWritten = 0;
+  };
+  const take = (op: OpCounts["op"]): OpCounts => {
+    const out = { op, rowsRead, rowsWritten };
+    reset();
+    return out;
+  };
+  const db: typeof base = {
+    async all<T>(
+      sqlText: string,
+      binds?: readonly import("../../packages/core/src/types.ts").SqlValue[],
+    ) {
+      const res = await base.all<T>(sqlText, binds);
+      rowsRead += res.length;
+      return res;
+    },
+    async run(
+      sqlText: string,
+      binds?: readonly import("../../packages/core/src/types.ts").SqlValue[],
+    ) {
+      const res = await base.run(sqlText, binds);
+      rowsWritten += res.changes;
+      return res;
+    },
+    async batch(statements) {
+      const res = await base.batch(statements);
+      for (const r of res) {
+        rowsRead += r.rows.length;
+        rowsWritten += r.changes;
+      }
+      return res;
+    },
+  };
+  await ensureSchema(base);
   const api = createSpiegel({
     db,
     scope: keysetPolicy(),
@@ -74,28 +123,30 @@ async function runLocalProbe(): Promise<OpCounts[]> {
     scopeKeys: ["spike:s2"],
     grants: ["read", "write", "write:approved", "admin"],
   };
+  reset();
   const r = await api.retain(owner, {
     scope: "spike:s2",
     body: "Synthetic S2 calibration record for billing comparison.",
     source: { ref: "s2-1" },
   });
+  const append = take("append");
   const memId = r.memories[0].id;
   await api.recall(owner, {
     scope: ["spike:s2"],
     query: "calibration billing comparison",
     fill: true,
   });
+  const recall = take("recall");
   await api.brief(owner, { scope: ["spike:s2"] });
+  const brief = take("brief");
   await api.forget(owner, { id: memId });
+  const forget = take("forget");
+  await db.batch(
+    api.protect.scope({ scopeKey: "spike:s2", kind: "restricted" }),
+  );
+  const close_scope = take("close_scope");
   raw.close();
-  // Placeholder local baseline structure; swap in Meter counts when running live S2.
-  return [
-    { op: "append", rowsRead: 10, rowsWritten: 13 },
-    { op: "recall", rowsRead: 250, rowsWritten: 3 },
-    { op: "brief", rowsRead: 120, rowsWritten: 0 },
-    { op: "forget", rowsRead: 12, rowsWritten: 8 },
-    { op: "close_scope", rowsRead: 20, rowsWritten: 10 },
-  ];
+  return [append, recall, brief, forget, close_scope];
 }
 
 function parseArg(flag: string): string | undefined {

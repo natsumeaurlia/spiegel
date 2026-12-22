@@ -463,7 +463,12 @@ export interface RecalledMemory extends MemoryView {
   match_legs: string[];
   denied_by: number[];
   conflicts: number[];
-  supporting: { id: number; excerpt: string }[];
+  supporting: {
+    id: number;
+    excerpt: string;
+    authority?: Authority;
+    proposed_by?: string | null;
+  }[];
   frame?: { before?: string; after?: string };
   injection_warning: boolean;
 }
@@ -509,6 +514,7 @@ export interface RetainResult {
     version: number;
     status: MemoryStatus;
     scope: string;
+    lifecycle?: Lifecycle;
   }[];
   created: number;
   unchanged: number;
@@ -840,6 +846,8 @@ export interface AdminApi {
     p: Principal,
     patch: Partial<Settings> & {
       expected_auto_approve_agent_writes?: boolean;
+      legacy_reads?: boolean;
+      config?: { runtime?: { legacyReads?: boolean } };
     },
   ): Promise<Settings>;
   processNow(

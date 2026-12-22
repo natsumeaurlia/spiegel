@@ -32,15 +32,15 @@ function l2norm(v: Float32Array, dims = v.length): Float32Array {
   return out;
 }
 
-function quantizeInt8(v: Float32Array): Int8Array {
+function quantizeInt8(v: Float32Array): { q: Int8Array; scale: number } {
   let maxAbs = 0;
   for (let i = 0; i < v.length; i++)
     if (Math.abs(v[i]) > maxAbs) maxAbs = Math.abs(v[i]);
-  const scale = maxAbs > 0 ? 127 / maxAbs : 1;
-  const out = new Int8Array(v.length);
+  const scale = maxAbs > 0 ? maxAbs / 127 : 1;
+  const q = new Int8Array(v.length);
   for (let i = 0; i < v.length; i++)
-    out[i] = Math.max(-127, Math.min(127, Math.round(v[i] * scale)));
-  return out;
+    q[i] = Math.max(-127, Math.min(127, Math.round(v[i] / scale)));
+  return { q, scale };
 }
 
 function toBinary(v: Float32Array, bits: number): Uint32Array {
@@ -120,7 +120,12 @@ export function evaluateQuantization(
         topIds(indices, (idx) => dotFloat(q256, f256[idx]), candK),
       ),
       int8_256: new Set(
-        topIds(indices, (idx) => dotInt8(qi256, i256[idx]), candK),
+        topIds(
+          indices,
+          (idx) =>
+            dotInt8(qi256.q, i256[idx].q) * qi256.scale * i256[idx].scale,
+          candK,
+        ),
       ),
       bin_256: new Set(
         topIds(indices, (idx) => negHamming(qb256, b256[idx]), candK),

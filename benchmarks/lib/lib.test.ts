@@ -331,3 +331,81 @@ test("model-free replaySuite enforces gate calibration without storing text", as
   expect(replayed.admittedIds).toEqual(recalled.memories.map((m) => m.id));
   raw.close();
 });
+
+test("Z-26: stats, ledger, replay and spikes reject degenerate inputs", async () => {
+  const { validateRegistry } = await import("./ledger.ts");
+  const { summarizeWakes } = await import("../spikes/s3-do-wake.ts");
+  const { compareBilling } = await import("../spikes/s2-billing-rows.ts");
+  const { evaluateQuantization } =
+    await import("../spikes/s4-vector-recall.ts");
+
+  // One cluster, one pair, and >3 variants never report improved or powered.
+  const oneCluster = Array.from({ length: 1000 }, (_, i) => ({
+    id: `q${i}`,
+    clusterId: "only-one",
+    baseline: 0,
+    candidate: i % 10 === 0 ? 0 : 1,
+  }));
+  const oc = pairedClusterBootstrap(oneCluster, { iterations: 200, seed: 1 });
+  expect(oc.improved).toBe(false);
+  expect(oc.sufficientPower).toBe(false);
+  expect(
+    pairedClusterBootstrap([oneCluster[0]], { iterations: 200, seed: 1 })
+      .improved,
+  ).toBe(false);
+  expect(wilsonInterval(0, 0).high).toBe(1);
+
+  const manyClusters = Array.from({ length: 20 }, (_, c) =>
+    Array.from({ length: 5 }, (_, j) => ({
+      id: `c${c}-j${j}`,
+      clusterId: `c${c}`,
+      baseline: 0,
+      candidate: 1,
+    })),
+  ).flat();
+  expect(
+    pairedClusterBootstrap(manyClusters, {
+      iterations: 200,
+      seed: 1,
+      variants: 4,
+    }).improved,
+  ).toBe(false);
+
+  // Empty ledger fails seal check when expectedCount > 0; missing gate field rejected.
+  expect(verifySeal([], "fp").valid).toBe(false);
+  const reg = structuredClone(loadRegistry("benchmarks/registry.json")) as {
+    gates: Partial<import("./ledger.ts").RegistryGates>;
+    forbidden_ids: string[];
+    forbidden_fragments: string[];
+  };
+  expect(reg.forbidden_ids.length).toBeGreaterThan(0);
+  expect(reg.forbidden_fragments.length).toBeGreaterThan(0);
+  delete reg.gates.min_paired_n_for_non_inferiority;
+  expect(() => validateRegistry(reg)).toThrow();
+
+  // S2 empty compare fails, S3 requires 200 cold samples, S4 dequantizes int8.
+  expect(compareBilling([], []).every((r) => r.pass)).toBe(false);
+  expect(summarizeWakes([]).pass).toBe(false);
+  const warm200 = Array.from({ length: 200 }, (_, i) => ({
+    cell: i % 20,
+    rttMs: 10,
+    wakeRowsRead: 1,
+    ok: true,
+    cold: false,
+  }));
+  expect(summarizeWakes(warm200).pass).toBe(false);
+  const cold200 = warm200.map((s) => ({ ...s, cold: true }));
+  expect(summarizeWakes(cold200).pass).toBe(true);
+
+  const docs = Array.from({ length: 40 }, (_, id) => {
+    const vec = new Float32Array(768);
+    vec[id % 64] = id === 0 ? 10 : 1;
+    vec[(id * 3) % 64] = 0.5;
+    return { id, lang: "en" as const, vec };
+  });
+  const queries = [{ id: 0, lang: "en" as const, vec: docs[0].vec }];
+  const qRes = evaluateQuantization(docs, queries, 10, 5);
+  expect(qRes["int8_256:all"].rate).toBeGreaterThanOrEqual(
+    qRes["f32_256:all"].rate,
+  );
+});

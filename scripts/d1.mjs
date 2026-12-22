@@ -281,9 +281,11 @@ try {
       if (/^SCAN sp_private_terms\b/.test(detail)) return true;
       // Small auth token table (admin listing, revocation, session cap/prune).
       if (/^SCAN sp_tokens\b/.test(detail)) return true;
-      // Intentional full-scope count in nightly health aggregate and owner-added project scope lookup on auth.
+      // Intentional full-scope count in nightly health aggregate, scope.count total, and owner-added project scope lookup on auth.
       if (
-        (name === "health.count" || name === "auth.verify") &&
+        (name === "health.count" ||
+          name === "scope.count" ||
+          name === "auth.verify") &&
         /^SCAN sp_scopes\b/.test(detail)
       )
         return true;
@@ -327,6 +329,12 @@ try {
       if (
         /^schema\.0013\.[6789]$/.test(name) &&
         /^SCAN sp_memories\b/.test(detail)
+      )
+        return true;
+      // One-time migration 0014 repair of human-confirmed rows demoted by 0013.
+      if (
+        /^schema\.0014\.\d+$/.test(name) &&
+        /^SCAN (?:sp_memories|sp_audit_log)\b/.test(detail)
       )
         return true;
       if (isConstantFalse(sql)) return true;

@@ -279,8 +279,21 @@ export function indexStatements(
         !text.toLowerCase().includes(s.toLowerCase()),
     )
     .join("\n");
-  const canonical = [m.canonical_name || given.canonical].filter(safe),
-    aliases = unique([...JSON.parse(m.aliases), ...given.aliases]).filter(safe);
+  const observedNames =
+    m.authority === "observed"
+      ? unique([
+          m.canonical_name ?? "",
+          ...(JSON.parse(m.aliases) as string[]),
+        ]).filter(safe)
+      : [];
+  const canonical =
+      m.authority === "observed"
+        ? []
+        : [m.canonical_name || given.canonical].filter(safe),
+    aliases =
+      m.authority === "observed"
+        ? []
+        : unique([...JSON.parse(m.aliases), ...given.aliases]).filter(safe);
   const names = identifiers(text).filter(safe);
   const identTokensList = identTokens([
     ...canonical,
@@ -289,6 +302,7 @@ export function indexStatements(
     ...aliases,
     ...aliases,
     ...names,
+    ...observedNames,
     ...identifiers(extra).filter(safe),
   ]);
   const ident = identTokensList.join(" ");
@@ -722,7 +736,7 @@ export function store(d: SpiegelDeps) {
     if (outside) f.aliases = "[]";
     const author = derived?.author === undefined ? p.ref : derived.author;
     const content = await hash(JSON.stringify([f, tags]));
-    const fp =
+    let fp =
       derived?.fingerprint ??
       (await hash(
         JSON.stringify(
@@ -740,6 +754,35 @@ export function store(d: SpiegelDeps) {
               ],
         ),
       ));
+    if (!derived?.fingerprint && !i.idempotencyKey && i.source) {
+      for (let hop = 0; hop < 3; hop++) {
+        const [prior] = await read<{
+          id: number;
+          status: MemoryStatus;
+          lifecycle: string;
+        }>(
+          db,
+          stmt(
+            "memory.fp_prior",
+            sql`SELECT id,status,lifecycle FROM sp_memories WHERE source_fingerprint=${fp} AND scope_key=${key} LIMIT 1`,
+          ),
+        );
+        if (
+          !prior ||
+          (prior.lifecycle === "current" &&
+            ["approved", "proposed"].includes(prior.status))
+        )
+          break;
+        fp = await hash(
+          JSON.stringify([
+            fp,
+            "after",
+            hop === 0 && replaceIds.length ? replaceIds : prior.id,
+            ...(hop > 0 ? [time, hop] : []),
+          ]),
+        );
+      }
+    }
     const isInternal =
         derived?.forceInternal !== undefined
           ? derived.forceInternal
@@ -778,12 +821,12 @@ export function store(d: SpiegelDeps) {
       : null;
     const insert = sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(fields.join(","))})
  SELECT ${marker},${key},${+isInternal},coalesce((SELECT owner_ref FROM sp_scopes WHERE scope_key=${key}),${owner}),${origin},${status === "proposed" ? "candidate" : observed ? "observed" : "stated"},${status},${content},${fp},${source?.ref ?? null},${source?.seq ?? null},${author ?? p.ref},${status === "approved" ? p.ref : null},${status === "approved" ? time : null},${time},${time},${raw(fields.map(() => "?").join(","), ...values)}
- WHERE ${pinned}${scopeGuard}${extraGuard}${autoApproveGuard}${stale ? sql` AND NOT ${stale}` : raw("")} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
+ WHERE ${pinned}${scopeGuard}${extraGuard}${autoApproveGuard}${stale ? sql` AND NOT ${stale}` : raw("")} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref IN (${p.ref},${author ?? p.ref}) AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
     const fresh = and(where, sql`m.sync_error=${marker}`);
     const ss = [
       put(
         "scope.create",
-        sql`INSERT OR IGNORE INTO sp_scopes(scope_key,kind,is_internal,owner_ref) VALUES(${key},${key === "space" ? "space" : key.startsWith("user:") ? "personal" : key.startsWith("agent:") ? "agent" : isInternal ? "project_internal" : "project"},${+isInternal},${owner})`,
+        sql`INSERT OR IGNORE INTO sp_scopes(scope_key,kind,is_internal,owner_ref) VALUES(${key},${key === "space" ? "space" : key.startsWith("user:") || key.startsWith("personal-") ? "personal" : key.startsWith("agent:") || key.startsWith("bot-") ? "agent" : isInternal ? "project_internal" : "project"},${+isInternal},${owner})`,
       ),
       put("memory.insert", insert),
       revision(fresh, tags, p.ref),
@@ -863,7 +906,7 @@ export function store(d: SpiegelDeps) {
       ),
       stmt(
         "memory.receipt",
-        sql`SELECT id,version,status,scope_key scope,(SELECT r.content_hash FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=1) first_hash,(SELECT max(c.id) FROM sp_commits c WHERE c.target_type='memory' AND c.target_id=m.id AND c.undone_at IS NULL) commit_id,(SELECT min(c.replaced) FROM sp_covers c WHERE c.memory_id=m.id) previous_id FROM sp_memories m WHERE ${existing}${extraGuard} LIMIT 1`,
+        sql`SELECT id,version,status,scope_key scope,lifecycle,(SELECT r.content_hash FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=1) first_hash,(SELECT max(c.id) FROM sp_commits c WHERE c.target_type='memory' AND c.target_id=m.id AND c.undone_at IS NULL) commit_id,(SELECT min(c.replaced) FROM sp_covers c WHERE c.memory_id=m.id) previous_id FROM sp_memories m WHERE ${existing}${extraGuard} LIMIT 1`,
         "write",
       ),
     );
@@ -877,11 +920,12 @@ export function store(d: SpiegelDeps) {
         commit_id: number | null;
         previous_id: number | null;
       })[],
-      memories = receipt.map(({ id, version, status, scope }) => ({
+      memories = receipt.map(({ id, version, status, scope, lifecycle }) => ({
         id,
         version,
         status,
         scope,
+        lifecycle,
       })),
       created = results[1].rows.length;
     // The same key with another body would drop the new text without a word. Session chunks keep their stored text.
@@ -1036,7 +1080,7 @@ export function store(d: SpiegelDeps) {
             .map((k) => k + "=?")
             .join(","),
           ...Object.values(f),
-        )},content_hash=${content},status=${status},version=version+1,updated_at=${time},expires_at=${patch.expiresAt === undefined ? old.expires_at : ms(patch.expiresAt)},pinned=${Number(patch.pinned ?? old.pinned)},authority=iif(m.authority='observed','stated',m.authority),approved_by=iif(m.authority='observed',${p.ref},m.approved_by),${reset} WHERE ${guard} RETURNING id`,
+        )},content_hash=${content},status=${status},version=version+1,updated_at=${time},expires_at=${patch.expiresAt === undefined ? old.expires_at : ms(patch.expiresAt)},pinned=${Number(patch.pinned ?? old.pinned)},authority=iif(m.authority='observed','stated',m.authority),approved_by=${status === "approved" ? p.ref : null},${reset} WHERE ${guard} RETURNING id`,
       ),
       // A person's edit wins over whatever was hiding this memory.
       ...(status === "approved" &&
@@ -1388,6 +1432,7 @@ export function protect(d: SpiegelDeps): ProtectApi {
           !!ref &&
           (action === "suspend" || action === "resume"),
       );
+      check(ref !== "system" || action === "resume", "FORBIDDEN");
       const ss = [
         put(
           "principal.create",

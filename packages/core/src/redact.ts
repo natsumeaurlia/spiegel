@@ -237,7 +237,17 @@ const RULES: readonly Rule[] = [
   ["secret", /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}/g, () => SECRET],
   [
     "secret",
-    /\b(?:(?:sk|rk)-[\w-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abprs]-[\w-]{10,}|AKIA[0-9A-Z]{16}|AIza[\w-]{30,}|tlm_[a-f0-9]{32,}|pk_[A-Za-z0-9]{24,})/g,
+    /\b(?:(?:sk|rk)-[\w-]{16,}|gh[pousr]_[A-Za-z0-9](?:(?:\r?\n)?[A-Za-z0-9]){19,}|github_pat_[A-Za-z0-9_](?:(?:\r?\n)?[A-Za-z0-9_]){19,}|xox[abprs]-[\w-]{10,}|A(?:KIA|SIA)[0-9A-Z](?:(?:\r?\n)?[0-9A-Z]){15}|AIza[\w-]{30,}|tlm_[a-f0-9]{32,}|pk_[A-Za-z0-9]{24,})/g,
+    () => SECRET,
+  ],
+  [
+    "secret",
+    /(\b(?:password|passwd|passcode|api[_ ]?key|access[_ ]?key|client[_ ]?secret|secret|token)\s+is\s+)(?!(?:not|now|still|kept|stored|set|empty|null|none|hidden|required|missing|unknown|optional|expired|invalid|changed|reset|rotated|encrypted|hashed|protected|managed|configured|provided|passed|loaded|read|out|here|there|this|that|the|a|an|in|on|at|from|by|to|for|with|only)\b)([!-~]{4,})/gi,
+    secretLabel,
+  ],
+  [
+    "secret",
+    /(?<![A-Za-z0-9])(?=[A-Z2-7]*[2-7])(?=[A-Z2-7]*[G-Z])[A-Z2-7]{16,32}(?![A-Za-z0-9])/g,
     () => SECRET,
   ],
   [
@@ -273,7 +283,7 @@ const RULES: readonly Rule[] = [
     /〒\s?\d{3}-?\d{4}|(?<![\d-])\d{3}-\d{4}(?![\d-])/g,
     () => "[郵便番号]",
   ],
-  ["ip", /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g, () => "[IP]"],
+  ["ip", /(?<![\d.vV])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])/g, () => "[IP]"],
   [
     "card",
     new RegExp(
@@ -296,7 +306,7 @@ const RULES: readonly Rule[] = [
   PHONE,
   [
     "datetime",
-    /(\d{4}[-/]\d{1,2}[-/]\d{1,2})[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g,
+    /(\d{4}[-/]\d{1,2}[-/]\d{1,2})[ T]\d{1,2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g,
     (_m, day: string) => day + TIMED,
   ],
   [
@@ -304,14 +314,16 @@ const RULES: readonly Rule[] = [
     /([一-龥々ァ-ヶーA-Za-z]{1,8})(様(?![式子相々])|さま|さん|氏(?!名)|殿|くん|ちゃん)/g,
     (m, name: string, honorific: string) =>
       HONORIFIC_STOP.test(name) ||
-      (honorific === "様" && /[仕同多模異有王]$/.test(name))
+      (honorific === "様" && /[仕同多模異有王]$/.test(name)) ||
+      (honorific === "殿" &&
+        /(?:沈|宮|神|御|貴|正|本|拝|仏|宝|霊|社|聖|王|大)$/.test(name))
         ? m
         : `[人名]${honorific}`,
   ],
   [
     "secret",
-    /(?<![\w/[])(?=[A-Za-z0-9+/_-]{32,})(?=[^\s]*\d)(?=[^\s]*[A-Za-z])[A-Za-z0-9+/_-]{32,}={0,2}/g,
-    () => SECRET,
+    /(?<![\w/])(?=[A-Za-z0-9+/_-]{31,})(?=[^\s]*\d)(?=[^\s]*[A-Za-z])[A-Za-z0-9+/_-]{31,}={0,2}/g,
+    (m) => (/^[0-9a-f]{40}$/.test(m) ? m : SECRET),
   ],
 ];
 
@@ -601,9 +613,18 @@ const PHONE_GROUPS: Rule = [
   },
 ];
 
+const URL_QUERY_FRAGMENT: Rule = [
+  "url_query",
+  /(\bhttps?:\/\/[^\s<>()"'「」、。?#]+)[?#][^\s<>()"'「」、。]*/g,
+  (_m, base: string) => base,
+];
+const REF_SECRET_RULES: readonly Rule[] = RULES.filter(
+  (r, i) => r[0] === "secret" && i < RULES.length - 1,
+);
+
 /**
  * Checks a source reference. It is an identifier, so only what reaches a person counts: e-mail addresses, phone
- * numbers and dictionary words. Record numbers, UUIDs, hashes and URL paths pass as written.
+ * numbers, URL query/fragment strings, known secrets and dictionary words. Record numbers, UUIDs, hashes and URL paths pass as written.
  */
 export function redactSourceRef(
   ref: string,
@@ -617,6 +638,8 @@ export function redactSourceRef(
         fold(ref),
         [
           ...homeRules(homes),
+          URL_QUERY_FRAGMENT,
+          ...REF_SECRET_RULES,
           EMAIL,
           REF_PHONE,
           PHONE_GROUPS,

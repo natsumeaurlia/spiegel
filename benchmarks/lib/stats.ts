@@ -67,6 +67,7 @@ export interface LeakageMetricsSummary {
 }
 
 export const MIN_NON_INFERIORITY_PAIRS = 982;
+export const MIN_CLUSTERS = 20;
 export const NON_INFERIORITY_MARGIN = -0.02;
 export const MAX_VARIANTS_PER_CHANGE = 3;
 
@@ -155,6 +156,8 @@ export function pairedClusterBootstrap(
   const ciLow = quantile(boot, effectiveAlpha / 2);
   const ciHigh = quantile(boot, 1 - effectiveAlpha / 2);
 
+  const exceedsVariantCap = variants > MAX_VARIANTS_PER_CHANGE;
+  const enoughClusters = k >= MIN_CLUSTERS;
   return {
     nPairs,
     nClusters: k,
@@ -165,10 +168,15 @@ export function pairedClusterBootstrap(
     ciLow,
     ciHigh,
     effectiveAlpha,
-    exceedsVariantCap: variants > MAX_VARIANTS_PER_CHANGE,
-    improved: ciLow > 0,
-    nonInferior: ciLow > NON_INFERIORITY_MARGIN,
-    sufficientPower: nPairs >= MIN_NON_INFERIORITY_PAIRS,
+    exceedsVariantCap,
+    improved:
+      !exceedsVariantCap &&
+      enoughClusters &&
+      nPairs >= MIN_CLUSTERS &&
+      ciLow > 0,
+    nonInferior:
+      !exceedsVariantCap && enoughClusters && ciLow > NON_INFERIORITY_MARGIN,
+    sufficientPower: nPairs >= MIN_NON_INFERIORITY_PAIRS && enoughClusters,
   };
 }
 
@@ -179,7 +187,7 @@ export function wilsonInterval(
 ): WilsonIntervalResult {
   if (total < 0 || hits < 0 || hits > total)
     throw Error("wilsonInterval requires 0 <= hits <= total");
-  if (total === 0) return { hits, total, rate: 0, low: 0, high: 0 };
+  if (total === 0) return { hits, total, rate: 0, low: 0, high: 1 };
   const p = hits / total;
   const z2 = z * z;
   const denom = 1 + z2 / total;

@@ -50,4 +50,105 @@ INSERT INTO sp_commits (target_type, target_id, version, scope_key, actor_ref, c
   SELECT 'skill', k.id, k.current_version, k.scope_key, coalesce(v.approved_by, v.created_by, 'system'), k.updated_at
   FROM sp_skills k CROSS JOIN sp_skill_versions v ON v.skill_id = k.id AND v.version = k.current_version
   WHERE k.status = 'active' AND NOT EXISTS (SELECT 1 FROM sp_commits c WHERE c.target_type = 'skill' AND c.target_id = k.id);
+-- Scope-leading index for brief.recent so foreign scopes are never walked.
+DROP INDEX IF EXISTS idx_sp_memories_notes;
+CREATE INDEX IF NOT EXISTS idx_sp_memories_notes
+  ON sp_memories(scope_key, status, updated_at DESC, id DESC)
+  WHERE lifecycle = 'current' AND (title <> '' OR source_ref IS NULL);
+-- Lookup indexes so suspending a writer with only proposals or session turns never scans.
+CREATE INDEX IF NOT EXISTS idx_sp_memories_proposed_by
+  ON sp_memories(proposed_by, status) WHERE status IN ('approved', 'proposed');
+CREATE INDEX IF NOT EXISTS idx_sp_session_authors_ref
+  ON sp_session_authors(ref);
+-- Per-session flush failure backoff (kept separate from active leases in sp_queue_locks).
+CREATE TABLE IF NOT EXISTS sp_session_backoff (
+  session_pk INTEGER PRIMARY KEY REFERENCES sp_sessions(id) ON DELETE CASCADE,
+  retry_after INTEGER NOT NULL
+) WITHOUT ROWID;
+-- Preserve media assets, thumbnails and extract_facts jobs across reversible observed-writer suspend/resume.
+DROP TRIGGER IF EXISTS sp_media_assets_stale;
+CREATE TRIGGER IF NOT EXISTS sp_media_assets_stale
+AFTER UPDATE OF status, privacy_state, scope_key, scope_generation ON sp_memories
+WHEN (OLD.status = 'approved' AND NEW.status <> 'approved')
+  OR NEW.privacy_state NOT IN ('clean','redacted')
+  OR NEW.scope_key <> OLD.scope_key
+  OR (NEW.scope_generation <> OLD.scope_generation
+      AND NOT (NEW.authority = 'observed' AND (NEW.sync_error = 'principal suspended' OR OLD.sync_error = 'principal suspended')))
+BEGIN
+  INSERT OR IGNORE INTO sp_external_deletes (target, ref, part, run_after)
+    SELECT 'blob', a.r2_key, a.scope_key, 0
+    FROM sp_media_assets a
+    WHERE a.memory_id = NEW.id AND a.status = 'synced';
+  UPDATE sp_media_assets
+    SET status = 'deleted'
+    WHERE memory_id = NEW.id AND status = 'synced';
+END;
+DROP TRIGGER IF EXISTS sp_media_thumbs_stale;
+CREATE TRIGGER IF NOT EXISTS sp_media_thumbs_stale
+AFTER UPDATE OF status, privacy_state, scope_key, scope_generation ON sp_memories
+WHEN (OLD.status = 'approved' AND NEW.status <> 'approved')
+  OR NEW.privacy_state NOT IN ('clean','redacted')
+  OR NEW.scope_key <> OLD.scope_key
+  OR (NEW.scope_generation <> OLD.scope_generation
+      AND NOT (NEW.authority = 'observed' AND (NEW.sync_error = 'principal suspended' OR OLD.sync_error = 'principal suspended')))
+BEGIN
+  DELETE FROM sp_media_thumbs WHERE asset_id IN (SELECT id FROM sp_media_assets WHERE memory_id = NEW.id);
+END;
+DROP TRIGGER IF EXISTS sp_writer_suspending;
+CREATE TRIGGER IF NOT EXISTS sp_writer_suspending BEFORE UPDATE OF state ON sp_principals
+WHEN OLD.state = 'active' AND NEW.state <> 'active'
+BEGIN
+  UPDATE sp_memories SET sync_error = 'principal suspended'
+    WHERE authority = 'observed' AND proposed_by = NEW.ref
+      AND (vector_id IS NOT NULL OR blob_key IS NOT NULL OR external_memory_id IS NOT NULL
+           OR EXISTS (SELECT 1 FROM sp_media_assets a WHERE a.memory_id = sp_memories.id AND a.status = 'synced'));
+END;
+DROP TRIGGER IF EXISTS sp_writer_suspended;
+CREATE TRIGGER IF NOT EXISTS sp_writer_suspended AFTER UPDATE OF state ON sp_principals
+WHEN OLD.state = 'active' AND NEW.state <> 'active'
+BEGIN
+  UPDATE sp_memories
+    SET vector_id = NULL, blob_key = NULL, external_memory_id = NULL, sync_state = 'local_only',
+        scope_generation = scope_generation + 1
+    WHERE authority = 'observed' AND proposed_by = NEW.ref;
+  UPDATE sp_queue SET state = 'paused'
+    WHERE state = 'pending' AND task = 'extract_facts' AND target_type = 'memory'
+      AND target_id IN (SELECT CAST(id AS TEXT) FROM sp_memories WHERE authority = 'observed' AND proposed_by = NEW.ref);
+END;
+DROP TRIGGER IF EXISTS sp_writer_resumed;
+CREATE TRIGGER IF NOT EXISTS sp_writer_resumed AFTER UPDATE OF state ON sp_principals
+WHEN OLD.state <> 'active' AND NEW.state = 'active'
+BEGIN
+  UPDATE sp_memories
+    SET scope_generation = scope_generation + 1,
+        sync_error = iif(sync_error = 'principal suspended', NULL, sync_error)
+    WHERE authority = 'observed' AND proposed_by = NEW.ref;
+  INSERT INTO sp_queue (task, target_type, target_id, generation)
+    SELECT 'sync', 'memory', id, scope_generation FROM sp_memories
+    WHERE authority = 'observed' AND proposed_by = NEW.ref AND status = 'approved'
+      AND privacy_state IN ('clean','redacted')
+      AND EXISTS (SELECT 1 FROM sp_settings WHERE enabled = 1 AND consent_at IS NOT NULL)
+  ON CONFLICT (task, target_type, target_id) DO UPDATE
+    SET state = 'pending', generation = excluded.generation, attempts = 0, run_after = 0;
+  UPDATE sp_queue
+    SET state = 'pending',
+        generation = (SELECT scope_generation FROM sp_memories WHERE id = CAST(sp_queue.target_id AS INTEGER)),
+        attempts = 0, run_after = 0
+    WHERE state = 'paused' AND task = 'extract_facts' AND target_type = 'memory'
+      AND target_id IN (SELECT CAST(id AS TEXT) FROM sp_memories WHERE authority = 'observed' AND proposed_by = NEW.ref);
+END;
+-- One-time repair of human-confirmed rows wrongly demoted to observed by 0013 (shared user/connector ref).
+UPDATE sp_memories SET authority = 'stated'
+  WHERE authority = 'observed' AND status = 'approved'
+    AND id IN (
+      SELECT CAST(target AS INTEGER) FROM sp_audit_log
+      WHERE action = 'memory.decide' AND target LIKE '%:approved'
+    )
+    AND NOT EXISTS (SELECT 1 FROM sp_migrations WHERE name = '0014_zero_approval');
 INSERT OR IGNORE INTO sp_migrations (name) VALUES ('0014_zero_approval');
+-- Reviewed directives in brief order so single-scope added/total never sort or scan facts.
+CREATE INDEX IF NOT EXISTS idx_sp_memories_reviewed
+  ON sp_memories(scope_key, pinned DESC, approved_at DESC, id DESC)
+  WHERE status = 'approved' AND lifecycle = 'current'
+    AND authority <> 'observed' AND origin NOT IN ('ai', 'digest', 'dream')
+    AND kind IN ('rule', 'denial', 'decision', 'preference', 'exception');

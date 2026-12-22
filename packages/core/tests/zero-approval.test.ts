@@ -200,7 +200,7 @@ test("stopping a writer shows what it hid, and starting it again applies its wri
   expect(await f.seen()).toEqual(all);
 });
 
-test("stopping `system` stops everything learned without a writer", async () => {
+test("suspending `system` is refused; global auto-approve off and run undo stop automatic writes", async () => {
   const f = await boot();
   await f.api.sessions.append(bot, {
     scope: "space",
@@ -213,10 +213,25 @@ test("stopping `system` stops everything learned without a writer", async () => 
   f.tick(3_600_000);
   await flushDueSessions(f.deps, {});
   expect((await f.seen()).found).toHaveLength(1);
-  await f.stop({ ref: "system" });
-  expect((await f.seen()).found).toEqual([]);
-  await f.start({ ref: "system" });
+  await expect(f.stop({ ref: "system" })).rejects.toThrow("FORBIDDEN");
+  await expect(
+    f.api.admin.principalState(owner, "system", "suspend"),
+  ).rejects.toThrow("FORBIDDEN");
   expect((await f.seen()).found).toHaveLength(1);
+  await f.api.admin.updateSettings(owner, {
+    auto_approve_agent_writes: false,
+  });
+  const next = await f.save(bot, "The docks listen on port 2");
+  expect(next.status).toBe("proposed");
+  const commit = f.raw
+    .query<{ id: number }, []>(
+      "SELECT id FROM sp_commits WHERE target_type='memory' LIMIT 1",
+    )
+    .get();
+  expect(commit).toBeTruthy();
+  const undone = await f.api.undo(owner, { commit: commit!.id });
+  expect(undone.undone).toHaveLength(1);
+  expect((await f.seen()).found).toEqual([]);
 });
 
 test("a replacement that expires or is forgotten stops hiding, and the rest of the chain keeps its order", async () => {

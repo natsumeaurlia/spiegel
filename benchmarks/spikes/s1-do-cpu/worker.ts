@@ -59,10 +59,22 @@ export class SpikeCpuCell {
   constructor(state: DurableObjectStateLike) {
     this.sql = state.storage.sql;
     this.sql.exec(
-      "CREATE TABLE IF NOT EXISTS s1_rows (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, body TEXT NOT NULL, weight INTEGER NOT NULL)",
+      "CREATE TABLE IF NOT EXISTS sg_mem (id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'fact', lifecycle TEXT NOT NULL DEFAULT 'current', body TEXT NOT NULL, weight INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)",
     );
     this.sql.exec(
-      "CREATE INDEX IF NOT EXISTS idx_s1_scope ON s1_rows(scope, id)",
+      "CREATE INDEX IF NOT EXISTS idx_sg_mem_scope_live ON sg_mem(scope, lifecycle, updated_at DESC, id DESC)",
+    );
+    this.sql.exec(
+      "CREATE INDEX IF NOT EXISTS idx_sg_mem_kind ON sg_mem(scope, kind, id)",
+    );
+    this.sql.exec(
+      "CREATE VIRTUAL TABLE IF NOT EXISTS sg_mem_fts USING fts5(body, content='sg_mem', content_rowid='id')",
+    );
+    this.sql.exec(
+      "CREATE TRIGGER IF NOT EXISTS sg_mem_ai AFTER INSERT ON sg_mem BEGIN INSERT INTO sg_mem_fts(rowid, body) VALUES (NEW.id, NEW.body); END",
+    );
+    this.sql.exec(
+      "CREATE TRIGGER IF NOT EXISTS sg_mem_ad AFTER DELETE ON sg_mem BEGIN INSERT INTO sg_mem_fts(sg_mem_fts, rowid, body) VALUES ('delete', OLD.id, OLD.body); END",
     );
   }
 
@@ -74,13 +86,13 @@ export class SpikeCpuCell {
         label?: string;
       };
       const bounded = Math.max(1_000, Math.min(200_000_000, Math.floor(iters)));
-      const t0 = performance.now();
       const checksum = burnIterations(bounded);
       return json({
         label,
         iters: bounded,
-        elapsedMs: performance.now() - t0,
         checksum,
+        measurementNote:
+          "Measure actual CPU time via wrangler tail --format json (cpuTime); performance.now() does not advance without I/O in Workers.",
       });
     }
 
@@ -96,16 +108,17 @@ export class SpikeCpuCell {
         const end = Math.min(total, i + step);
         for (let j = i; j < end; j++) {
           const cur = this.sql.exec(
-            "INSERT INTO s1_rows(scope, body, weight) VALUES (?, ?, ?)",
+            "INSERT INTO sg_mem(scope, kind, lifecycle, body, weight, updated_at) VALUES (?, 'fact', 'current', ?, ?, ?)",
             j % 5 === 0 ? "team:a" : "team:b",
             `synthetic payload ${j} harbor beacon valve quartz`,
             j % 17,
+            j * 1000,
           );
           rowsWritten += cur.rowsWritten;
         }
       }
       const totalRows = this.sql
-        .exec("SELECT count(*) n FROM s1_rows")
+        .exec("SELECT count(*) n FROM sg_mem")
         .toArray()[0]?.n;
       return json({ inserted: total, totalRows, rowsWritten });
     }
@@ -115,13 +128,12 @@ export class SpikeCpuCell {
         minRead?: number;
       };
       const target = Math.max(100, Math.min(25_000, Math.floor(minRead)));
-      const t0 = performance.now();
       let rowsRead = 0;
       let rounds = 0;
       let checksum = 0;
       while (rowsRead < target && rounds < 20) {
         const cur = this.sql.exec(
-          "SELECT id, weight FROM s1_rows WHERE weight >= 0 ORDER BY id LIMIT 2000",
+          "SELECT m.id, m.weight FROM sg_mem_fts f CROSS JOIN sg_mem m ON m.id = f.rowid WHERE sg_mem_fts MATCH 'harbor' LIMIT 2000",
         );
         const rows = cur.toArray();
         rowsRead += cur.rowsRead || rows.length;
@@ -132,8 +144,9 @@ export class SpikeCpuCell {
       return json({
         rounds,
         rowsRead,
-        elapsedMs: performance.now() - t0,
         checksum,
+        measurementNote:
+          "Measure actual CPU time via wrangler tail --format json (cpuTime); performance.now() does not advance without I/O in Workers.",
       });
     }
 

@@ -47,7 +47,7 @@ async function claim(
     scopeKeys: host ? await host.audienceKeys(p) : p.scopeKeys,
   });
   return {
-    ref: p.ref,
+    ref: p.connector ? `${p.ref}/connector:${p.connector.grantId}` : p.ref,
     kind,
     scopeKeys: [...scopeKeys],
     grants: (p.grants ?? []).filter(

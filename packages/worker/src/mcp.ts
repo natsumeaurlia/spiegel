@@ -97,6 +97,7 @@ const sessionConfig = z.looseObject({
 });
 type ToolContext = {
   autoApprove: () => Promise<boolean>;
+  isolateOwner: boolean;
   retain: (
     p: Principal,
     input: RetainInput,
@@ -339,7 +340,7 @@ const tools = {
         })
         .optional(),
     }),
-    (api, p, a) => {
+    (api, p, a, ctx) => {
       const transcript =
         typeof a.transcript === "string"
           ? a.transcript
@@ -354,7 +355,11 @@ const tools = {
           ? { source: pickSource(a.source, false) }
           : {}),
       };
-      return api.decisions.distill(p, input);
+      const writer =
+        ctx.isolateOwner && p.kind === "owner"
+          ? { ...p, ref: p.ref + "/mcp" }
+          : p;
+      return api.decisions.distill(writer, input);
     },
     "write",
   ),
@@ -464,7 +469,11 @@ const tools = {
         ...(session !== undefined ? { session } : {}),
         ...(!auto || a.status === "proposed" ? { status: "proposed" } : {}),
       };
-      return api.sessions.append(p, input);
+      const writer =
+        ctx.isolateOwner && p.kind === "owner"
+          ? { ...p, ref: p.ref + "/mcp" }
+          : p;
+      return api.sessions.append(writer, input);
     },
     "write",
   ),
@@ -537,6 +546,7 @@ const listed = Object.entries(tools).map(([name, t]) => {
 });
 export interface McpOptions {
   autoApprove?: boolean | (() => boolean | Promise<boolean>);
+  isolateOwner?: boolean;
   retain?: (
     p: Principal,
     input: RetainInput,
@@ -620,6 +630,7 @@ export async function mcp(
       }
       return cachedAutoApprove;
     },
+    isolateOwner: !!opts.isolateOwner,
     retain: opts.retain ?? ((pp, input) => api.retain(pp, input)),
   };
   let value: unknown;

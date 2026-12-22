@@ -9,6 +9,7 @@ export interface WakeSample {
   rttMs: number;
   wakeRowsRead: number;
   ok: boolean;
+  cold?: boolean;
 }
 
 export function summarizeWakes(samples: readonly WakeSample[]) {
@@ -19,12 +20,19 @@ export function summarizeWakes(samples: readonly WakeSample[]) {
   const rttP95Ms = p95(rtts);
   const maxWakeRowsRead = reads.length ? reads[reads.length - 1] : 0;
   const errors = samples.filter((s) => !s.ok).length;
+  const coldSamples = samples.filter((s) => s.cold === true).length;
   return {
     samples: samples.length,
+    coldSamples,
     errors,
     rttP95Ms,
     maxWakeRowsRead,
-    pass: errors === 0 && rttP95Ms <= 150 && maxWakeRowsRead <= 50,
+    pass:
+      samples.length >= 200 &&
+      coldSamples === samples.length &&
+      errors === 0 &&
+      rttP95Ms <= 150 &&
+      maxWakeRowsRead <= 50,
   };
 }
 
@@ -59,13 +67,14 @@ async function main() {
     );
     const rttMs = performance.now() - t0;
     const body = res.ok
-      ? ((await res.json()) as { rowsRead?: number })
-      : { rowsRead: Infinity };
+      ? ((await res.json()) as { rowsRead?: number; cold?: boolean })
+      : { rowsRead: Infinity, cold: false };
     samples.push({
       cell,
       rttMs,
       wakeRowsRead: body.rowsRead ?? Infinity,
       ok: res.ok,
+      cold: body.cold === true,
     });
   }
   const summary = summarizeWakes(samples);

@@ -1,8 +1,21 @@
 {
   "schema_version": 1,
   "frozen_baseline_commit": "ed0d14a",
-  "forbidden_ids": [],
-  "forbidden_fragments": [],
+  "forbidden_ids": [
+    "conv-26",
+    "conv-30",
+    "conv-41",
+    "conv-43",
+    "conv-47",
+    "swe-chat-pt-heldout",
+    "triagebench-hidden"
+  ],
+  "forbidden_fragments": [
+    "heldout_conversations",
+    "sealed-one-shot",
+    "longmemeval_oracle",
+    "swe-chat-pt"
+  ],
   "gates": {
     "improved_ci_lb": 0,
     "non_inferiority_lb": -0.02,
@@ -47,8 +60,8 @@
         "dev_queries": 739,
         "heldout_conversations": 5
       },
-      "forbidden_ids": [],
-      "forbidden_fragments": []
+      "forbidden_ids": ["conv-26", "conv-30", "conv-41", "conv-43", "conv-47"],
+      "forbidden_fragments": ["heldout_conversations"]
     },
     "amb-longmemeval": {
       "path": "benchmarks/amb",
@@ -61,7 +74,7 @@
         "heldout_conversations": 379
       },
       "forbidden_ids": [],
-      "forbidden_fragments": []
+      "forbidden_fragments": ["longmemeval_oracle"]
     },
     "amb-recall-eval": {
       "path": "benchmarks/amb",
@@ -83,8 +96,8 @@
           "heldout": 36
         }
       },
-      "forbidden_ids": [],
-      "forbidden_fragments": []
+      "forbidden_ids": ["swe-chat-pt-heldout"],
+      "forbidden_fragments": ["swe-chat-pt"]
     },
     "coding-sdebench": {
       "path": "benchmarks/coding",
@@ -117,8 +130,8 @@
         "stream": "dev",
         "hidden": "sealed-one-shot"
       },
-      "forbidden_ids": [],
-      "forbidden_fragments": []
+      "forbidden_ids": ["triagebench-hidden"],
+      "forbidden_fragments": ["sealed-one-shot"]
     }
   }
 }

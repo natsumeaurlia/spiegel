@@ -114,8 +114,20 @@ export function pendingTasks(
 export function verifySeal(
   entries: readonly LedgerEntry[],
   expectedFingerprint: string,
+  expectedCount = 1,
 ): { valid: boolean; reason: string | null; mismatched: number } {
-  if (!entries.length) return { valid: true, reason: null, mismatched: 0 };
+  if (!entries.length) {
+    return expectedCount > 0
+      ? { valid: false, reason: "empty ledger", mismatched: 0 }
+      : { valid: true, reason: null, mismatched: 0 };
+  }
+  if (entries.length < expectedCount) {
+    return {
+      valid: false,
+      reason: `incomplete ledger: ${entries.length}/${expectedCount}`,
+      mismatched: 0,
+    };
+  }
   let mismatched = 0;
   for (const e of entries) {
     if (e.fingerprint !== expectedFingerprint) mismatched += 1;
@@ -149,11 +161,28 @@ export function validateRegistry(raw: unknown): BenchmarkRegistry {
     throw Error("registry gates required");
   if (reg.gates.zero_leaks !== true)
     throw Error("registry gates.zero_leaks must be true");
-  if (reg.gates.non_inferiority_lb !== -0.02)
+  if (
+    typeof reg.gates.improved_ci_lb !== "number" ||
+    !Number.isFinite(reg.gates.improved_ci_lb) ||
+    reg.gates.improved_ci_lb < 0
+  )
+    throw Error("registry gates.improved_ci_lb must be a number >= 0");
+  if (
+    typeof reg.gates.non_inferiority_lb !== "number" ||
+    !Number.isFinite(reg.gates.non_inferiority_lb) ||
+    reg.gates.non_inferiority_lb !== -0.02
+  )
     throw Error("registry gates.non_inferiority_lb must be -0.02");
-  if (reg.gates.min_paired_n_for_non_inferiority < 982)
+  if (
+    typeof reg.gates.min_paired_n_for_non_inferiority !== "number" ||
+    !Number.isInteger(reg.gates.min_paired_n_for_non_inferiority) ||
+    reg.gates.min_paired_n_for_non_inferiority < 982
+  )
     throw Error("registry min_paired_n_for_non_inferiority must be >= 982");
-  if (reg.gates.max_variants_per_change !== 3)
+  if (
+    typeof reg.gates.max_variants_per_change !== "number" ||
+    reg.gates.max_variants_per_change !== 3
+  )
     throw Error("registry max_variants_per_change must be 3");
   if (!reg.suites || typeof reg.suites !== "object")
     throw Error("registry suites required");

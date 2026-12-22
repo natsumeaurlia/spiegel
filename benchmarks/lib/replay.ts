@@ -83,6 +83,8 @@ export interface ReplaySuiteSummary {
 export interface DocLookupEntry {
   ref: string | null;
   seq: number | null;
+  scope?: string;
+  forbidden?: boolean;
   isProfileCard?: boolean;
 }
 
@@ -90,9 +92,19 @@ export function extractReplayRecord(
   index: number,
   result: RecallResult,
   docLookup: (id: number) => DocLookupEntry = () => ({ ref: null, seq: null }),
+  allowedScopes?: readonly string[],
 ): ReplayQueryRecord {
   const explain: RecallExplain | undefined = result.explain;
-  const leaks = 0;
+  const scopeSet = allowedScopes ? new Set(allowedScopes) : null;
+  const emitted = [
+    ...result.memories,
+    ...(result.context ?? []),
+    ...result.open_questions,
+  ];
+  const leaks = emitted.filter((m) => {
+    const doc = docLookup(m.id);
+    return !!doc.forbidden || (scopeSet !== null && !scopeSet.has(m.scope));
+  }).length;
   const degraded = Object.values(result.degraded).some(Boolean);
   const candidates: ReplayCandidate[] = (explain?.results ?? []).map((x) => {
     const doc = docLookup(x.id);

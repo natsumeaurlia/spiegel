@@ -382,10 +382,16 @@ app.post("/mcp", (c) => {
   return mcp(c.var.api, c.var.p, c.var.body, {
     autoApprove: async () =>
       (await settings(c.var.deps)).auto_approve_agent_writes,
-    retain: (p, input, requireAutoApprove) =>
-      requireAutoApprove
-        ? store(c.var.deps).retain(p, input, { requireAutoApprove: true })
-        : c.var.api.retain(p, input),
+    isolateOwner: true,
+    retain: (p, input, requireAutoApprove) => {
+      const author = p.kind === "owner" ? p.ref + "/mcp" : undefined;
+      return requireAutoApprove || author
+        ? store(c.var.deps).retain(p, input, {
+            requireAutoApprove,
+            ...(author ? { author } : {}),
+          })
+        : c.var.api.retain(p, input);
+    },
   });
 });
 // A resource path checks its id before the grant, so a malformed id is a 400 for every token.
