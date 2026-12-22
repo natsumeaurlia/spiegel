@@ -19,7 +19,7 @@
     "build:worker": "bun run --cwd packages/worker build",
     "build:cli": "bun run --cwd packages/cli build",
     "build": "bun run build:dashboard && bun run build:worker && bun run build:cli",
-    "quality": "bun run fmt:check && bun run lint && bun run check",
+    "quality": "bun run fmt:check && bun run lint && bun run check && bun run scripts/cell-guards.ts",
     "dev": "node scripts/worker.mjs --serve"
   },
   "repository": {

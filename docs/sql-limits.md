@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 813 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 67 and the largest parameter count was 52. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 937 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 67 and the largest parameter count was 52. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -9,7 +9,7 @@ The harness captures statement shapes exercised by the SDK, HTTP, contract and b
 A1 checks vocabulary availability, A2 checks JSON joins and membership, A12 checks cascading removal and A14 checks indexed loop order. Plans below include the actual graph statements.
 
 ```text
-A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions 0007_efficiency 0008_sessions_hardening 0009_sessions_review 0010_session_window 0011_session_boundaries 0012_session_review_boundaries 0013_containment 0014_zero_approval
+A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions 0007_efficiency 0008_sessions_hardening 0009_sessions_review 0010_session_window 0011_session_boundaries 0012_session_review_boundaries 0013_containment 0014_zero_approval 0015_cell
 A1 {"fts5vocab":true}
 A2 JOIN and IN passed
 A12 FK cascade and pruning passed
@@ -41,8 +41,9 @@ vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 813
+checked_shapes 937
 A15 sweep_boundaries rows_read bounded passed
+A16 packages/cell onD1 probe passed
 optimize available
 ```
 
@@ -329,6 +330,130 @@ optimize available
 | schema.0014.7                 |      1 |     7 |     0 | system  |
 | schema.0014.8                 |      1 |    12 |     0 | system  |
 | schema.0014.9                 |      1 |     3 |     0 | system  |
+| schema.0015.0                 |      1 |     2 |     0 | system  |
+| schema.0015.1                 |      1 |     2 |     0 | system  |
+| schema.0015.10                |      1 |     1 |     0 | system  |
+| schema.0015.100               |      1 |     1 |     0 | system  |
+| schema.0015.101               |      1 |     1 |     0 | system  |
+| schema.0015.102               |      1 |     4 |     0 | system  |
+| schema.0015.103               |      1 |     5 |     0 | system  |
+| schema.0015.104               |      1 |     4 |     0 | system  |
+| schema.0015.105               |      1 |    11 |     0 | system  |
+| schema.0015.106               |      1 |     7 |     0 | system  |
+| schema.0015.107               |      1 |     7 |     0 | system  |
+| schema.0015.108               |      1 |     8 |     0 | system  |
+| schema.0015.109               |      1 |     8 |     0 | system  |
+| schema.0015.11                |      1 |     1 |     0 | system  |
+| schema.0015.110               |      1 |    11 |     0 | system  |
+| schema.0015.111               |      1 |     2 |     0 | system  |
+| schema.0015.112               |      1 |     5 |     0 | system  |
+| schema.0015.113               |      1 |     9 |     0 | system  |
+| schema.0015.114               |      1 |     5 |     0 | system  |
+| schema.0015.115               |      1 |     5 |     0 | system  |
+| schema.0015.116               |      1 |     5 |     0 | system  |
+| schema.0015.117               |      1 |    10 |     0 | system  |
+| schema.0015.118               |      1 |     7 |     0 | system  |
+| schema.0015.119               |      1 |    11 |     0 | system  |
+| schema.0015.12                |      1 |     1 |     0 | system  |
+| schema.0015.120               |      1 |    15 |     0 | system  |
+| schema.0015.121               |      1 |     8 |     0 | system  |
+| schema.0015.122               |      1 |     5 |     0 | system  |
+| schema.0015.123               |      1 |     1 |     0 | system  |
+| schema.0015.13                |      1 |     2 |     0 | system  |
+| schema.0015.14                |      1 |     5 |     0 | system  |
+| schema.0015.15                |      1 |     2 |     0 | system  |
+| schema.0015.16                |      1 |     2 |     0 | system  |
+| schema.0015.17                |      1 |     1 |     0 | system  |
+| schema.0015.18                |      1 |     1 |     0 | system  |
+| schema.0015.19                |      1 |     1 |     0 | system  |
+| schema.0015.2                 |      1 |     1 |     0 | system  |
+| schema.0015.20                |      1 |     2 |     0 | system  |
+| schema.0015.21                |      1 |     2 |     0 | system  |
+| schema.0015.22                |      1 |     2 |     0 | system  |
+| schema.0015.23                |      1 |     1 |     0 | system  |
+| schema.0015.24                |      1 |     2 |     0 | system  |
+| schema.0015.25                |      1 |     2 |     0 | system  |
+| schema.0015.26                |      1 |     2 |     0 | system  |
+| schema.0015.27                |      1 |     1 |     0 | system  |
+| schema.0015.28                |      1 |     1 |     0 | system  |
+| schema.0015.29                |      1 |     3 |     0 | system  |
+| schema.0015.3                 |      1 |     1 |     0 | system  |
+| schema.0015.30                |      1 |     3 |     0 | system  |
+| schema.0015.31                |      1 |     1 |     0 | system  |
+| schema.0015.32                |      1 |     2 |     0 | system  |
+| schema.0015.33                |      1 |     3 |     0 | system  |
+| schema.0015.34                |      1 |     3 |     0 | system  |
+| schema.0015.35                |      1 |     2 |     0 | system  |
+| schema.0015.36                |      1 |     1 |     0 | system  |
+| schema.0015.37                |      1 |     1 |     0 | system  |
+| schema.0015.38                |      1 |     8 |     0 | system  |
+| schema.0015.39                |      1 |    11 |     0 | system  |
+| schema.0015.4                 |      1 |     5 |     0 | system  |
+| schema.0015.40                |      1 |     4 |     0 | system  |
+| schema.0015.41                |      1 |    10 |     0 | system  |
+| schema.0015.42                |      1 |    10 |     0 | system  |
+| schema.0015.43                |      1 |     2 |     0 | system  |
+| schema.0015.44                |      1 |     2 |     0 | system  |
+| schema.0015.45                |      1 |     9 |     0 | system  |
+| schema.0015.46                |      1 |     2 |     0 | system  |
+| schema.0015.47                |      1 |     4 |     0 | system  |
+| schema.0015.48                |      1 |     9 |     0 | system  |
+| schema.0015.49                |      1 |     8 |     0 | system  |
+| schema.0015.5                 |      1 |     2 |     0 | system  |
+| schema.0015.50                |      1 |     8 |     0 | system  |
+| schema.0015.51                |      1 |     8 |     0 | system  |
+| schema.0015.52                |      1 |     7 |     0 | system  |
+| schema.0015.53                |      1 |     9 |     0 | system  |
+| schema.0015.54                |      1 |     2 |     0 | system  |
+| schema.0015.55                |      1 |     4 |     0 | system  |
+| schema.0015.56                |      1 |     7 |     0 | system  |
+| schema.0015.57                |      1 |     2 |     0 | system  |
+| schema.0015.58                |      1 |    11 |     0 | system  |
+| schema.0015.59                |      1 |     2 |     0 | system  |
+| schema.0015.6                 |      1 |     2 |     0 | system  |
+| schema.0015.60                |      1 |     7 |     0 | system  |
+| schema.0015.61                |      1 |    15 |     0 | system  |
+| schema.0015.62                |      1 |     6 |     0 | system  |
+| schema.0015.63                |      1 |     2 |     0 | system  |
+| schema.0015.64                |      1 |    12 |     0 | system  |
+| schema.0015.65                |      1 |     5 |     0 | system  |
+| schema.0015.66                |      1 |     4 |     0 | system  |
+| schema.0015.67                |      1 |     9 |     0 | system  |
+| schema.0015.68                |      1 |     2 |     0 | system  |
+| schema.0015.69                |      1 |    11 |     0 | system  |
+| schema.0015.7                 |      1 |     6 |     0 | system  |
+| schema.0015.70                |      1 |     2 |     0 | system  |
+| schema.0015.71                |      1 |    11 |     0 | system  |
+| schema.0015.72                |      1 |     5 |     0 | system  |
+| schema.0015.73                |      1 |     5 |     0 | system  |
+| schema.0015.74                |      1 |    11 |     0 | system  |
+| schema.0015.75                |      1 |     8 |     0 | system  |
+| schema.0015.76                |      1 |     2 |     0 | system  |
+| schema.0015.77                |      1 |     2 |     0 | system  |
+| schema.0015.78                |      1 |     3 |     0 | system  |
+| schema.0015.79                |      1 |     2 |     0 | system  |
+| schema.0015.8                 |      1 |     2 |     0 | system  |
+| schema.0015.80                |      1 |     2 |     0 | system  |
+| schema.0015.81                |      1 |     2 |     0 | system  |
+| schema.0015.82                |      1 |     2 |     0 | system  |
+| schema.0015.83                |      1 |     1 |     0 | system  |
+| schema.0015.84                |      1 |     2 |     0 | system  |
+| schema.0015.85                |      1 |     1 |     0 | system  |
+| schema.0015.86                |      1 |     2 |     0 | system  |
+| schema.0015.87                |      1 |     2 |     0 | system  |
+| schema.0015.88                |      1 |     6 |     0 | system  |
+| schema.0015.89                |      1 |     6 |     0 | system  |
+| schema.0015.9                 |      1 |     1 |     0 | system  |
+| schema.0015.90                |      1 |     2 |     0 | system  |
+| schema.0015.91                |      1 |    10 |     0 | system  |
+| schema.0015.92                |      1 |    10 |     0 | system  |
+| schema.0015.93                |      1 |     2 |     0 | system  |
+| schema.0015.94                |      1 |     4 |     0 | system  |
+| schema.0015.95                |      1 |     6 |     0 | system  |
+| schema.0015.96                |      1 |     2 |     0 | system  |
+| schema.0015.97                |      1 |     9 |     0 | system  |
+| schema.0015.98                |      1 |     7 |     0 | system  |
+| schema.0015.99                |      1 |     5 |     0 | system  |
 | schema.1                      |      1 |     2 |     0 | system  |
 | schema.10                     |      1 |     1 |     0 | system  |
 | schema.11                     |      1 |     1 |     0 | system  |

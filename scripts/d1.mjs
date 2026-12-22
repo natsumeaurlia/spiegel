@@ -16,6 +16,7 @@ import {
   sessionReviewBoundariesSchema,
   containmentSchema,
   zeroApprovalSchema,
+  cellSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -89,6 +90,7 @@ try {
     zeroApprovalSchema.join("").replace(/\s/g, ""),
     file("0014_zero_approval.sql"),
   );
+  assert.equal(cellSchema.join("").replace(/\s/g, ""), file("0015_cell.sql"));
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
   for (const s of [
     ...hardeningSchema,
@@ -104,6 +106,7 @@ try {
     ...sessionReviewBoundariesSchema,
     ...containmentSchema,
     ...zeroApprovalSchema,
+    ...cellSchema,
   ])
     await db.run(s);
   const migrations = await db.all(
@@ -126,6 +129,7 @@ try {
       "0012_session_review_boundaries",
       "0013_containment",
       "0014_zero_approval",
+      "0015_cell",
     ],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));
@@ -435,6 +439,97 @@ try {
     await runSweepCostProbe("a15.cost500", 500, 400);
     console.log("A15 sweep_boundaries rows_read bounded passed");
   }
+  const { brief, decide, mode, propose, retain, suspend, undo } =
+    await import("../packages/cell/src/engine.ts");
+  const { runOnD1 } = await import("../packages/cell/src/drivers/d1.ts");
+  const owner = { id: 1, rank: 3, label: 4 };
+  const bot = { id: 2, rank: 1, label: 1 };
+  await rawD1.batch([
+    rawD1.prepare(
+      "INSERT INTO sg_scope (id, key, strict, review_mode) VALUES (1, 'd1probe', 3, 'auto')",
+    ),
+    rawD1.prepare(
+      "INSERT INTO sg_principal (id, ref, ceil) VALUES (1, 'owner', 3)",
+    ),
+    rawD1.prepare(
+      "INSERT INTO sg_commit (seq, at, actor, rank, label, op) VALUES (1, 1000, 1, 3, 4, 'init')",
+    ),
+    rawD1.prepare(
+      "INSERT INTO sg_principal (id, ref, ceil, ctl) VALUES (2, 'bot', 1, 1)",
+    ),
+    rawD1.prepare(
+      "INSERT INTO sg_grant (principal, scope, can) VALUES (1, 1, 31), (2, 1, 7)",
+    ),
+  ]);
+  await runOnD1(rawD1, () =>
+    retain(owner, 2000, {
+      scope: 1,
+      source: { ref: "a16:own", body: "Deploy branch is main." },
+      clauses: [
+        {
+          key: "deploy.branch",
+          value: "main",
+          text: "Deploy branch is main.",
+          kind: "rule",
+        },
+      ],
+    }),
+  );
+  const [coverId] = await runOnD1(rawD1, () =>
+    retain(bot, 3000, {
+      scope: 1,
+      source: { ref: "a16:bot", body: "Deploy branch is release." },
+      clauses: [
+        {
+          key: "deploy.branch",
+          value: "release",
+          text: "Deploy branch is release.",
+          kind: "rule",
+        },
+      ],
+    }),
+  );
+  const b1 = await runOnD1(rawD1, () => brief(owner, 3500, { scope: 1 }));
+  assert.equal(b1.rules.length, 1);
+  assert.equal(b1.rules[0].id, coverId);
+  assert.equal(b1.rules[0].auto_applied, 1);
+  await runOnD1(rawD1, () => suspend(owner, 3600, { principal: 2, on: 1 }));
+  const b2 = await runOnD1(rawD1, () => brief(owner, 3700, { scope: 1 }));
+  assert.match(b2.rules[0].text, /main/);
+  await runOnD1(rawD1, () => suspend(owner, 3800, { principal: 2, on: 0 }));
+  await runOnD1(rawD1, () => undo(owner, 3900, { commit: coverId >> 12 }));
+  const b3 = await runOnD1(rawD1, () => brief(owner, 4000, { scope: 1 }));
+  assert.match(b3.rules[0].text, /main/);
+  await runOnD1(rawD1, () => mode(owner, 4100, { scope: 1, to: "approve" }));
+  const [propClaim] = await runOnD1(rawD1, () =>
+    retain(bot, 4200, {
+      scope: 1,
+      source: { ref: "a16:prop", body: "Deploy branch is canary." },
+      clauses: [
+        {
+          key: "deploy.branch",
+          value: "canary",
+          text: "Deploy branch is canary.",
+          kind: "rule",
+        },
+      ],
+    }),
+  );
+  const { askId } = await runOnD1(rawD1, () =>
+    propose(bot, 4300, {
+      scope: 1,
+      claim: propClaim,
+      over: b3.rules[0].id,
+    }),
+  );
+  const dec = await runOnD1(rawD1, () =>
+    decide(owner, 4400, { ask: askId, action: "approve" }),
+  );
+  assert.equal(dec.state, 1);
+  const b4 = await runOnD1(rawD1, () => brief(owner, 4500, { scope: 1 }));
+  assert.match(b4.rules[0].text, /canary/);
+  assert.equal(b4.rules[0].auto_applied, 0);
+  console.log("A16 packages/cell onD1 probe passed");
   try {
     await db.all("PRAGMA optimize");
     console.log("optimize available");

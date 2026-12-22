@@ -1,0 +1,16 @@
+{
+  "name": "@natsumeaurlia/spiegel-cell",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./schema": "./src/schema.ts",
+    "./bun": "./src/drivers/bun.ts",
+    "./d1": "./src/drivers/d1.ts",
+    "./cell": "./src/drivers/cell.ts",
+    "./vault": "./src/vault.ts",
+    "./backup": "./src/backup.ts",
+    "./migrate": "./src/migrate.ts"
+  }
+}
