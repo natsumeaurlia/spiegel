@@ -345,6 +345,18 @@ const tools = {
     }),
     // Unattended MCP session auto-flushes copy only published fields and wait for review unless auto_approve_agent_writes is enabled.
     async (api, p, a, ctx) => {
+      for (const m of a.messages) {
+        if (m.toolCalls !== undefined)
+          check(
+            JSON.stringify(
+              m.toolCalls.map((tc) => ({
+                id: tc.id,
+                name: tc.name,
+                arguments: tc.arguments,
+              })),
+            ).length <= 20000,
+          );
+      }
       const auto = await ctx.autoApprove();
       const messages = a.messages.map((m) => ({
         id: m.id,

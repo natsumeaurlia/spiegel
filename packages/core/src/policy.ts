@@ -195,6 +195,32 @@ export const columns =
  (SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json,
  (SELECT json_group_array(json_object('type',source_type,'ref',source_ref,'version',source_version,'cited',json(iif(cited,'true','false')))) FROM sp_memory_sources s WHERE s.memory_id=m.id) sources_json,
  EXISTS(SELECT 1 FROM sp_principals p WHERE p.ref IN (m.owner_ref,iif(m.authority='observed',m.proposed_by,NULL)) AND p.state='suspended') owner_suspended`);
+export function hasMemoryInjection(m: {
+  title?: string | null;
+  body?: string | null;
+  canonical_name?: string | null;
+  aliases?: readonly string[] | null;
+  tags?: readonly string[] | null;
+  context_header?: string | null;
+}): boolean {
+  const title = m.title ?? "",
+    body = m.body ?? "",
+    header = m.context_header ?? "";
+  return detectInstructionInjection(
+    [
+      title,
+      body,
+      m.canonical_name ?? "",
+      ...(m.aliases ?? []),
+      ...(m.tags ?? []),
+      header,
+      body,
+      title,
+      header,
+      body,
+    ].join("\n"),
+  );
+}
 export function view(m: Row): MemoryView & { injection_warning: boolean } {
   const {
     id,
@@ -224,6 +250,8 @@ export function view(m: Row): MemoryView & { injection_warning: boolean } {
     created_at,
     updated_at,
   } = m;
+  const aliases = JSON.parse(m.aliases) as string[],
+    tags = JSON.parse(m.tags_json ?? "[]") as string[];
   return {
     id,
     version,
@@ -237,8 +265,8 @@ export function view(m: Row): MemoryView & { injection_warning: boolean } {
     title,
     body,
     canonical_name,
-    aliases: JSON.parse(m.aliases),
-    tags: JSON.parse(m.tags_json ?? "[]"),
+    aliases,
+    tags,
     lang,
     occurred_start,
     occurred_end,
@@ -258,16 +286,13 @@ export function view(m: Row): MemoryView & { injection_warning: boolean } {
     approved_at,
     created_at,
     updated_at,
-    injection_warning: detectInstructionInjection(
-      [
-        title,
-        body,
-        canonical_name,
-        m.aliases,
-        m.tags_json,
-        m.context_header,
-        body,
-      ].join("\n"),
-    ),
+    injection_warning: hasMemoryInjection({
+      title,
+      body,
+      canonical_name,
+      aliases,
+      tags,
+      context_header: m.context_header,
+    }),
   };
 }

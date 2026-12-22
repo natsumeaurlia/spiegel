@@ -199,6 +199,80 @@ test("tool arguments may use any key name, and nothing else may", async () => {
         })
       ).status,
     ).toBe(400);
+    // P2-17: tool arguments get their own 32-level nesting budget on REST.
+    const nest = (depth: number): Record<string, unknown> => {
+      let cur: Record<string, unknown> = { safe: "hello" };
+      for (let i = 0; i < depth; i++) cur = { a: cur };
+      return cur;
+    };
+    expect(
+      (
+        await append(
+          { toolCalls: [{ name: "deep", arguments: nest(32) }] },
+          "s5",
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await append(
+          { toolCalls: [{ name: "deep", arguments: nest(33) }] },
+          "s6",
+        )
+      ).status,
+    ).toBe(400);
+    // P2-15: MCP spiegel_append_session keeps the 20,000-char toolCalls JSON cap; REST accepts and truncates.
+    const longStr = "x".repeat(20_001);
+    const mcpStr = await s.send("/mcp", s.agent, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "spiegel_append_session",
+        arguments: {
+          scope: "space",
+          sessionId: "m-long-str",
+          messages: [
+            {
+              id: "m1",
+              role: "assistant",
+              content: "ok",
+              toolCalls: [{ name: "dump", arguments: longStr }],
+            },
+          ],
+        },
+      },
+    });
+    expect(mcpStr.status).toBe(400);
+    const mcpObj = await s.send("/mcp", s.agent, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "spiegel_append_session",
+        arguments: {
+          scope: "space",
+          sessionId: "m-long-obj",
+          messages: [
+            {
+              id: "m1",
+              role: "assistant",
+              content: "ok",
+              toolCalls: [{ name: "dump", arguments: { data: longStr } }],
+            },
+          ],
+        },
+      },
+    });
+    expect(mcpObj.status).toBe(400);
+    expect(
+      (
+        await append(
+          { toolCalls: [{ name: "dump", arguments: { data: longStr } }] },
+          "s7",
+        )
+      ).status,
+    ).toBe(200);
   } finally {
     s.done();
   }

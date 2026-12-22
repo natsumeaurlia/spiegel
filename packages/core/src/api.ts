@@ -467,6 +467,17 @@ export async function graph(
     scopes: keys(p).map((key) => ({ key, label: key })),
   };
 }
+export function validPrincipalRef(
+  ref: unknown,
+  allowEmpty = false,
+): ref is string {
+  if (typeof ref !== "string" || ref.length > 128) return false;
+  if (!allowEmpty && ref.length === 0) return false;
+  return [...ref].every((ch) => {
+    const c = ch.charCodeAt(0);
+    return c >= 0x20 && !(c >= 0x7f && c <= 0x9f);
+  });
+}
 function admin(d: SpiegelDeps): AdminApi {
   const db = d.db,
     requireAdmin = (p: Principal) => check(can(p, "admin"), "FORBIDDEN"),
@@ -734,19 +745,19 @@ function admin(d: SpiegelDeps): AdminApi {
       const [listed, tokens, unconfirmed, proposed] = await db.batch([
         stmt(
           "principal.list",
-          sql`SELECT id,ref,kind,label,state FROM sp_principals WHERE id>0 ORDER BY id LIMIT 200`,
+          sql`SELECT id,ref,kind,label,state FROM sp_principals WHERE id>0 ORDER BY id LIMIT 1000`,
         ),
         stmt(
           "principal.tokens",
-          sql`SELECT principal_id,label,last_used_day FROM sp_tokens WHERE label<>'dashboard' ORDER BY id DESC LIMIT 400`,
+          sql`SELECT principal_id,label,last_used_day FROM sp_tokens WHERE label<>'dashboard' ORDER BY id DESC LIMIT 2000`,
         ),
         stmt(
           "principal.unconfirmed",
-          sql`SELECT proposed_by ref,count(*) n,max(created_at) last_at FROM sp_memories WHERE authority='observed' AND status='approved' AND proposed_by>'' GROUP BY proposed_by LIMIT 400`,
+          sql`SELECT m.proposed_by ref,count(*) n,max(m.created_at) last_at,p.id principal_id,p.kind principal_kind,p.label principal_label,p.state principal_state FROM sp_memories m LEFT JOIN sp_principals p ON p.ref=m.proposed_by WHERE m.authority='observed' AND m.status='approved' AND m.proposed_by>'' GROUP BY m.proposed_by LIMIT 1000`,
         ),
         stmt(
           "principal.proposed",
-          sql`SELECT proposed_by ref,count(*) n FROM sp_memories WHERE status='proposed' AND proposed_by IS NOT NULL GROUP BY proposed_by LIMIT 400`,
+          sql`SELECT proposed_by ref,count(*) n FROM sp_memories WHERE status='proposed' AND proposed_by IS NOT NULL GROUP BY proposed_by LIMIT 1000`,
         ),
       ]);
       const tokenLabel = new Map<number, string>();
@@ -765,13 +776,27 @@ function admin(d: SpiegelDeps): AdminApi {
         )
           tokenDay.set(t.principal_id, t.last_used_day);
       }
-      const obsMap = new Map<string, { n: number; last_at: number | null }>();
+      const obsMap = new Map<
+        string,
+        {
+          n: number;
+          last_at: number | null;
+          principal_id: number | null;
+          principal_kind: Principal["kind"] | null;
+          principal_label: string | null;
+          principal_state: "active" | "suspended" | null;
+        }
+      >();
       for (const r of unconfirmed.rows as {
         ref: string;
         n: number;
         last_at: number | null;
+        principal_id: number | null;
+        principal_kind: Principal["kind"] | null;
+        principal_label: string | null;
+        principal_state: "active" | "suspended" | null;
       }[])
-        obsMap.set(r.ref, { n: r.n, last_at: r.last_at });
+        obsMap.set(r.ref, r);
       const propMap = new Map<string, number>();
       for (const r of proposed.rows as { ref: string; n: number }[])
         propMap.set(r.ref, r.n);
@@ -797,15 +822,21 @@ function admin(d: SpiegelDeps): AdminApi {
           proposed_count: propMap.get(r.ref) ?? 0,
         });
       }
-      // Include imported or legacy writers that own observed rows even without a sp_principals entry.
+      // Include registered writers beyond principal.list's page with their real DB state, plus unregistered imported writers.
       for (const [ref, obs] of obsMap) {
         if (seen.has(ref)) continue;
+        const pid = obs.principal_id;
         out.push({
           ref,
-          kind: "agent",
-          label: "",
-          state: "active",
-          last_used_day: obs.last_at ? day(obs.last_at) : null,
+          kind: obs.principal_kind ?? "agent",
+          label:
+            obs.principal_label ||
+            (pid !== null ? tokenLabel.get(pid) : "") ||
+            "",
+          state: obs.principal_state ?? "active",
+          last_used_day:
+            (pid !== null ? tokenDay.get(pid) : undefined) ||
+            (obs.last_at ? day(obs.last_at) : null),
           unconfirmed_count: obs.n,
           proposed_count: propMap.get(ref) ?? 0,
         });
@@ -815,11 +846,7 @@ function admin(d: SpiegelDeps): AdminApi {
     async principalState(p, ref, action) {
       requireOwnerAdmin(p);
       check(
-        typeof ref === "string" &&
-          ref.length > 0 &&
-          ref.length <= 128 &&
-          [...ref].every((ch) => ch.charCodeAt(0) >= 0x20) &&
-          (action === "suspend" || action === "resume"),
+        validPrincipalRef(ref) && (action === "suspend" || action === "resume"),
       );
       check(ref !== p.ref && ref !== "owner", "FORBIDDEN");
       const existing = (
@@ -866,7 +893,7 @@ function admin(d: SpiegelDeps): AdminApi {
     async revokeWrites(p, req) {
       requireOwnerAdmin(p);
       const by = req.proposed_by;
-      check(typeof by === "string" && by.length > 0 && by.length <= 128);
+      check(validPrincipalRef(by));
       const status = req.status ?? "approved";
       check(status === "approved" || status === "proposed");
       const targetAuth = status === "proposed" ? "candidate" : "observed";
@@ -878,7 +905,7 @@ function admin(d: SpiegelDeps): AdminApi {
       const untilMs = ms(req.until) ?? 8_640_000_000_000_000;
       check(sinceMs <= untilMs);
       const dryRun = req.dry_run !== false;
-      const [countRes, keptRes] = await db.batch([
+      const reads = [
         stmt(
           "writes.count",
           sql`SELECT count(*) n FROM sp_memories WHERE authority=${targetAuth} AND proposed_by=${by} AND status=${status} AND created_at>=${sinceMs} AND created_at<${untilMs}`,
@@ -887,7 +914,15 @@ function admin(d: SpiegelDeps): AdminApi {
           "writes.kept_confirmed",
           sql`SELECT count(*) n FROM sp_memories WHERE status=${status} AND ${keptCond} AND proposed_by=${by} AND created_at>=${sinceMs} AND created_at<${untilMs}`,
         ),
-      ]);
+      ];
+      if (!dryRun)
+        reads.push(
+          stmt(
+            "writes.targets",
+            sql`SELECT id FROM sp_memories WHERE authority=${targetAuth} AND proposed_by=${by} AND status=${status} AND created_at>=${sinceMs} AND created_at<${untilMs} ORDER BY id LIMIT 200`,
+          ),
+        );
+      const [countRes, keptRes, targetsRes] = await db.batch(reads);
       const matched = (countRes.rows[0] as { n: number }).n;
       const kept_confirmed = (keptRes.rows[0] as { n: number }).n;
       if (dryRun) {
@@ -924,33 +959,41 @@ function admin(d: SpiegelDeps): AdminApi {
           closed_by_these: 0,
         };
       }
+      const targetIds = ((targetsRes?.rows ?? []) as { id: number }[]).map(
+        (r) => r.id,
+      );
+      check(targetIds.length > 0, "CONFLICT");
       const time = now(d);
-      const [revokedRes] = await db.batch([
-        stmt(
-          "writes.revoke",
-          sql`UPDATE sp_memories AS m SET status='revoked',approved_by=NULL,approved_at=NULL,updated_at=${time},vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE m.id IN (SELECT x.id FROM sp_memories x WHERE x.authority=${targetAuth} AND x.proposed_by=${by} AND x.status=${status} AND x.created_at>=${sinceMs} AND x.created_at<${untilMs} ORDER BY x.id LIMIT 200) AND (SELECT count(*) FROM sp_memories c WHERE c.authority=${targetAuth} AND c.proposed_by=${by} AND c.status=${status} AND c.created_at>=${sinceMs} AND c.created_at<${untilMs})=${req.expected} RETURNING id`,
-          "write",
-        ),
-      ]);
-      const revokedIds = (revokedRes.rows as { id: number }[]).map((r) => r.id);
-      check(revokedIds.length > 0, "CONFLICT");
-      const [closedRes] = await db.batch([
+      const exactGuard = sql`(SELECT count(*) FROM sp_memories c WHERE c.authority=${targetAuth} AND c.proposed_by=${by} AND c.status=${status} AND c.created_at>=${sinceMs} AND c.created_at<${untilMs})=${req.expected} AND (SELECT count(*) FROM sp_memories t WHERE t.id IN ${ids(targetIds)} AND t.authority=${targetAuth} AND t.proposed_by=${by} AND t.status=${status} AND t.created_at>=${sinceMs} AND t.created_at<${untilMs})=${targetIds.length}`;
+      const didRevoke = sql`(SELECT count(*) FROM sp_memories m WHERE m.id IN ${ids(targetIds)} AND m.status='revoked' AND m.updated_at=${time})=${targetIds.length}`;
+      const [closedRes, revokedRes] = await db.batch([
         stmt(
           "writes.closed_by_these",
-          sql`SELECT count(*) n FROM sp_memories WHERE superseded_by IS NOT NULL AND lifecycle='superseded' AND superseded_by IN ${ids(revokedIds)}`,
+          sql`SELECT count(*) n FROM sp_memories WHERE superseded_by IS NOT NULL AND lifecycle='superseded' AND superseded_by IN ${ids(targetIds)}`,
+        ),
+        stmt(
+          "writes.revoke",
+          sql`UPDATE sp_memories AS m SET status='revoked',approved_by=NULL,approved_at=NULL,updated_at=${time},vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE m.id IN ${ids(targetIds)} AND ${exactGuard} RETURNING id`,
+          "write",
         ),
         stmt(
           "writes.fact_reset",
-          sql`UPDATE sp_memory_state SET extracted_version=0 WHERE memory_id IN ${ids(revokedIds)}`,
+          sql`UPDATE sp_memory_state SET extracted_version=0 WHERE memory_id IN ${ids(targetIds)} AND ${didRevoke}`,
           "write",
         ),
         stmt(
           "writes.fact_prune",
-          sql`DELETE FROM sp_memories WHERE origin='ai' AND status='proposed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id IN ${ids(revokedIds)})`,
+          sql`DELETE FROM sp_memories WHERE origin='ai' AND status='proposed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id IN ${ids(targetIds)}) AND ${didRevoke}`,
           "write",
         ),
-        audit(p.ref, "writes.revoke", by + ":" + revokedIds.length),
+        stmt(
+          "audit.writes.revoke",
+          sql`INSERT INTO sp_audit_log(actor_ref,action,target) SELECT ${p.ref},'writes.revoke',${by + ":" + targetIds.length} WHERE ${didRevoke}`,
+          "write",
+        ),
       ]);
+      const revokedIds = (revokedRes.rows as { id: number }[]).map((r) => r.id);
+      check(revokedIds.length === targetIds.length, "CONFLICT");
       return {
         dry_run: false,
         matched,
@@ -967,11 +1010,7 @@ function admin(d: SpiegelDeps): AdminApi {
     ): Promise<RetainResult> {
       requireOwnerAdmin(p);
       if (meta?.proposedBy !== undefined && meta?.proposedBy !== null)
-        check(
-          typeof meta.proposedBy === "string" &&
-            meta.proposedBy.length <= 128 &&
-            [...meta.proposedBy].every((ch) => ch.charCodeAt(0) >= 0x20),
-        );
+        check(validPrincipalRef(meta.proposedBy, true));
       if (meta?.authority === "observed")
         return store(d).retain(p, i, {
           forceAuthority: "observed",

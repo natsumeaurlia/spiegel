@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 659 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 679 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,7 +41,7 @@ vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 659
+checked_shapes 679
 A15 sweep_boundaries rows_read bounded passed
 optimize available
 ```
@@ -52,7 +52,7 @@ optimize available
 | ----------------------------- | -----: | ----: | ----: | ------- |
 | admin.backfill                |      1 |    36 |     9 | visible |
 | admin.overview                |      1 |    34 |     7 | review  |
-| admin.settings                |     19 |     5 |    14 | system  |
+| admin.settings                |     20 |     5 |    14 | system  |
 | admin.settings.clear_rev      |      1 |     4 |     1 | write   |
 | admin.state                   |      1 |     2 |     0 | system  |
 | agent.create                  |      1 |     1 |     1 | system  |
@@ -65,6 +65,7 @@ optimize available
 | audit.settings.terms          |      1 |     1 |     3 | write   |
 | audit.settings.update         |      1 |     9 |     2 | write   |
 | audit.setup                   |      1 |     1 |     1 | system  |
+| audit.writes.revoke           |      1 |    13 |     5 | write   |
 | auth.count                    |      1 |     3 |     8 | system  |
 | auth.issue                    |      1 |     5 |     1 | system  |
 | auth.open                     |      1 |     3 |     3 | system  |
@@ -74,19 +75,20 @@ optimize available
 | auth.setup                    |      1 |     2 |     1 | system  |
 | auth.verify                   |      1 |     8 |     2 | system  |
 | blob.done                     |      1 |     2 |     1 | system  |
-| blob.stage                    |      1 |     1 |     3 | system  |
+| blob.stage                    |      2 |    46 |    12 | system  |
 | blob.written                  |      1 |     8 |     3 | system  |
-| brief.epoch                   |      1 |    16 |     2 | system  |
+| brief.epoch                   |      1 |    18 |     2 | system  |
 | brief.kind                    |      8 |    38 |    13 | visible |
 | brief.open                    |      2 |    38 |    10 | visible |
 | brief.recent                  |      2 |    38 |    10 | visible |
 | budget.expire                 |      1 |     2 |     1 | system  |
 | budget.open                   |      1 |     1 |     1 | system  |
-| budget.reserve                |      7 |    61 |    19 | system  |
+| budget.reserve                |     10 |    61 |    19 | system  |
 | context.clear                 |      1 |    11 |     3 | write   |
 | context.store                 |      2 |     5 |     4 | write   |
 | copies.revoke                 |      1 |    21 |     1 | write   |
 | copy.commit                   |      5 |    31 |    10 | system  |
+| copy.guard                    |      5 |    31 |     9 | system  |
 | copy.parents                  |      1 |    31 |     8 | system  |
 | copy.release                  |      3 |     8 |     4 | system  |
 | decisions.audit_memories      |      1 |    36 |     8 | visible |
@@ -94,7 +96,7 @@ optimize available
 | delete.due                    |      1 |     3 |     2 | system  |
 | delete.retry                  |      1 |     3 |     2 | system  |
 | delete.revive                 |      1 |     2 |     0 | system  |
-| delete.stage                  |      1 |     1 |     4 | system  |
+| delete.stage                  |      5 |    46 |    13 | system  |
 | digest.pin                    |      1 |     4 |     3 | write   |
 | digest.sources                |      1 |     6 |     3 | write   |
 | digest.stale                  |      1 |    28 |     4 | system  |
@@ -151,7 +153,7 @@ optimize available
 | media.vector                  |      1 |    21 |     6 | system  |
 | media.verify_r2               |      1 |    37 |    11 | visible |
 | media.verify_thumb            |      1 |    38 |     9 | visible |
-| memory.decide                 |      1 |    36 |    16 | write   |
+| memory.decide                 |      3 |    38 |    20 | write   |
 | memory.edit                   |      1 |    35 |    28 | write   |
 | memory.finish                 |      1 |     4 |     2 | write   |
 | memory.forget                 |      2 |    35 |     8 | write   |
@@ -183,7 +185,7 @@ optimize available
 | principal.resume              |      1 |     7 |     1 | write   |
 | principal.state               |      1 |    21 |     2 | write   |
 | principal.tokens              |      1 |     2 |     0 | system  |
-| principal.unconfirmed         |      1 |     4 |     0 | system  |
+| principal.unconfirmed         |      1 |     6 |     0 | system  |
 | privacy.terms                 |      1 |     2 |     0 | system  |
 | profile.seen                  |      1 |     8 |     1 | system  |
 | proposal.claim                |      1 |    63 |    16 | review  |
@@ -269,14 +271,15 @@ optimize available
 | schema.0012.1                 |      1 |     1 |     0 | system  |
 | schema.0013.0                 |      1 |     1 |     0 | system  |
 | schema.0013.1                 |      1 |     4 |     0 | system  |
+| schema.0013.10                |      1 |     1 |     0 | system  |
 | schema.0013.2                 |      1 |     2 |     0 | system  |
 | schema.0013.3                 |      1 |     5 |     0 | system  |
 | schema.0013.4                 |      1 |     4 |     0 | system  |
 | schema.0013.5                 |      1 |     7 |     0 | system  |
 | schema.0013.6                 |      1 |    14 |     0 | system  |
-| schema.0013.7                 |      1 |     8 |     0 | system  |
-| schema.0013.8                 |      1 |    12 |     0 | system  |
-| schema.0013.9                 |      1 |     1 |     0 | system  |
+| schema.0013.7                 |      1 |    14 |     0 | system  |
+| schema.0013.8                 |      1 |    16 |     0 | system  |
+| schema.0013.9                 |      1 |    21 |     0 | system  |
 | schema.1                      |      1 |     2 |     0 | system  |
 | schema.10                     |      1 |     1 |     0 | system  |
 | schema.11                     |      1 |     1 |     0 | system  |
@@ -454,10 +457,10 @@ optimize available
 | stats.store                   |      5 |    37 |    10 | write   |
 | stats.top                     |      1 |    36 |     8 | visible |
 | supersedes.carry              |      1 |    12 |     6 | write   |
-| supersedes.close              |      3 |    40 |    11 | write   |
+| supersedes.close              |      4 |    44 |    14 | write   |
 | supersedes.decline            |      1 |    58 |    12 | write   |
-| supersedes.link               |      2 |    40 |    19 | write   |
-| supersedes.propose            |      2 |    36 |    11 | write   |
+| supersedes.link               |      2 |    41 |    19 | write   |
+| supersedes.propose            |      2 |    36 |    15 | write   |
 | sweep.cursor                  |      1 |     2 |     0 | system  |
 | sweep.next                    |      1 |     8 |     7 | system  |
 | tag.exact                     |      4 |    57 |     9 | visible |
@@ -482,7 +485,8 @@ optimize available
 | writes.closed_by_these        |      1 |     5 |     1 | system  |
 | writes.closed_preview         |      1 |    16 |     5 | system  |
 | writes.count                  |      1 |     6 |     5 | system  |
-| writes.fact_prune             |      1 |    21 |     1 | write   |
-| writes.fact_reset             |      1 |     3 |     1 | write   |
+| writes.fact_prune             |      1 |    21 |     4 | write   |
+| writes.fact_reset             |      1 |    14 |     4 | write   |
 | writes.kept_confirmed         |      2 |     6 |     4 | system  |
-| writes.revoke                 |      1 |    21 |    12 | write   |
+| writes.revoke                 |      1 |    21 |    15 | write   |
+| writes.targets                |      1 |     6 |     5 | system  |

@@ -39,6 +39,7 @@ import {
   scrub,
   internal,
   can,
+  hasMemoryInjection,
   type Row,
 } from "./policy";
 import { tagParts, trigrams, fuzzyWord, tagPlan } from "./tags";
@@ -172,11 +173,14 @@ function prepare(
     lang = language(text);
   // A reader sees the header right above the text, so an instruction split across both is still one instruction.
   const header = ("contextHeader" in i && i.contextHeader) || "";
-  const injection = detectInstructionInjection(
-    [text, name, ...aliases, ...tags, header, body, title, header, body].join(
-      "\n",
-    ),
-  );
+  const injection = hasMemoryInjection({
+    title,
+    body,
+    canonical_name: name,
+    aliases,
+    tags,
+    context_header: header,
+  });
   const stamp = ms(i.mentionedAt);
   // A timestamp past tomorrow would win every later comparison of what is newer.
   check(stamp === null || stamp <= now(d) + 86400000);
@@ -284,6 +288,7 @@ export function indexStatements(
   const tokenCount = identTokensList.length + body.length;
   const items = new Map<string, unknown>();
   function add(tag: string, role = "value", origin = "system") {
+    if (hasRedactionLabel(tag)) return;
     if (!normTag(tag.slice(tag.indexOf(":") + 1))) return;
     const { key, norm, display } = tagParts(tag),
       id = key + ":" + norm;
@@ -382,10 +387,14 @@ export function indexStatements(
     );
   return result;
 }
-export const closeSuperseded = (where: SqlFragment, time: number) =>
+export const closeSuperseded = (
+  where: SqlFragment,
+  time: number,
+  edgeGuard: SqlFragment = raw("1"),
+) =>
   put(
     "supersedes.close",
-    sql`UPDATE sp_memories AS b SET lifecycle='superseded',valid_until=max(coalesce(b.valid_from,0)+1,coalesce(m.valid_from,m.occurred_start,m.mentioned_at,${time})),superseded_by=m.id,updated_at=${time},scope_generation=b.scope_generation+1 FROM sp_memories m JOIN sp_edges e ON e.src_id=m.id WHERE ${where} AND e.relation='supersedes' AND e.state='accepted' AND b.id=e.dst_id AND b.lifecycle<>'superseded' AND m.scope_key=b.scope_key`,
+    sql`UPDATE sp_memories AS b SET lifecycle='superseded',valid_until=max(coalesce(b.valid_from,0)+1,coalesce(m.valid_from,m.occurred_start,m.mentioned_at,${time})),superseded_by=m.id,updated_at=${time},scope_generation=b.scope_generation+1 FROM sp_memories m JOIN sp_edges e ON e.src_id=m.id WHERE ${where} AND e.relation='supersedes' AND e.state='accepted' AND (e.src_version IS NULL OR e.src_version=m.version) AND (e.dst_version IS NULL OR e.dst_version=b.version) AND (${edgeGuard}) AND b.id=e.dst_id AND b.status='approved' AND b.lifecycle<>'superseded' AND m.scope_key=b.scope_key RETURNING id`,
   );
 /** A writer who may not manage the old memory requests replacement; a person decides alongside that new row. */
 function proposeSuccessor(
@@ -404,9 +413,13 @@ function proposeSuccessor(
   return [
     put(
       "supersedes.propose",
-      sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,relation,origin,state,src_version,dst_version) SELECT m.id,b.id,'supersedes','agent',iif(${own},'accepted','proposed'),m.version,b.version FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND b.id IN ${ids(previous)} AND b.lifecycle<>'superseded' AND ${visible(d, p, "b")} RETURNING dst_id,state`,
+      sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,relation,origin,state,src_version,dst_version,decided_by,decided_at) SELECT m.id,b.id,'supersedes','agent',iif(${own},'accepted','proposed'),m.version,b.version,iif(${own},${author},NULL),iif(${own},${time},NULL) FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND b.id IN ${ids(previous)} AND b.status='approved' AND b.lifecycle<>'superseded' AND ${visible(d, p, "b")} RETURNING dst_id,state`,
     ),
-    closeSuperseded(where, time),
+    closeSuperseded(
+      where,
+      time,
+      sql`e.dst_id IN ${ids(previous)} AND e.decided_at=${time}`,
+    ),
   ];
 }
 function successor(
@@ -422,9 +435,13 @@ function successor(
     // Only memories the writer may manage can be closed; other IDs are ignored.
     put(
       "supersedes.link",
-      sql`INSERT INTO sp_edges(src_id,dst_id,relation,src_version,dst_version,decided_by,decided_at) SELECT m.id,b.id,'supersedes',m.version,b.version,${p.ref},${time} FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND m.status='approved' AND b.status='approved' AND b.id IN ${ids(previous)} AND ${visible(d, p, "b", "manage")} ON CONFLICT(src_id,dst_id,relation) DO UPDATE SET state='accepted',src_version=excluded.src_version,dst_version=excluded.dst_version,decided_by=excluded.decided_by,decided_at=excluded.decided_at RETURNING dst_id,state`,
+      sql`INSERT INTO sp_edges(src_id,dst_id,relation,src_version,dst_version,decided_by,decided_at) SELECT m.id,b.id,'supersedes',m.version,b.version,${p.ref},${time} FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND m.status='approved' AND b.status='approved' AND b.lifecycle<>'superseded' AND b.id IN ${ids(previous)} AND ${visible(d, p, "b", "manage")} ON CONFLICT(src_id,dst_id,relation) DO UPDATE SET state='accepted',src_version=excluded.src_version,dst_version=excluded.dst_version,decided_by=excluded.decided_by,decided_at=excluded.decided_at RETURNING dst_id,state`,
     ),
-    closeSuperseded(where, time),
+    closeSuperseded(
+      where,
+      time,
+      sql`e.dst_id IN ${ids(previous)} AND e.decided_by=${p.ref} AND e.decided_at=${time}`,
+    ),
   ];
 }
 /** Kinds that may take effect without a person: they describe what occurred and direct nobody. */
@@ -535,19 +552,51 @@ export function store(d: SpiegelDeps) {
     const time = now(d),
       terms = await safeTerms(d.privacy);
     const isDerived = !!(derived?.origin && derived?.members);
+    const source = i.source;
+    const rawHeader =
+      i.contextHeader ||
+      (typeof i.body === "string"
+        ? extractContextHeader(i.body, i.title, source?.ref, ms(i.mentionedAt))
+        : null) ||
+      "";
     const prepared = prepare(
       d,
       terms,
-      i,
+      { ...i, contextHeader: rawHeader || undefined },
       derived?.origin === "digest" || derived?.origin === "dream",
       p.kind !== "agent" && !!i.source && i.source.type !== "session",
     );
-    const { fields: f, tags, injection } = prepared;
+    const { fields: f, tags } = prepared;
     let state = prepared.state;
     if (derived?.forceHeld) {
       state = "held";
       f.privacy_state = "held";
     }
+    const header =
+      state === "held"
+        ? null
+        : headerOf(
+            d,
+            terms,
+            i.contextHeader ||
+              extractContextHeader(
+                f.body,
+                f.title,
+                source?.ref,
+                f.mentioned_at,
+              ),
+          );
+    const injection =
+      prepared.injection ||
+      (!!header &&
+        hasMemoryInjection({
+          title: f.title,
+          body: f.body,
+          canonical_name: f.canonical_name,
+          aliases: JSON.parse(f.aliases),
+          tags,
+          context_header: header,
+        }));
     let status: MemoryStatus =
       injection ||
       (state === "held" && (!i.confirmPrivacy || !terms)) ||
@@ -600,29 +649,14 @@ export function store(d: SpiegelDeps) {
               ],
         ),
       ));
-    const source = i.source,
-      isInternal =
+    const isInternal =
         derived?.forceInternal !== undefined
           ? derived.forceInternal
           : internal(key),
       owner =
         derived?.forceOwnerRef !== undefined
           ? derived.forceOwnerRef
-          : (decision.ownerRef ?? null),
-      header =
-        state === "held"
-          ? null
-          : headerOf(
-              d,
-              terms,
-              i.contextHeader ||
-                extractContextHeader(
-                  f.body,
-                  f.title,
-                  source?.ref,
-                  f.mentioned_at,
-                ),
-            );
+          : (decision.ownerRef ?? null);
     const origin =
       derived?.origin ??
       (p.kind === "agent" ? "agent" : source ? "source" : "user");
@@ -741,21 +775,26 @@ export function store(d: SpiegelDeps) {
     check(memories.length, "FORBIDDEN");
     if (derived?.onAfterResults)
       derived.onAfterResults(results.slice(receiptIdx + 1));
-    const successors = ss[closing]?.name?.startsWith("supersedes.")
+    const hasClose = ss[closing + 1]?.name === "supersedes.close";
+    const applied = hasClose
+      ? (results[closing + 1].rows as { id: number }[]).map((x) => x.id)
+      : [];
+    const pending =
+      ss[closing]?.name === "supersedes.propose"
         ? (results[closing].rows as { dst_id: number; state: string }[])
-        : [],
-      closed = (st: string) =>
-        successors.filter((x) => x.state === st).map((x) => x.dst_id);
+            .filter((x) => x.state === "proposed")
+            .map((x) => x.dst_id)
+        : [];
     return {
       memories,
       created,
       unchanged: 1 - created,
-      superseded: closed("accepted").length,
+      superseded: applied.length,
       ...(i.supersedes?.length
         ? {
             supersedes: {
-              applied: closed("accepted"),
-              pending: closed("proposed"),
+              applied,
+              pending,
             },
           }
         : {}),
@@ -779,6 +818,20 @@ export function store(d: SpiegelDeps) {
         sql`SELECT source_ref FROM sp_memory_sources WHERE memory_id=${id} LIMIT 200`,
       ),
     );
+    const nextTitle = patch.title ?? o.title,
+      nextBody = patch.body ?? o.body,
+      nextMentioned =
+        patch.mentionedAt === undefined ? old.mentioned_at : patch.mentionedAt;
+    // A chunk's header came from its whole document, which the chunk alone cannot rebuild.
+    const rawHeader =
+      old.source_seq != null && old.context_header
+        ? old.context_header
+        : extractContextHeader(
+            nextBody,
+            nextTitle,
+            old.source_ref,
+            ms(nextMentioned),
+          );
     const {
       fields: f,
       tags,
@@ -787,8 +840,9 @@ export function store(d: SpiegelDeps) {
     } = prepare(d, t, {
       stored: refs.map((r) => r.source_ref),
       ...patch,
-      title: patch.title ?? o.title,
-      body: patch.body ?? o.body,
+      contextHeader: rawHeader ?? undefined,
+      title: nextTitle,
+      body: nextBody,
       kind: patch.kind ?? o.kind,
       canonicalName:
         patch.canonicalName === undefined
@@ -805,33 +859,27 @@ export function store(d: SpiegelDeps) {
         end: old.occurred_end,
         ...patch.occurred,
       },
-      mentionedAt:
-        patch.mentionedAt === undefined ? old.mentioned_at : patch.mentionedAt,
+      mentionedAt: nextMentioned,
     });
+    const header = state === "held" ? null : headerOf(d, t, rawHeader);
+    const hasInj =
+      injection ||
+      (!!header &&
+        hasMemoryInjection({
+          title: f.title,
+          body: f.body,
+          canonical_name: f.canonical_name,
+          aliases: JSON.parse(f.aliases),
+          tags,
+          context_header: header,
+        }));
     const content = await hash(JSON.stringify([f, tags])),
       time = now(d),
       status =
-        (injection && old.injection_approved_hash !== content) ||
-        state === "held"
+        (hasInj && old.injection_approved_hash !== content) || state === "held"
           ? "proposed"
           : old.status;
     const where = sql`m.id=${id} AND m.version=${old.version + 1} AND m.content_hash=${content}`;
-    // A chunk's header came from its whole document, which the chunk alone cannot rebuild.
-    const header =
-      state === "held"
-        ? null
-        : headerOf(
-            d,
-            t,
-            old.source_seq != null && old.context_header
-              ? old.context_header
-              : extractContextHeader(
-                  f.body,
-                  f.title,
-                  old.source_ref,
-                  f.mentioned_at,
-                ),
-          );
     const guard = and(
       sql`m.id=${id} AND m.version=${old.version}`,
       visible(d, p, "m", "manage"),
@@ -894,6 +942,33 @@ export function store(d: SpiegelDeps) {
         "INJECTION_REVIEW",
       );
     }
+    let supersedeGuard = raw("");
+    if (status === "approved" && opts.supersedes?.length) {
+      check(
+        opts.supersedes.length <= 64 &&
+          opts.supersedes.every(Number.isSafeInteger),
+      );
+      const verPairs: [number, number][] = [];
+      if (opts.supersedesVersions !== undefined) {
+        check(
+          !!opts.supersedesVersions &&
+            typeof opts.supersedesVersions === "object" &&
+            !Array.isArray(opts.supersedesVersions),
+        );
+        for (const dstId of opts.supersedes) {
+          const vNum = opts.supersedesVersions[String(dstId)];
+          if (vNum !== undefined) {
+            check(Number.isSafeInteger(vNum) && vNum > 0);
+            verPairs.push([dstId, vNum]);
+          }
+        }
+      }
+      const edgeDrift = sql` AND NOT EXISTS(SELECT 1 FROM sp_edges pe CROSS JOIN sp_memories b ON b.id=pe.dst_id WHERE pe.src_id=${id} AND pe.relation='supersedes' AND pe.state='proposed' AND pe.dst_id IN ${ids(opts.supersedes)} AND pe.dst_version IS NOT NULL AND (pe.dst_version<>b.version OR b.lifecycle='superseded'))`;
+      const verCheck = verPairs.length
+        ? sql` AND (SELECT count(*) FROM json_each(${JSON.stringify(verPairs)}) j CROSS JOIN sp_memories b ON b.id=CAST(j.value->>0 AS INTEGER) WHERE b.version=CAST(j.value->>1 AS INTEGER) AND b.status='approved' AND b.lifecycle<>'superseded')=${verPairs.length}`
+        : raw("");
+      supersedeGuard = sql`${edgeDrift}${verCheck}`;
+    }
     const where = and(
       sql`m.id=${id} AND m.version=${m.version}`,
       visible(d, p, "m", "manage"),
@@ -901,7 +976,7 @@ export function store(d: SpiegelDeps) {
     const ss = [
       put(
         "memory.decide",
-        sql`UPDATE sp_memories AS m SET status=${status},approved_by=${status === "approved" ? p.ref : null},approved_at=${status === "approved" ? time : null},authority=${status === "approved" ? "stated" : m.authority},injection_approved_hash=${opts.confirmInjection ? m.content_hash : m.injection_approved_hash},updated_at=${time},${reset} WHERE ${where} AND m.status=${m.status} RETURNING id`,
+        sql`UPDATE sp_memories AS m SET status=${status},approved_by=${status === "approved" ? p.ref : null},approved_at=${status === "approved" ? time : null},authority=${status === "approved" ? "stated" : m.authority},injection_approved_hash=${opts.confirmInjection ? m.content_hash : m.injection_approved_hash},updated_at=${time},${reset} WHERE ${where} AND m.status=${m.status}${supersedeGuard} RETURNING id`,
       ),
     ];
     if (status === "approved")

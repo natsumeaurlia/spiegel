@@ -1132,10 +1132,16 @@ function Item({
       if (r.type === "memory") {
         // Each warning is confirmed on its own; approval sends only the ticked boxes.
         const ok = (k: string) => action === "approve" && !!ticked[k];
-        const supersedes =
+        const chosenItems =
           action === "approve" && r.supersedes?.length
-            ? r.supersedes.filter((s) => chosen[s.id]).map((s) => s.id)
+            ? r.supersedes.filter((s) => chosen[s.id])
             : undefined;
+        const supersedes = chosenItems?.map((s) => s.id);
+        const supersedesVersions = chosenItems?.length
+          ? Object.fromEntries(
+              chosenItems.map((s) => [String(s.id), s.version]),
+            )
+          : undefined;
         await api(
           "memories/" + r.memory.id,
           {
@@ -1144,6 +1150,7 @@ function Item({
             confirmInjection: ok("injection"),
             confirmPrivacy: ok("privacy_hold"),
             ...(supersedes !== undefined ? { supersedes } : {}),
+            ...(supersedesVersions !== undefined ? { supersedesVersions } : {}),
           },
           "PATCH",
         );

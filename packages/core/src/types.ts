@@ -530,6 +530,8 @@ export interface DecideOptions {
   confirmInjection?: boolean;
   /** Earlier records this approval closes. Requests an agent attached stay open unless they are named here. */
   supersedes?: number[];
+  /** Optional map of target memory ID (string) to the version shown at review time. */
+  supersedesVersions?: Record<string, number>;
 }
 
 export interface BriefRequest {

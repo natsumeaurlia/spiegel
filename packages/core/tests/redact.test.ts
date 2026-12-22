@@ -376,3 +376,27 @@ test("technical and common kanji compounds ending in 様 stay clean while names 
     });
   }
 });
+
+test("Astra P1-03: short Basic/Cookie and lowercase bearer headers are redacted without breaking prose", () => {
+  for (const [input, secret] of [
+    ["Authorization: Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"],
+    ["Cookie: id=abc", "id=abc"],
+    ["authorization: bearer purplerosecanary", "purplerosecanary"],
+    ["Proxy-Authorization: Token short99", "short99"],
+    ["Set-Cookie: a=1", "a=1"],
+  ]) {
+    const r = redactText(input);
+    expect(r.text).not.toContain(secret);
+    expect(r.text).toContain("[秘密値]");
+    expect(r.state).toBe("redacted");
+  }
+  for (const cleanText of [
+    "Basic setup guide for deployment",
+    "The bearer of news arrived early",
+  ]) {
+    expect(redactText(cleanText)).toMatchObject({
+      text: cleanText,
+      state: "clean",
+    });
+  }
+});

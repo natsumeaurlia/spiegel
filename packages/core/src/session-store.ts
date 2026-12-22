@@ -340,7 +340,12 @@ export function splitSessionScan(
 
 /** Values keyed by these names are credentials regardless of shape. */
 const SECRET_KEY =
-  /pass(?:word|wd|phrase|code)?$|^pwd$|secret|token$|api[_-]?key|private[_-]?key|credential|authorization|cookie|パスワード|暗証番号/i;
+  /pass(?:word|wd|phrase|code)?$|^pwd$|secret|token$|api[_-]?key|access[_-]?key|private[_-]?key|credential|authorization|(?:set[_-]?)?cookie|パスワード|暗証番号/i;
+const hasControl = (s: string) =>
+  [...s].some((ch) => {
+    const c = ch.charCodeAt(0);
+    return c < 0x20 || (c >= 0x7f && c <= 0x9f);
+  });
 const SESSION_MAX_RAW = 200_000;
 const SESSION_MAX_STORED = 20_000;
 const OMITTED = "\n[… 途中を省略 …]\n";
@@ -507,7 +512,10 @@ function messageOf(m: SessionMessageInput) {
   const name = (v: unknown, optional = true) =>
     check(
       (optional && v === undefined) ||
-        (typeof v === "string" && v.length > 0 && v.length <= 128),
+        (typeof v === "string" &&
+          v.length > 0 &&
+          v.length <= 128 &&
+          !hasControl(v)),
     );
   check(!!m && typeof m === "object" && ROLES.includes(m.role));
   name(m.id, false);
@@ -1594,9 +1602,49 @@ export function sessions(d: SpiegelDeps): SessionsApi {
     const scrubLong = (s: string) => {
       if (s.length <= SESSION_MAX_STORED)
         return { ...scrubbed(s), truncated: false };
-      // Scrub head and tail windows separately before trimming, so secrets spanning the cut are masked first.
-      const h = scrubbed(s.slice(0, clipEnd(s, 18_000)));
-      const t = scrubbed(s.slice(clipStart(s, s.length - 18_000)));
+      // Scrub head and tail windows separately at safe boundaries so secrets split by the cut never leak.
+      const hEnd = clipEnd(s, 18_000);
+      let hRaw: string;
+      if (hEnd < s.length && s[hEnd] !== "\n") {
+        const lastNl = s.lastIndexOf("\n", hEnd - 1);
+        if (lastNl > 0) hRaw = s.slice(0, lastNl);
+        else {
+          const lastWs = s.slice(0, hEnd).search(/\s[^\s]*$/);
+          hRaw = lastWs > 0 ? s.slice(0, lastWs) : s.slice(0, hEnd);
+        }
+      } else hRaw = s.slice(0, hEnd);
+      const tStart = clipStart(s, s.length - 18_000);
+      let tailFrom = -1;
+      if (tStart > 0 && s[tStart - 1] !== "\n") {
+        const firstNl = s.indexOf("\n", tStart);
+        if (firstNl >= 0 && firstNl + 1 < s.length) tailFrom = firstNl + 1;
+      } else tailFrom = tStart;
+      let tRaw = tailFrom >= 0 ? s.slice(tailFrom) : "";
+      if (tRaw && tailFrom > 0) {
+        const prevNl = s.lastIndexOf("\n", Math.max(0, tailFrom - 2));
+        const prevLine = s.slice(
+          Math.max(prevNl + 1, tailFrom - 256),
+          tailFrom - 1,
+        );
+        if (
+          /(?:[:=：]|(?:\b(?:Bearer|Basic))|(?:パスワード|パスコード|暗証番号|合言葉)\s*(?:は|が))\s*$/i.test(
+            prevLine,
+          )
+        ) {
+          const nextNl = tRaw.indexOf("\n");
+          tRaw = nextNl >= 0 ? tRaw.slice(nextNl + 1) : "";
+        }
+      }
+      if (tRaw) {
+        const endKey = /-----END [A-Z ]*PRIVATE KEY-----/.exec(tRaw);
+        const beginKey = /-----BEGIN [A-Z ]*PRIVATE KEY-----/.exec(tRaw);
+        if (endKey && (!beginKey || beginKey.index > endKey.index)) {
+          const afterEnd = tRaw.indexOf("\n", endKey.index + endKey[0].length);
+          tRaw = afterEnd >= 0 ? tRaw.slice(afterEnd + 1) : "";
+        }
+      }
+      const h = hRaw ? scrubbed(hRaw) : { text: "", state: "clean" as const };
+      const t = tRaw ? scrubbed(tRaw) : { text: "", state: "clean" as const };
       if (h.state === "held" || t.state === "held")
         return { text: "", state: "held" as const, truncated: true };
       return {
@@ -1612,19 +1660,29 @@ export function sessions(d: SpiegelDeps): SessionsApi {
     const scrubCalls = (json: string) => {
       let state: "clean" | "redacted" = "clean";
       let truncated = false;
+      let nodes = 0;
+      const MAX_NODES = 4096;
       const drop = (label: string) => {
         state = "redacted";
         return label;
       };
       const walk = (v: unknown, key: string, depth: number): unknown => {
-        if (depth > 32) return drop("[確認待ち]");
+        if (depth > 32 || ++nodes > MAX_NODES) return drop("[確認待ち]");
+        if (
+          key &&
+          SECRET_KEY.test(key) &&
+          v !== null &&
+          v !== undefined &&
+          (typeof v !== "string" || v.trim().length > 0)
+        )
+          return drop("[秘密値]");
         if (typeof v === "string" || typeof v === "number") {
           const text = String(v);
-          if (SECRET_KEY.test(key) && text.trim()) return drop("[秘密値]");
-          if (typeof v === "string" && depth < 6 && /^\s*[[{]/.test(v))
+          if (typeof v === "string" && /^\s*[[{]/.test(v))
             try {
               return JSON.stringify(walk(JSON.parse(v), key, depth + 1));
-            } catch {
+            } catch (err) {
+              if (err instanceof RangeError) return drop("[確認待ち]");
               /* Not JSON after all: cleaned as text below. */
             }
           const r =
@@ -1648,7 +1706,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
           );
         return v;
       };
-      const calls = (JSON.parse(json) as SessionToolCall[]).map((c) => ({
+      let calls = (JSON.parse(json) as SessionToolCall[]).map((c) => ({
         ...c,
         name: walk(c.name, "", 0),
         arguments: walk(c.arguments, "", 0),
@@ -1694,6 +1752,15 @@ export function sessions(d: SpiegelDeps): SessionsApi {
           for (const c of calls)
             if (c.arguments !== undefined)
               c.arguments = { truncated: true, text: "" };
+          serialized = JSON.stringify(calls);
+        }
+        if (serialized.length > SESSION_MAX_STORED) {
+          calls = [
+            {
+              name: "truncated",
+              arguments: { truncated: true, omittedCalls: calls.length },
+            },
+          ];
           serialized = JSON.stringify(calls);
         }
       }

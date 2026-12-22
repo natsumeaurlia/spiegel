@@ -310,4 +310,23 @@ test("HTTP POST /api/import validates every row mentionedAt before saving row ze
   expect(a.raw.query("SELECT count(*) n FROM sp_memories").get()).toEqual({
     n: 0,
   });
+  // P2-11: DEL and C0/C1 control bytes in proposedBy reject before saving row 0.
+  for (const bad of ["agent:\u0001x", "agent:\u007fx", "agent:\u0085x"]) {
+    const res = await a.req("/api/import", ownerA, "POST", [
+      { scope: "space", body: "Valid first row" },
+      {
+        scope: "space",
+        body: "Bad writer row",
+        authority: "observed",
+        proposedBy: bad,
+      },
+    ]);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({
+      error: { code: "INVALID_INPUT", row: 1 },
+    });
+    expect(a.raw.query("SELECT count(*) n FROM sp_memories").get()).toEqual({
+      n: 0,
+    });
+  }
 });

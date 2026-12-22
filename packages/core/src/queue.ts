@@ -11,7 +11,13 @@ import type {
 import { sql, stmt, raw, read, write, day, bounded, check } from "./driver";
 import { columns, type Row, safeTerms, scrub } from "./policy";
 import { now, indexStatements } from "./store";
-import { settings, reserve, timed, defaults } from "./settings";
+import {
+  settings,
+  reserve,
+  reserveStatements,
+  timed,
+  defaults,
+} from "./settings";
 import { extractLabels } from "./text";
 import { settleAccepting, nightly } from "./dreaming";
 import {
@@ -87,40 +93,71 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
   const id = `sp-m${m.id}-v${m.version}-g${m.scope_generation}`,
     part = d.scope.partitionOf(m.scope_key);
   const body = [target.title, target.body].filter(Boolean).join("\n");
+  const copyLive = (kind: Target, checkTime: number) => {
+    const aiGuard =
+      m.origin === "ai"
+        ? sql` AND ${validAiParents(m.id, checkTime)}`
+        : raw("");
+    return sql`id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} AND status='approved' AND privacy_state IN ('clean','redacted') AND (expires_at IS NULL OR expires_at>${checkTime}) AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref IN (sp_memories.owner_ref,iif(sp_memories.authority='observed',sp_memories.proposed_by,NULL)) AND state='suspended') AND EXISTS(SELECT 1 FROM sp_settings WHERE enabled=1 AND consent_generation=${s.consent_generation} AND consent_at IS NOT NULL AND ${raw(kind + "_enabled")}=1)${aiGuard}`;
+  };
   async function send(
     kind: Target,
     field: "vector_id" | "blob_key" | "external_memory_id",
     ref: string,
     operation: () => Promise<void>,
+    reserveTokens?: number,
   ) {
     if (m[field] === ref) return;
+    if (reserveTokens !== undefined) {
+      const preTime = now(d);
+      const live = copyLive(kind, preTime);
+      const res = await d.db.batch([
+        stmt(
+          "copy.guard",
+          sql`SELECT 1 ok FROM sp_memories WHERE ${live} LIMIT 1`,
+        ),
+        ...reserveStatements(
+          s,
+          preTime,
+          false,
+          reserveTokens,
+          1,
+          sql`EXISTS(SELECT 1 FROM sp_memories WHERE ${live})`,
+        ),
+      ]);
+      if (!res[0].rows.length) return;
+      check(res[2].changes === 1, "BUDGET");
+    }
     const intent = sql`target=${kind} AND ref=${ref}`;
+    const stageTime = now(d);
+    const live = copyLive(kind, stageTime);
     const staging = [
       stmt(
+        "copy.guard",
+        sql`SELECT 1 ok FROM sp_memories WHERE ${live} LIMIT 1`,
+      ),
+      stmt(
         "delete.stage",
-        sql`INSERT OR IGNORE INTO sp_external_deletes(target,ref,part,run_after) VALUES(${kind},${ref},${part},${now(d) + 300000})`,
+        sql`INSERT OR IGNORE INTO sp_external_deletes(target,ref,part,run_after) SELECT ${kind},${ref},${part},${stageTime + 300000} WHERE EXISTS(SELECT 1 FROM sp_memories WHERE ${live})`,
       ),
     ];
     if (kind === "blob")
       staging.push(
         stmt(
           "blob.stage",
-          sql`INSERT OR IGNORE INTO sp_blob_intents(blob_key,memory_id,memory_version) VALUES(${ref},${m.id},${m.version})`,
+          sql`INSERT OR IGNORE INTO sp_blob_intents(blob_key,memory_id,memory_version) SELECT ${ref},${m.id},${m.version} WHERE EXISTS(SELECT 1 FROM sp_memories WHERE ${live})`,
         ),
       );
-    await d.db.batch(staging);
+    const staged = await d.db.batch(staging);
+    if (!staged[0].rows.length) return;
     try {
       await operation();
       const col = raw(field);
       const commitTime = now(d);
-      const aiGuard =
-        m.origin === "ai"
-          ? sql` AND ${validAiParents(m.id, commitTime)}`
-          : raw("");
       const res = await d.db.batch([
         stmt(
           "copy.commit",
-          sql`UPDATE sp_memories SET ${col}=${ref},sync_state='synced' WHERE id=${m.id} AND version=${m.version} AND scope_generation=${m.scope_generation} AND status='approved' AND privacy_state IN ('clean','redacted') AND (expires_at IS NULL OR expires_at>${commitTime}) AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=sp_memories.owner_ref AND state='suspended') AND EXISTS(SELECT 1 FROM sp_settings WHERE enabled=1 AND consent_generation=${s.consent_generation} AND consent_at IS NOT NULL AND ${raw(kind + "_enabled")}=1)${aiGuard}`,
+          sql`UPDATE sp_memories SET ${col}=${ref},sync_state='synced' WHERE ${copyLive(kind, commitTime)}`,
         ),
         stmt(
           "copy.release",
@@ -184,26 +221,34 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
   ) {
     let sent: Float32Array | undefined;
     if (m.vector_id !== id) {
-      check(await reserve(d.db, s, now(d), false, body.length), "BUDGET");
-      await send("vector", "vector_id", id, async () => {
-        const h = m.context_header
-          ? scrub(d.privacy, await safeTerms(d.privacy), m.context_header)
-          : null;
-        const [values] = await timed(
-          d.embedder!.embed(
-            [
-              h && h.state !== "held" && h.text.trim()
-                ? h.text.trim() + "\n" + target.body
-                : target.body,
-            ],
-            "document",
-            { titles: [target.title] },
-          ),
-          8000,
-        );
-        await timed(d.vectors!.upsert([{ id, values, partition: part }]), 6000);
-        sent = values;
-      });
+      await send(
+        "vector",
+        "vector_id",
+        id,
+        async () => {
+          const h = m.context_header
+            ? scrub(d.privacy, await safeTerms(d.privacy), m.context_header)
+            : null;
+          const [values] = await timed(
+            d.embedder!.embed(
+              [
+                h && h.state !== "held" && h.text.trim()
+                  ? h.text.trim() + "\n" + target.body
+                  : target.body,
+              ],
+              "document",
+              { titles: [target.title] },
+            ),
+            8000,
+          );
+          await timed(
+            d.vectors!.upsert([{ id, values, partition: part }]),
+            6000,
+          );
+          sent = values;
+        },
+        body.length,
+      );
     }
     if (sent && s.config.knn?.enabled !== false)
       await link(d, m, id, part, sent, s).catch(() => {});
@@ -217,10 +262,15 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
       );
   }
   if (d.agentMemory && s.agent_memory_enabled && m.external_memory_id !== id) {
-    check(await reserve(d.db, s, now(d), false, body.length), "BUDGET");
-    await send("agent_memory", "external_memory_id", id, async () => {
-      await timed(d.agentMemory!.put(id, body, part), 8000);
-    });
+    await send(
+      "agent_memory",
+      "external_memory_id",
+      id,
+      async () => {
+        await timed(d.agentMemory!.put(id, body, part), 8000);
+      },
+      body.length,
+    );
   }
 }
 /**

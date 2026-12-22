@@ -17,6 +17,7 @@ import {
   ms,
   settings,
   store,
+  validPrincipalRef,
   type PrincipalClaim,
   type SpiegelRpcStub,
   type RetainInput,
@@ -163,12 +164,13 @@ function valid(
   toolArguments: ReadonlySet<unknown> = new Set(),
   inside = false,
 ) {
+  if (!value || typeof value !== "object") return;
   check(depth <= (inside ? 32 : 12));
-  if (value && typeof value === "object")
-    for (const [k, v] of Object.entries(value)) {
-      check(inside || !RESERVED.includes(k));
-      valid(v, depth + 1, toolArguments, inside || toolArguments.has(v));
-    }
+  for (const [k, v] of Object.entries(value)) {
+    check(inside || !RESERVED.includes(k));
+    const entering = !inside && toolArguments.has(v);
+    valid(v, entering ? 0 : depth + 1, toolArguments, inside || entering);
+  }
 }
 /** Argument objects on tool calls inside a session append, over REST or MCP. */
 function argumentsOf(body: any): ReadonlySet<unknown> {
@@ -817,6 +819,22 @@ app.post("/api/import", async (c) => {
   const list = rows.parse(c.var.body);
   const maxMentioned = Date.now() + 86400000;
   for (const [idx, row] of list.entries()) {
+    if (
+      row.proposedBy !== undefined &&
+      row.proposedBy !== null &&
+      !validPrincipalRef(row.proposedBy, true)
+    )
+      return c.json(
+        {
+          error: {
+            code: "INVALID_INPUT",
+            message: "proposedBy is invalid",
+            row: idx,
+          },
+        },
+        400,
+        { "Cache-Control": "no-store" },
+      );
     if (row.mentionedAt === undefined || row.mentionedAt === null) continue;
     let stamp: number | null;
     try {

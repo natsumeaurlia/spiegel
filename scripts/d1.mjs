@@ -303,9 +303,9 @@ try {
         /^SCAN (?:exp|sess|bounds|g)\b/.test(detail)
       )
         return true;
-      // One-time migration 0013 backfills of pre-containment agent, session and derived AI rows.
+      // One-time migration 0013 backfills of pre-containment agent, session, derived AI and pre-suspended rows.
       if (
-        /^schema\.0013\.[678]$/.test(name) &&
+        /^schema\.0013\.[6789]$/.test(name) &&
         /^SCAN sp_memories\b/.test(detail)
       )
         return true;
