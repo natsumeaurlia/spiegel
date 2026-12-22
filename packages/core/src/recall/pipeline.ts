@@ -434,7 +434,11 @@ export async function recall(
     if (!req.include?.historical)
       lifecycleAllowed.push(raw("m.lifecycle!='historical'"));
     if (!req.include?.superseded)
-      lifecycleAllowed.push(raw("m.lifecycle!='superseded'"));
+      lifecycleAllowed.push(
+        raw("m.lifecycle!='superseded'"),
+        // Rules count only while they hold, and a memory with a scheduled successor ends when that one starts.
+        sql`(m.valid_from IS NULL OR m.valid_from<=${time} OR m.kind NOT IN ('rule','denial','decision','exception')) AND (m.valid_until IS NULL OR m.valid_until>${time} OR (m.superseded_by IS NULL AND m.kind NOT IN ('rule','denial','decision','exception')))`,
+      );
   }
   const allowed = [
     visible(d, p),

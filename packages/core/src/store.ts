@@ -206,8 +206,8 @@ function prepare(
     valid_until: ms(i.valid?.until),
   };
   check(
-    !fields.valid_until ||
-      !fields.valid_from ||
+    fields.valid_until === null ||
+      fields.valid_from === null ||
       fields.valid_until > fields.valid_from,
   );
   return { fields, tags, injection, state } as const;
@@ -249,7 +249,11 @@ export function indexStatements(
   m: Pick<
     MemoryView,
     "body" | "title" | "lang" | "kind" | "canonical_name" | "lifecycle"
-  > & { aliases: string; context_header?: string | null },
+  > & {
+    aliases: string;
+    context_header?: string | null;
+    authority?: MemoryView["authority"];
+  },
   tags: string[],
   labels: RetainInput["labels"] = [],
   llm: string[] = [],
@@ -271,7 +275,11 @@ export function indexStatements(
     )
     .join("\n");
   const canonical = [m.canonical_name || given.canonical].filter(safe),
-    aliases = unique([...JSON.parse(m.aliases), ...given.aliases]).filter(safe);
+    // Another name chosen by an unconfirmed writer must not put its memory in searches for that name.
+    aliases = unique([
+      ...(m.authority === "observed" ? [] : JSON.parse(m.aliases)),
+      ...given.aliases,
+    ]).filter(safe);
   const names = identifiers(text).filter(safe);
   const identTokensList = identTokens([
     ...canonical,
@@ -387,6 +395,37 @@ export function indexStatements(
     );
   return result;
 }
+type Target = [id: number, version: number | null];
+function targets(
+  list: RetainInput["supersedes"] = [],
+  versions?: Record<string, number>,
+): Target[] {
+  const out = list.map((x): Target => {
+    if (typeof x === "number") {
+      const v = versions?.[String(x)];
+      return [x, v === undefined ? null : v];
+    }
+    return [x?.id, x?.version];
+  });
+  check(
+    out.length <= 64 &&
+      out.every(
+        ([id, v]) =>
+          Number.isSafeInteger(id) &&
+          (v === null || (Number.isSafeInteger(v) && v > 0)),
+      ),
+  );
+  return out;
+}
+/** A memory to replace that already has a successor, or that changed since the writer read it. */
+const outdated = (
+  d: SpiegelDeps,
+  p: Principal,
+  key: string,
+  list: Target[],
+  mode: "visible" | "manage",
+) =>
+  sql`EXISTS(SELECT 1 FROM json_each(${JSON.stringify(list)}) j CROSS JOIN sp_memories b ON b.id=j.value->>0 WHERE b.scope_key=${key} AND b.status='approved' AND (b.superseded_by IS NOT NULL OR b.lifecycle='superseded' OR b.version<>j.value->>1) AND ${visible(d, p, "b", mode)})`;
 export const closeSuperseded = (
   where: SqlFragment,
   time: number,
@@ -394,7 +433,7 @@ export const closeSuperseded = (
 ) =>
   put(
     "supersedes.close",
-    sql`UPDATE sp_memories AS b SET lifecycle='superseded',valid_until=max(coalesce(b.valid_from,0)+1,coalesce(m.valid_from,m.occurred_start,m.mentioned_at,${time})),superseded_by=m.id,updated_at=${time},scope_generation=b.scope_generation+1 FROM sp_memories m JOIN sp_edges e ON e.src_id=m.id WHERE ${where} AND e.relation='supersedes' AND e.state='accepted' AND (e.src_version IS NULL OR e.src_version=m.version) AND (e.dst_version IS NULL OR e.dst_version=b.version) AND (${edgeGuard}) AND b.id=e.dst_id AND b.status='approved' AND b.lifecycle<>'superseded' AND m.scope_key=b.scope_key RETURNING id`,
+    sql`UPDATE sp_memories AS b SET lifecycle=iif(m.valid_from>${time},b.lifecycle,'superseded'),valid_until=min(coalesce(b.valid_until,m.valid_from,${time}),coalesce(m.valid_from,${time})),superseded_by=m.id,updated_at=${time},scope_generation=b.scope_generation+1 FROM sp_memories m JOIN sp_edges e ON e.src_id=m.id WHERE ${where} AND e.relation='supersedes' AND e.state='accepted' AND (e.src_version IS NULL OR e.src_version=m.version) AND (e.dst_version IS NULL OR e.dst_version=b.version) AND (${edgeGuard}) AND b.id=e.dst_id AND b.status='approved' AND b.superseded_by IS NULL AND b.lifecycle<>'superseded' AND m.scope_key=b.scope_key RETURNING id`,
   );
 /** A writer who may not manage the old memory requests replacement; a person decides alongside that new row. */
 function proposeSuccessor(
@@ -519,6 +558,8 @@ export function store(d: SpiegelDeps) {
         if (!body.trim()) continue;
         const x = await retain(p, {
           ...i,
+          // The first stored chunk replaces the old memory; the others would find it already replaced.
+          supersedes: out ? undefined : i.supersedes,
           chunk: "none",
           body,
           contextHeader: headers[idx] ?? undefined,
@@ -566,7 +607,9 @@ export function store(d: SpiegelDeps) {
       derived?.origin === "digest" || derived?.origin === "dream",
       p.kind !== "agent" && !!i.source && i.source.type !== "session",
     );
-    const { fields: f, tags } = prepared;
+    const { fields: f, tags } = prepared,
+      replaced = targets(i.supersedes),
+      replaceIds = replaced.map((x) => x[0]);
     let state = prepared.state;
     if (derived?.forceHeld) {
       state = "held";
@@ -599,7 +642,9 @@ export function store(d: SpiegelDeps) {
         }));
     let status: MemoryStatus =
       injection ||
-      (state === "held" && (!i.confirmPrivacy || !terms)) ||
+      // A held memory stays hidden, so it cannot replace one that people read.
+      (state === "held" &&
+        (!i.confirmPrivacy || !terms || replaced.length > 0)) ||
       isDerived ||
       i.status === "proposed"
         ? "proposed"
@@ -677,9 +722,18 @@ export function store(d: SpiegelDeps) {
       needsAutoApprove && status === "approved"
         ? sql` AND (EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND coalesce(json_extract(config_json,'$.autoApproveAgentWrites'),${+!!d.config?.autoApproveAgentWrites})=1))`
         : raw("");
+    const stale = replaced.length
+      ? outdated(
+          d,
+          p,
+          key,
+          replaced,
+          status === "approved" && !observed ? "manage" : "visible",
+        )
+      : null;
     const insert = sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(fields.join(","))})
  SELECT ${marker},${key},${+isInternal},coalesce((SELECT owner_ref FROM sp_scopes WHERE scope_key=${key}),${owner}),${origin},${status === "proposed" ? "candidate" : observed ? "observed" : "stated"},${status},${content},${fp},${source?.ref ?? null},${source?.seq ?? null},${author ?? p.ref},${status === "approved" ? p.ref : null},${status === "approved" ? time : null},${time},${time},${raw(fields.map(() => "?").join(","), ...values)}
- WHERE ${pinned}${scopeGuard}${extraGuard}${autoApproveGuard} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
+ WHERE ${pinned}${scopeGuard}${extraGuard}${autoApproveGuard}${stale ? sql` AND NOT ${stale}` : raw("")} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
     const fresh = and(where, sql`m.sync_error=${marker}`);
     const ss = [
       put(
@@ -715,13 +769,17 @@ export function store(d: SpiegelDeps) {
     if (status === "approved" && state !== "held") {
       ss.push(
         ...(observed
-          ? proposeSuccessor(d, p, fresh, i.supersedes ?? [], time, author)
-          : successor(d, p, fresh, i.supersedes ?? [], time)),
+          ? proposeSuccessor(d, p, fresh, replaceIds, time, author)
+          : successor(d, p, fresh, replaceIds, time)),
         ...indexStatements(
           d,
           terms,
           fresh,
-          { ...f, context_header: header },
+          {
+            ...f,
+            context_header: header,
+            authority: observed ? "observed" : "stated",
+          },
           tags,
           i.labels,
         ),
@@ -739,9 +797,9 @@ export function store(d: SpiegelDeps) {
             ),
           );
       }
-    } else if (i.supersedes?.length)
+    } else if (replaceIds.length)
       ss.push(
-        ...proposeSuccessor(d, p, fresh, i.supersedes, time, null).slice(0, 1),
+        ...proposeSuccessor(d, p, fresh, replaceIds, time, null).slice(0, 1),
       );
     const existing = and(where, sql`m.scope_key=${key}`);
     ss.push(
@@ -751,7 +809,7 @@ export function store(d: SpiegelDeps) {
       ),
       stmt(
         "memory.receipt",
-        sql`SELECT id,version,status,scope_key scope FROM sp_memories m WHERE ${existing}${extraGuard} LIMIT 1`,
+        sql`SELECT id,version,status,scope_key scope,(SELECT r.content_hash FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=1) first_hash FROM sp_memories m WHERE ${existing}${extraGuard} LIMIT 1`,
         "write",
       ),
     );
@@ -759,8 +817,22 @@ export function store(d: SpiegelDeps) {
     if (derived?.afterReceipt)
       ss.push(...derived.afterReceipt(fresh, existing));
     const results = await db.batch(ss),
-      memories = results[receiptIdx].rows as RetainResult["memories"],
+      receipt = results[receiptIdx]
+        .rows as (RetainResult["memories"][number] & {
+        first_hash: string;
+      })[],
+      memories = receipt.map(({ first_hash: _, ...x }) => x),
       created = results[1].rows.length;
+    // The same key with another body would drop the new text without a word. Session chunks keep their stored text.
+    check(
+      created ||
+        !receipt.length ||
+        !i.idempotencyKey ||
+        derived?.fingerprint ||
+        derived?.actorIndependentKey ||
+        receipt[0].first_hash === content,
+      "CONFLICT",
+    );
     if (
       !memories.length &&
       needsAutoApprove &&
@@ -771,6 +843,16 @@ export function store(d: SpiegelDeps) {
         p,
         { ...i, status: "proposed" },
         derived ? { ...derived, requireAutoApprove: false } : undefined,
+      );
+    if (!memories.length && stale)
+      check(
+        !(
+          await read(
+            db,
+            stmt("supersedes.stale", sql`SELECT 1 n WHERE ${stale}`, "review"),
+          )
+        ).length,
+        "CONFLICT",
       );
     check(memories.length, "FORBIDDEN");
     if (derived?.onAfterResults)
@@ -904,7 +986,17 @@ export function store(d: SpiegelDeps) {
       ),
       revision(where, tags, p.ref),
       storeHeader(where, header),
-      ...indexStatements(d, t, where, { ...f, context_header: header }, tags),
+      ...indexStatements(
+        d,
+        t,
+        where,
+        {
+          ...f,
+          context_header: header,
+          authority: old.authority === "observed" ? "stated" : old.authority,
+        },
+        tags,
+      ),
       enqueue(where),
       ...(!["digest", "dream", "ai"].includes(old.origin)
         ? enqueueExtract(d, where)
@@ -933,8 +1025,33 @@ export function store(d: SpiegelDeps) {
     check(typeof status === "string");
     const v = view(m),
       time = now(d);
+    if (opts.supersedesVersions !== undefined)
+      check(
+        !!opts.supersedesVersions &&
+          typeof opts.supersedesVersions === "object" &&
+          !Array.isArray(opts.supersedesVersions),
+      );
+    // An approval replaces what the proposal named, unless the approver names other memories (or none).
+    const replaced = targets(
+      status !== "approved"
+        ? []
+        : (opts.supersedes ??
+            (await read<{ id: number; version: number }>(
+              db,
+              stmt(
+                "supersedes.pending",
+                sql`SELECT e.dst_id id,e.dst_version version FROM sp_edges e WHERE e.src_id=${id} AND e.relation='supersedes' AND e.state='proposed' LIMIT 64`,
+                "review",
+              ),
+            ))),
+      opts.supersedesVersions,
+    );
+    const replaceIds = replaced.map((x) => x[0]);
     if (status === "approved") {
-      check(m.privacy_state !== "held" || opts.confirmPrivacy, "PRIVACY_HOLD");
+      check(
+        m.privacy_state !== "held" || (opts.confirmPrivacy && !replaced.length),
+        "PRIVACY_HOLD",
+      );
       check(
         !v.injection_warning ||
           opts.confirmInjection ||
@@ -943,31 +1060,10 @@ export function store(d: SpiegelDeps) {
       );
     }
     let supersedeGuard = raw("");
-    if (status === "approved" && opts.supersedes?.length) {
-      check(
-        opts.supersedes.length <= 64 &&
-          opts.supersedes.every(Number.isSafeInteger),
-      );
-      const verPairs: [number, number][] = [];
-      if (opts.supersedesVersions !== undefined) {
-        check(
-          !!opts.supersedesVersions &&
-            typeof opts.supersedesVersions === "object" &&
-            !Array.isArray(opts.supersedesVersions),
-        );
-        for (const dstId of opts.supersedes) {
-          const vNum = opts.supersedesVersions[String(dstId)];
-          if (vNum !== undefined) {
-            check(Number.isSafeInteger(vNum) && vNum > 0);
-            verPairs.push([dstId, vNum]);
-          }
-        }
-      }
-      const edgeDrift = sql` AND NOT EXISTS(SELECT 1 FROM sp_edges pe CROSS JOIN sp_memories b ON b.id=pe.dst_id WHERE pe.src_id=${id} AND pe.relation='supersedes' AND pe.state='proposed' AND pe.dst_id IN ${ids(opts.supersedes)} AND pe.dst_version IS NOT NULL AND (pe.dst_version<>b.version OR b.lifecycle='superseded'))`;
-      const verCheck = verPairs.length
-        ? sql` AND (SELECT count(*) FROM json_each(${JSON.stringify(verPairs)}) j CROSS JOIN sp_memories b ON b.id=CAST(j.value->>0 AS INTEGER) WHERE b.version=CAST(j.value->>1 AS INTEGER) AND b.status='approved' AND b.lifecycle<>'superseded')=${verPairs.length}`
-        : raw("");
-      supersedeGuard = sql`${edgeDrift}${verCheck}`;
+    if (status === "approved" && replaced.length) {
+      const edgeDrift = sql` AND NOT EXISTS(SELECT 1 FROM sp_edges pe CROSS JOIN sp_memories b ON b.id=pe.dst_id WHERE pe.src_id=${id} AND pe.relation='supersedes' AND pe.state='proposed' AND pe.dst_id IN ${ids(replaceIds)} AND pe.dst_version IS NOT NULL AND (pe.dst_version<>b.version OR b.lifecycle='superseded'))`;
+      const staleTargets = sql` AND NOT ${outdated(d, p, m.scope_key, replaced, "manage")}`;
+      supersedeGuard = sql`${edgeDrift}${staleTargets}`;
     }
     const marker = crypto.randomUUID();
     const where = and(
@@ -986,17 +1082,18 @@ export function store(d: SpiegelDeps) {
     ];
     if (status === "approved")
       ss.push(
-        ...indexStatements(d, await safeTerms(d.privacy), decided, m, v.tags),
-        ...successor(d, p, decided, opts.supersedes ?? [], time),
-        // Only what the approver names is closed. Naming a list, even an empty one, turns the other requests down.
-        ...(opts.supersedes
-          ? [
-              put(
-                "supersedes.decline",
-                sql`UPDATE sp_edges AS e SET state='rejected',decided_by=${p.ref},decided_at=${time} WHERE e.src_id=${id} AND e.relation='supersedes' AND e.state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${decided} AND m.status='approved')`,
-              ),
-            ]
-          : []),
+        ...indexStatements(
+          d,
+          await safeTerms(d.privacy),
+          decided,
+          { ...m, authority: "stated" },
+          v.tags,
+        ),
+        ...successor(d, p, decided, replaceIds, time),
+        put(
+          "supersedes.decline",
+          sql`UPDATE sp_edges AS e SET state='rejected',decided_by=${p.ref},decided_at=${time} WHERE e.src_id=${id} AND e.relation='supersedes' AND e.state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${decided} AND m.status='approved')`,
+        ),
         put(
           "fact.confirm",
           sql`UPDATE sp_memories SET authority='stated' WHERE origin='ai' AND authority='observed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id=${id} AND memory_version=${m.version}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${decided} AND m.status='approved')`,

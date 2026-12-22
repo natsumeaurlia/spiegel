@@ -186,6 +186,27 @@ export async function review(
         const found = bySource.get(it.memory.id);
         if (found?.length) it.supersedes = found;
       }
+      const replaced = await read<{
+        src: number;
+        id: number;
+        title: string;
+        body: string;
+        changed: number;
+      }>(
+        d.db,
+        stmt(
+          "review.replaces",
+          sql`SELECT e.src_id src,n.id,n.title,n.body,(n.version<>e.dst_version OR n.superseded_by IS NOT NULL) changed FROM sp_edges e CROSS JOIN sp_memories n ON n.id=e.dst_id WHERE e.src_id IN ${ids(list.items.map((x) => x.id))} AND e.state='proposed' AND e.relation='supersedes' AND ${visible(d, p, "n")} LIMIT 400`,
+          "visible",
+        ),
+      );
+      for (const it of items) {
+        if (it.type !== "memory") continue;
+        const rep = replaced
+          .filter((x) => x.src === it.memory.id)
+          .map(({ src: _, changed, ...x }) => ({ ...x, changed: !!changed }));
+        if (rep.length) it.replaces = rep;
+      }
     }
     const edges = await read<{
       id: number;
@@ -241,6 +262,7 @@ export async function decideEdge(
   p: Principal,
   id: number,
   action: "accept" | "reject",
+  opts: { replace?: "from" | "to" } = {},
 ) {
   check(
     can(p, "write:approved") &&
@@ -248,14 +270,31 @@ export async function decideEdge(
       ["accept", "reject"].includes(action),
     "FORBIDDEN",
   );
+  const { replace } = opts;
+  check(
+    replace === undefined ||
+      (action === "accept" && ["from", "to"].includes(replace)),
+  );
   const time = now(d);
-  const [result] = await d.db.batch([
+  const old = raw(replace === "from" ? "e.src" : "e.dst"),
+    kept = raw(replace === "from" ? "e.dst" : "e.src");
+  const close = replace
+    ? [
+        stmt(
+          "review.replace",
+          sql`UPDATE sp_memories AS b SET lifecycle='superseded',valid_until=min(coalesce(b.valid_until,${time}),${time}),superseded_by=m.id,updated_at=${time},scope_generation=b.scope_generation+1 FROM sp_edges e JOIN sp_memories m ON m.id=${kept}_id WHERE e.id=${id} AND e.state='proposed' AND b.id=${old}_id AND b.version=${old}_version AND m.version=${kept}_version AND m.scope_key=b.scope_key AND m.status='approved' AND m.superseded_by IS NULL AND b.status='approved' AND b.superseded_by IS NULL AND ${visible(d, p, "m")} AND ${visible(d, p, "b", "manage")}`,
+          "review",
+        ),
+      ]
+    : [];
+  const batchRes = await d.db.batch([
+    ...close,
     stmt(
       "review.edge",
-      sql`UPDATE sp_edges AS e SET state=${action === "accept" ? "accepted" : "rejected"},decided_by=${p.ref},decided_at=${time} WHERE id=${id} AND state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.src_id AND m.version=e.src_version AND ${visible(d, p)}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.dst_id AND m.version=e.dst_version AND ${visible(d, p)} AND (e.relation<>'supersedes' OR (${d.scope.manageable(p, "m")})))`,
+      sql`UPDATE sp_edges AS e SET state=${action === "accept" ? "accepted" : "rejected"},decided_by=${p.ref},decided_at=${time} WHERE id=${id} AND state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.src_id AND m.version=e.src_version AND ${visible(d, p)}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=e.dst_id AND m.version=e.dst_version AND ${visible(d, p)} AND (e.relation<>'supersedes' OR (${d.scope.manageable(p, "m")})))${replace ? sql` AND EXISTS(SELECT 1 FROM sp_memories b WHERE b.id=${old}_id AND b.superseded_by=${kept}_id)` : raw("")}`,
       "review",
     ),
-    ...(action === "accept"
+    ...(action === "accept" && !replace
       ? [
           closeSuperseded(
             raw("1"),
@@ -265,7 +304,9 @@ export async function decideEdge(
         ]
       : []),
   ]);
-  check(result.changes, "CONFLICT");
+  const closed = replace ? batchRes[0] : null;
+  const result = batchRes[replace ? 1 : 0];
+  check(result.changes && (!replace || closed!.changes), "CONFLICT");
 }
 export const nightly = (async (
   d: SpiegelDeps,

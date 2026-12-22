@@ -586,7 +586,9 @@ app.get(
 );
 app.post(
   "/api/edges/:id/decision",
-  done((api, p, b, c) => api.decideEdge(p, c.var.id, b.action)),
+  done((api, p, b, c) =>
+    api.decideEdge(p, c.var.id, b.action, { replace: b.replace }),
+  ),
 );
 app.post(
   "/api/proposals/:id/decision",

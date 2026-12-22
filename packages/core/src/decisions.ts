@@ -642,9 +642,14 @@ export async function distill(
       salience: w.salience,
     };
     if (propose) {
+      const flat = (v: string) =>
+        v.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+      // A quote that is not in the window is invented, so a person decides.
       const autoApproveDistill =
         !!s.auto_approve_agent_writes &&
         !windowInjected &&
+        !!candidate.evidence &&
+        flat(scrubbed.text).includes(flat(candidate.evidence)) &&
         req.status !== "proposed";
       const saved = await store(d).retain(
         p,

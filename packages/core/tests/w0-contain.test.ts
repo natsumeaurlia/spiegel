@@ -585,14 +585,10 @@ test("supersedes waits for a person unless the writer replaces its own note", as
   const mine = await save(f, bot, "The amber beacon listens on port 9443"),
     theirs = await save(f, peer, "The cobalt gate listens on port 9555");
   const nu = await save(f, bot, "Both listen on port 9777 now", "observation", {
-    supersedes: [mine.id, theirs.id, old.id],
+    supersedes: [mine.id, theirs.id],
   });
   expect((nu as any).supersedes.applied).toEqual([mine.id]);
-  expect((nu as any).supersedes.pending.sort()).toEqual(
-    [theirs.id, old.id]
-      .filter((x) => x === theirs.id || f.get(x).lifecycle !== "superseded")
-      .sort(),
-  );
+  expect((nu as any).supersedes.pending.sort()).toEqual([theirs.id]);
   expect(f.get(mine.id).lifecycle).toBe("superseded");
   expect(f.get(theirs.id).lifecycle).toBe("current");
   const q = await f.api.review(owner, { types: ["edge"] } as any);
@@ -610,7 +606,7 @@ test("approving closes only what the approver names", async () => {
   const ask = async (body: string) =>
     save(f, bot, body, "fact", { supersedes: [a.id, b.id] });
   const silent = await ask("Deploy target is Osaka");
-  await f.api.decide(owner, silent.id, "approve");
+  await f.api.decide(owner, silent.id, "approve", { supersedes: [] });
   expect([f.get(a.id).lifecycle, f.get(b.id).lifecycle]).toEqual([
     "current",
     "current",
@@ -1639,12 +1635,10 @@ test("Astra P1-08, P2-12, P2-13: supersedes checks selected IDs, target versions
     superseded_by: b.id,
   });
 
-  // P2-13: re-superseding already-closed C reports superseded=0 and applied=[].
-  const d = await save(f, owner, "Newer dock rule D", "fact", {
-    supersedes: [c.id],
-  });
-  expect(d.superseded).toBe(0);
-  expect(d.supersedes).toEqual({ applied: [], pending: [] });
+  // T0-03: re-superseding already-closed C is rejected with CONFLICT.
+  await expect(
+    save(f, owner, "Newer dock rule D", "fact", { supersedes: [c.id] }),
+  ).rejects.toThrow("CONFLICT");
   expect(f.get(c.id).superseded_by).toBe(b.id);
 
   // P2-12: version drift on a pending target rejects decide("approve") with CONFLICT.

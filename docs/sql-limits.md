@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 687 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 698 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,7 +41,7 @@ vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 687
+checked_shapes 698
 A15 sweep_boundaries rows_read bounded passed
 optimize available
 ```
@@ -60,7 +60,7 @@ optimize available
 | agent.revoke.sessions         |      1 |     9 |     2 | system  |
 | agent.scope                   |      1 |     1 |     2 | system  |
 | agent.token                   |      1 |     5 |     6 | system  |
-| aliases.store                 |      2 |     8 |     5 | write   |
+| aliases.store                 |      3 |    40 |    13 | write   |
 | audit.consent.grant           |      1 |     9 |     3 | write   |
 | audit.memory.decide           |      1 |     9 |     4 | write   |
 | audit.settings.terms          |      1 |     1 |     3 | write   |
@@ -133,7 +133,7 @@ optimize available
 | job.release                   |      1 |     3 |     2 | system  |
 | knn.link                      |      1 |    13 |     3 | system  |
 | knn.stale                     |      1 |     5 |     4 | system  |
-| leg.agent_memory              |      2 |    38 |    10 | visible |
+| leg.agent_memory              |      2 |    38 |    12 | visible |
 | leg.body_loose                |     13 |    39 |    31 | visible |
 | leg.body_strict               |     13 |    39 |    29 | visible |
 | leg.dense                     |      5 |    38 |    12 | visible |
@@ -155,12 +155,12 @@ optimize available
 | media.vector                  |      1 |    21 |     6 | system  |
 | media.verify_r2               |      1 |    37 |    11 | visible |
 | media.verify_thumb            |      1 |    38 |     9 | visible |
-| memory.decide                 |      3 |    39 |    22 | write   |
+| memory.decide                 |      2 |    59 |    29 | write   |
 | memory.decide_finish          |      1 |     3 |     2 | write   |
 | memory.edit                   |      1 |    35 |    28 | write   |
 | memory.finish                 |      1 |     4 |     2 | write   |
 | memory.forget                 |      2 |    35 |     8 | write   |
-| memory.insert                 |      8 |    23 |    47 | write   |
+| memory.insert                 |     12 |    61 |    47 | write   |
 | memory.list                   |      5 |    36 |     9 | visible |
 | memory.listed                 |      1 |    35 |     8 | visible |
 | memory.manage                 |      3 |    35 |     8 | review  |
@@ -208,9 +208,9 @@ optimize available
 | queue.target                  |      1 |    13 |     1 | system  |
 | recall.companions             |      2 |    38 |    16 | visible |
 | recall.drilldown              |     11 |    63 |    59 | visible |
-| recall.frame                  |      2 |    39 |    10 | visible |
-| recall.imprint                |      6 |    39 |    11 | visible |
-| recall.linked                 |      4 |    38 |    10 | visible |
+| recall.frame                  |      2 |    39 |    12 | visible |
+| recall.imprint                |      6 |    39 |    13 | visible |
+| recall.linked                 |      4 |    38 |    11 | visible |
 | recall.profile_cards          |      4 |    39 |    12 | visible |
 | recall.profile_df             |      4 |    38 |    10 | visible |
 | recall.recheck                |     11 |    39 |    28 | visible |
@@ -218,10 +218,12 @@ optimize available
 | reflect.consent               |      1 |    11 |     2 | system  |
 | reflect.verify                |      3 |    37 |     9 | visible |
 | rerank.breaker                |      2 |     3 |     1 | system  |
-| review.edge                   |      2 |    58 |    19 | review  |
+| review.edge                   |      3 |    59 |    19 | review  |
 | review.edges                  |      1 |    39 |    15 | review  |
 | review.ends                   |      1 |    35 |     8 | visible |
 | review.proposals              |      2 |    63 |    11 | review  |
+| review.replace                |      1 |    36 |    18 | review  |
+| review.replaces               |      1 |    36 |     8 | visible |
 | review.successors             |      1 |    36 |     8 | visible |
 | revision.append               |      2 |     5 |     5 | write   |
 | revision.close                |      1 |    12 |     6 | write   |
@@ -447,7 +449,7 @@ optimize available
 | skill.feedback                |      1 |     1 |     3 | system  |
 | skill.pin                     |      1 |     8 |     3 | system  |
 | skill.supersede               |      1 |    10 |     4 | system  |
-| skills.list                   |      4 |    63 |    10 | visible |
+| skills.list                   |      5 |    63 |    12 | visible |
 | source.attach                 |      1 |     4 |     6 | write   |
 | source.changed                |      1 |    21 |     5 | write   |
 | source.delete                 |      1 |    21 |     2 | write   |
@@ -462,10 +464,12 @@ optimize available
 | stats.store                   |      5 |    39 |    12 | write   |
 | stats.top                     |      1 |    36 |     8 | visible |
 | supersedes.carry              |      1 |    12 |     6 | write   |
-| supersedes.close              |      4 |    46 |    16 | write   |
+| supersedes.close              |      4 |    47 |    18 | write   |
 | supersedes.decline            |      1 |    62 |    14 | write   |
 | supersedes.link               |      2 |    43 |    21 | write   |
-| supersedes.propose            |      2 |    36 |    15 | write   |
+| supersedes.pending            |      1 |     5 |     1 | review  |
+| supersedes.propose            |      3 |    36 |    15 | write   |
+| supersedes.stale              |      1 |    56 |     9 | review  |
 | sweep.cursor                  |      1 |     2 |     0 | system  |
 | sweep.next                    |      1 |     8 |     7 | system  |
 | tag.exact                     |      4 |    57 |     9 | visible |

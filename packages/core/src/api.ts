@@ -75,7 +75,7 @@ export function skills(d: SpiegelDeps): SkillsApi {
         "skills.list",
         sql`SELECT k.id,k.scope_key scope,k.name,k.title,k.status,k.current_version,json_object('version',v.version,'description',v.description,'body',v.body,'origin',v.origin,'has_internal',json(iif(v.has_internal,'true','false')),'state',v.state,'sources',json((SELECT json_group_array(json_object('memory_id',x.memory_id,'memory_version',x.memory_version)) FROM sp_skill_sources x WHERE x.version_id=v.id))) version_json FROM sp_skills k CROSS JOIN sp_skill_versions v ON v.skill_id=k.id
  WHERE k.scope_key IN ${ids(scope)} AND ${id ? sql`k.id=${id}` : raw("1")} AND ${req.status ? sql`k.status=${req.status}` : raw("1")} AND ${manager ? (version ? sql`v.version=${version}` : raw("v.version=(SELECT max(version) FROM sp_skill_versions WHERE skill_id=k.id)")) : raw("v.state='approved' AND v.version=k.current_version AND k.status='active'")}
- AND NOT EXISTS(SELECT 1 FROM sp_skill_sources a LEFT JOIN sp_memories m ON m.id=a.memory_id WHERE a.version_id=v.id AND (m.id IS NULL OR m.version<>a.memory_version OR NOT (${visible(d, p)}))) ORDER BY k.id DESC LIMIT 100`,
+ AND NOT EXISTS(SELECT 1 FROM sp_skill_sources a LEFT JOIN sp_memories m ON m.id=a.memory_id WHERE a.version_id=v.id AND (m.id IS NULL OR m.version<>a.memory_version OR m.lifecycle='superseded' OR m.valid_until<=${now(d)} OR m.valid_from>${now(d)} OR NOT (${visible(d, p)}))) ORDER BY k.id DESC LIMIT 100`,
         "visible",
       ),
     );
@@ -1118,7 +1118,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     sessions: sessions(d),
     graph: (p, r) => graph(d, p, r),
     review: (p, r) => review(d, p, r),
-    decideEdge: (p, id, a) => decideEdge(d, p, id, a),
+    decideEdge: (p, id, a, o) => decideEdge(d, p, id, a, o),
     decideProposal: (p, id, a) => decideProposal(d, p, id, a),
     admin: admin(d),
     protect: protect(d),

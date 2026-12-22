@@ -53,6 +53,8 @@ export interface Spiegel {
     p: Principal,
     id: number,
     action: "accept" | "reject",
+    /** Closes this end as replaced by the other one. Without it, accepting only records the link. */
+    opts?: { replace?: "from" | "to" },
   ): Promise<void>;
   decideProposal(
     p: Principal,
@@ -252,7 +254,7 @@ export interface RetainInput {
   occurred?: { start?: TimeInput; end?: TimeInput };
   mentionedAt?: TimeInput;
   valid?: { from?: TimeInput; until?: TimeInput };
-  supersedes?: number[];
+  supersedes?: (number | { id: number; version: number })[];
   source?: {
     ref: string;
     seq?: number;
@@ -528,8 +530,8 @@ export interface DecideOptions {
   expectedVersion?: number;
   confirmPrivacy?: boolean;
   confirmInjection?: boolean;
-  /** Earlier records this approval closes. Requests an agent attached stay open unless they are named here. */
-  supersedes?: number[];
+  /** Earlier records this approval closes. Omit to use pending requests attached to the proposal; pass `[]` to decline them. */
+  supersedes?: (number | { id: number; version: number })[];
   /** Optional map of target memory ID (string) to the version shown at review time. */
   supersedesVersions?: Record<string, number>;
 }
@@ -608,6 +610,13 @@ export type ReviewItem =
       reasons: ("proposed" | "privacy_hold" | "injection" | "source_missing")[];
       memory: MemoryView;
       supersedes?: ReviewSuccessor[];
+      /** What approval replaces. `changed` means approval returns 409 until someone looks again. */
+      replaces?: {
+        id: number;
+        title: string;
+        body: string;
+        changed: boolean;
+      }[];
     }
   | {
       type: "edge";
