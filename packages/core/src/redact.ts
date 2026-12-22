@@ -148,17 +148,17 @@ const RULES: readonly Rule[] = [
   ],
   [
     "secret",
-    /(\b(?:Proxy-)?Authorization\s{0,3}:\s{0,3}(?:(?:Bearer|Basic|Digest|Token|ApiKey)\s+)?)([^\r\n]+)/gi,
+    /(\b(?:Proxy-)?Authorization[ \t]*:[ \t]*(?:(?:Bearer|Basic|Digest|Token|ApiKey)[ \t]+)?)((?=\S)[^\r\n]+)/gi,
     secretLabel,
   ],
   [
     "secret",
-    /\b(Bearer\s+)(?=[A-Za-z0-9._~+/=-]{8,})(?:[A-Za-z0-9._~+/=-]{16,}|(?=[^\s]*[\d._~+/=-])[A-Za-z0-9._~+/=-]{8,})/gi,
+    /\b([Bb][Ee][Aa][Rr][Ee][Rr][ \t]+)(?=[A-Za-z0-9._~+/=-]{8,})(?:(?=[^\s]*[\d._~+/=-])[A-Za-z0-9._~+/=-]{8,}|(?=[^\s]*[A-Z])(?=[^\s]*[a-z])[A-Za-z0-9._~+/=-]{16,}|[A-Za-z0-9._~+/=-]{20,})/g,
     secretLabel,
   ],
   [
     "secret",
-    /\b(Basic\s+)(?:[A-Za-z0-9._~+/=-]{16,}|(?=[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/]))(?=[^\s]*(?:[0-9+/=]|.[A-Z]))[A-Za-z0-9+/]{8,}={0,2})/gi,
+    /\b(Basic[ \t]+)(?=[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=-]))(?=[^\s]*(?:[0-9+/=]|.[A-Z]))[A-Za-z0-9+/]{8,}={0,2}/g,
     secretLabel,
   ],
   [
@@ -171,11 +171,7 @@ const RULES: readonly Rule[] = [
     /(\bcurl\b[^\n]{0,200}?\s(?:-u|--user)[ =]?["']?[^\s:"']{1,64}:)([^\s"']{3,})/g,
     secretLabel,
   ],
-  [
-    "secret",
-    /(\b(?:Set-)?Cookie\s{0,3}:\s{0,3})((?=\S)[^\r\n]+)/gi,
-    secretLabel,
-  ],
+  ["secret", /(\b(?:Set-)?Cookie[ \t]*:[ \t]*)((?=\S)[^\r\n]+)/gi, secretLabel],
   [
     "secret",
     /\b(?:glpat-|whsec_|npm_|hf_|dop_v1_|shpat_|xapp-|[sr]k_live_|SG\.)[\w.-]{16,}/g,

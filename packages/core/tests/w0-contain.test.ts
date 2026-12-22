@@ -428,7 +428,7 @@ test("admin principals, suspend/resume imported writer, authority filter, import
   expect(obsList.items.every((m) => m.authority === "observed")).toBe(true);
 
   // Principals includes imported writer and counts unconfirmed + proposed accurately.
-  const plist = await f.api.admin.principals(owner);
+  const plist = (await f.api.admin.principals(owner)).items;
   const botSummary = plist.find((x) => x.ref === "agent:bot");
   const impSummary = plist.find((x) => x.ref === "token:legacy-imp");
   expect(botSummary).toMatchObject({ unconfirmed_count: 4, proposed_count: 1 });
@@ -1230,7 +1230,7 @@ test("principals count only approved observed rows and revokeWrites handles prop
   expect(
     f.raw.query("SELECT id FROM sp_memories WHERE id=?").get(aiFactId),
   ).toBeNull();
-  const afterBot = (await f.api.admin.principals(owner)).find(
+  const afterBot = (await f.api.admin.principals(owner)).items.find(
     (x) => x.ref === bot.ref,
   );
   expect(afterBot?.unconfirmed_count ?? 0).toBe(0);
@@ -1732,7 +1732,7 @@ test("Astra P2-10 & P2-11: principals preserve suspended state beyond row 200 an
     { authority: "observed", proposedBy: "agent:p202" },
   );
   await f.api.admin.principalState(owner, "agent:p202", "suspend");
-  const plist = await f.api.admin.principals(owner);
+  const plist = (await f.api.admin.principals(owner)).items;
   expect(plist.find((x) => x.ref === "agent:p202")).toMatchObject({
     state: "suspended",
     unconfirmed_count: 1,
@@ -1828,4 +1828,413 @@ test("Astra P2-18: explicit user tags containing redaction labels are not regist
   expect(tags.some((t) => t.includes("人名") || t.includes("秘密値"))).toBe(
     false,
   );
+});
+
+test("R2-1: failed decide(approve) on already-approved observed or proposed row leaves DB untouched", async () => {
+  const f = await boot(true);
+  const a = await save(f, owner, "Harbor berth A v1", "observation");
+  const c = await save(f, owner, "Harbor berth C v1", "observation");
+  const d = await save(f, owner, "Harbor berth D v1", "observation");
+  const b = await save(f, bot, "Harbor berth B", "fact", {
+    supersedes: [a.id, c.id, d.id],
+  });
+  expect(f.get(b.id)).toMatchObject({
+    status: "approved",
+    authority: "observed",
+  });
+  // Pin an observed AI fact to B so CONFLICT cannot promote it.
+  f.raw.run(
+    "INSERT INTO sp_memories(scope_key,kind,authority,origin,status,proposed_by,content_hash,privacy_state,body) VALUES('space','fact','observed','ai','approved','agent:bot','fp_r21_ai','clean','Derived fact on B')",
+  );
+  const aiId = (
+    f.raw
+      .query("SELECT id FROM sp_memories WHERE content_hash='fp_r21_ai'")
+      .get() as { id: number }
+  ).id;
+  f.raw.run(
+    "INSERT INTO sp_digest_members(digest_id,memory_id,memory_version) VALUES(?,?,1)",
+    [aiId, b.id],
+  );
+  await f.api.revise(owner, a.id, {
+    body: "Harbor berth A v2",
+    pinned: true,
+  });
+  const snap = () =>
+    JSON.stringify({
+      mem: f.raw
+        .query(
+          "SELECT id,status,authority,lifecycle,version,superseded_by,sync_error FROM sp_memories ORDER BY id",
+        )
+        .all(),
+      edges: f.raw
+        .query(
+          "SELECT src_id,dst_id,dst_version,state FROM sp_edges ORDER BY src_id,dst_id",
+        )
+        .all(),
+      audit: f.raw
+        .query("SELECT action,target FROM sp_audit_log ORDER BY id")
+        .all(),
+    });
+  const before = snap();
+  await expect(
+    f.api.decide(owner, b.id, "approve", {
+      expectedVersion: 1,
+      supersedes: [a.id, c.id],
+      supersedesVersions: { [String(a.id)]: 1, [String(c.id)]: 1 },
+    }),
+  ).rejects.toThrow("CONFLICT");
+  expect(snap()).toBe(before);
+  await expect(
+    f.api.decide(owner, b.id, "approve", {
+      expectedVersion: 1,
+      supersedes: [a.id, c.id],
+    }),
+  ).rejects.toThrow("CONFLICT");
+  expect(snap()).toBe(before);
+  // Proposed rule with stale version leaves zero memory.decide audit entries.
+  const propRule = await save(f, bot, "Dock curfew rule", "rule", {
+    supersedes: [a.id],
+  });
+  const beforeProp = snap();
+  await expect(
+    f.api.decide(owner, propRule.id, "approve", {
+      expectedVersion: 1,
+      supersedes: [a.id],
+      supersedesVersions: { [String(a.id)]: 1 },
+    }),
+  ).rejects.toThrow("CONFLICT");
+  expect(snap()).toBe(beforeProp);
+});
+
+test("R2-2: truncated tool arguments never revert to un-scrubbed raw input", async () => {
+  const f = await boot();
+  const strArg = "first line\npassword=orchidcanary " + "y".repeat(30_000);
+  const singleLineArg = "x".repeat(25_000) + " password=silvercanary";
+  const res = await f.api.sessions.append(bot, {
+    scope: "space",
+    sessionId: "r22-trunc",
+    messages: [
+      {
+        id: "a1",
+        role: "assistant",
+        content: "entry",
+        toolCalls: [{ name: "run", arguments: strArg }],
+      },
+      {
+        id: "a2",
+        role: "assistant",
+        content: "entry",
+        toolCalls: [{ name: "run", arguments: { text: strArg } }],
+      },
+      {
+        id: "a3",
+        role: "assistant",
+        content: "entry",
+        toolCalls: [{ name: "run", arguments: singleLineArg }],
+      },
+    ],
+  });
+  expect(res.inserted).toBe(3);
+  expect(res.truncated).toBe(true);
+  const got = await f.api.sessions.get(owner, "r22-trunc", {});
+  const dumped = JSON.stringify([
+    got!.turns,
+    f.raw.query("SELECT tool_calls_json FROM sp_session_turns").all(),
+    f.raw.query("SELECT tool_tokens FROM sp_session_turns_fts").all(),
+  ]);
+  for (const s of ["orchidcanary", "silvercanary"]) {
+    expect(dumped).not.toContain(s);
+    const hits = await f.api.sessions.search(owner, {
+      query: s,
+      sessionId: "r22-trunc",
+    });
+    expect(hits.hits.length).toBe(0);
+  }
+});
+
+test("R2-3: blank lines after secret prompt and unclosed PEM block never leak into tail window", async () => {
+  const f = await boot();
+  const blankLineSecret =
+    "prefix ".repeat(4000) +
+    "password:\n" +
+    "\nplumcanary\nCookie: sid=".padEnd(18000, "X");
+  const blankBeforeCut =
+    "prefix ".repeat(4000) +
+    "password:\n\n\n" +
+    "apricotcanary\nCookie: sid=".padEnd(18000, "X");
+  const unclosedPem =
+    "-----BEGIN PRIVATE KEY-----\n" +
+    "opaque\n".repeat(4000) +
+    "purplecanary\ntrailing";
+  const res = await f.api.sessions.append(bot, {
+    scope: "space",
+    sessionId: "r23-tail",
+    messages: [
+      { id: "m1", role: "user", content: blankLineSecret },
+      { id: "m2", role: "user", content: blankBeforeCut },
+      { id: "m3", role: "user", content: unclosedPem },
+    ],
+  });
+  expect(res.inserted).toBe(3);
+  expect(res.truncated).toBe(true);
+  const dumped = JSON.stringify([
+    f.raw.query("SELECT content FROM sp_session_turns").all(),
+    f.raw.query("SELECT content_tokens FROM sp_session_turns_fts").all(),
+  ]);
+  for (const s of ["plumcanary", "apricotcanary", "purplecanary"]) {
+    expect(dumped).not.toContain(s);
+    const hits = await f.api.sessions.search(owner, {
+      query: s,
+      sessionId: "r23-tail",
+    });
+    expect(hits.hits.length).toBe(0);
+  }
+});
+
+test("R2-4 & R2-9: spaced Cookie headers stay off recall ports and Basic prose stays clean", async () => {
+  const f = await boot();
+  await save(f, owner, "Amber orchid guide", "fact");
+  await f.api.admin.updateSettings(owner, {
+    enabled: true,
+    ai_enabled: true,
+    vector_enabled: true,
+    agent_memory_enabled: true,
+    consent_at: Date.now(),
+    rerank_mode: "off",
+  } as any);
+  f.raw.run("UPDATE sp_memories SET vector_id='v1' WHERE id=1");
+  const sent: string[] = [];
+  Object.assign(f.deps, {
+    embedder: {
+      model: "m",
+      dims: 2,
+      embed: async (x: string[]) => (sent.push(...x), x.map(() => [1, 0])),
+    },
+    vectors: { query: async () => [] },
+    agentMemory: { search: async (q: string) => (sent.push(q), []) },
+  });
+  await f.api.recall(owner, {
+    query: "amber orchid Cookie:    id=cyanCanary",
+  });
+  await f.api.recall(owner, {
+    query: "amber orchid Set-Cookie:\t  \tsid=tealCanary",
+  });
+  for (const out of sent) {
+    expect(out).not.toContain("cyanCanary");
+    expect(out).not.toContain("tealCanary");
+  }
+  sent.length = 0;
+  await f.api.recall(owner, {
+    query: "Basic settings and basic auth" + "entication",
+  });
+  expect(sent.some((x) => x.includes("Basic settings"))).toBe(true);
+  expect(sent.some((x) => x.includes("[秘密値]"))).toBe(false);
+});
+
+test("R2-5: mid-sync writer suspend or consent withdrawal halts embed and vectors.upsert before dispatch", async () => {
+  // Case A: suspend inside privacy.terms() while preparing context_header -> 0 embed, 0 upsert.
+  const fa = await boot(true);
+  const rowA = await save(fa, bot, "Pier 3 schedule", "observation", {
+    contextHeader: "Logistics | Pier 3",
+  });
+  await fa.api.admin.updateSettings(owner, {
+    enabled: true,
+    ai_enabled: true,
+    blob_enabled: true,
+    vector_enabled: true,
+    agent_memory_enabled: true,
+    consent_at: Date.now(),
+  } as any);
+  const eventsA: string[] = [];
+  let termCalls = 0;
+  const origPrivA = fa.deps.privacy;
+  Object.assign(fa.deps, {
+    privacy: {
+      ...origPrivA,
+      async terms() {
+        termCalls++;
+        const r = await origPrivA.terms();
+        if (termCalls === 2) {
+          eventsA.push("suspend");
+          await fa.api.protect.principal(bot.ref, "suspend");
+        }
+        return r;
+      },
+    },
+    blobs: {
+      put: async () => void eventsA.push("blob"),
+      delete: async () => {},
+    },
+    embedder: {
+      model: "e",
+      dims: 2,
+      embed: async () => (eventsA.push("embed"), [new Float32Array([1, 0])]),
+    },
+    vectors: {
+      upsert: async () => void eventsA.push("upsert"),
+      query: async () => [],
+      delete: async () => {},
+    },
+    agentMemory: {
+      put: async () => void eventsA.push("am"),
+      search: async () => [],
+      delete: async () => {},
+    },
+  });
+  const mA = fa.raw
+    .query("SELECT * FROM sp_memories WHERE id=?")
+    .get(rowA.id) as any;
+  mA.context_header = "Logistics | Pier 3";
+  await syncCopies(fa.deps as any, mA, await settings(fa.deps as any));
+  expect(eventsA).not.toContain("embed");
+  expect(eventsA).not.toContain("upsert");
+  expect(eventsA).not.toContain("am");
+
+  // Case B: suspend or withdraw consent inside embed() -> 0 upsert, clean unstage.
+  for (const mode of ["suspend", "withdraw"] as const) {
+    const fb = await boot(true);
+    const rowB = await save(fb, bot, "Pier 4 schedule", "observation");
+    await fb.api.admin.updateSettings(owner, {
+      enabled: true,
+      ai_enabled: true,
+      vector_enabled: true,
+      consent_at: Date.now(),
+    } as any);
+    const eventsB: string[] = [];
+    Object.assign(fb.deps, {
+      embedder: {
+        model: "e",
+        dims: 2,
+        embed: async () => {
+          eventsB.push("embed");
+          if (mode === "suspend")
+            await fb.api.protect.principal(bot.ref, "suspend");
+          else await fb.api.admin.updateSettings(owner, { consent_at: null });
+          return [new Float32Array([1, 0])];
+        },
+      },
+      vectors: {
+        upsert: async () => void eventsB.push("upsert"),
+        query: async () => [],
+        delete: async () => {},
+      },
+    });
+    const mB = fb.raw
+      .query("SELECT * FROM sp_memories WHERE id=?")
+      .get(rowB.id) as any;
+    await syncCopies(fb.deps as any, mB, await settings(fb.deps as any));
+    expect(eventsB).toEqual(["embed"]);
+    expect(
+      fb.raw.query("SELECT count(*) n FROM sp_external_deletes").get(),
+    ).toEqual({ n: 0 });
+  }
+});
+
+test("R2-6: concurrent same-millisecond revokeWrites writes exactly one audit entry", async () => {
+  const f = await boot(true);
+  await save(f, bot, "Berth 9 cargo", "observation");
+  const origBatch = f.db.batch.bind(f.db);
+  let intercepted = false;
+  f.db.batch = async (list) => {
+    if (!intercepted && list.some((s) => s.name === "writes.revoke")) {
+      intercepted = true;
+      const win = await f.api.admin.revokeWrites(owner, {
+        proposed_by: bot.ref,
+        dry_run: false,
+        expected: 1,
+      });
+      expect(win.revoked).toBe(1);
+    }
+    return origBatch(list);
+  };
+  await expect(
+    f.api.admin.revokeWrites(owner, {
+      proposed_by: bot.ref,
+      dry_run: false,
+      expected: 1,
+    }),
+  ).rejects.toThrow("CONFLICT");
+  expect(
+    f.raw
+      .query(
+        "SELECT action,target FROM sp_audit_log WHERE action='writes.revoke'",
+      )
+      .all(),
+  ).toEqual([{ action: "writes.revoke", target: "agent:bot:1" }]);
+});
+
+test("R2-7: paginated principals never drop writers or zero counts beyond 1000 writers", async () => {
+  const f = await boot(true);
+  f.raw.exec("BEGIN");
+  for (let i = 0; i < 1000; i++) {
+    f.raw.run(
+      "INSERT INTO sp_memories(scope_key,kind,authority,origin,status,proposed_by,content_hash,privacy_state,body) VALUES('space','observation','observed','agent','approved',?,?,'clean','obs')",
+      [`agent:${String(i).padStart(4, "0")}`, `fp_r27_${i}`],
+    );
+  }
+  f.raw.exec("COMMIT");
+  await f.api.admin.importMemory(
+    owner,
+    { scope: "space", kind: "observation", body: "Registered late" },
+    { authority: "observed", proposedBy: "agent:zzz" },
+  );
+  await f.api.admin.importMemory(
+    owner,
+    { scope: "space", kind: "observation", body: "Unregistered late" },
+    { authority: "observed", proposedBy: "agent:zzz2" },
+  );
+  await f.api.admin.principalState(owner, "agent:zzz", "suspend");
+
+  const collected = new Map<string, any>();
+  let cursor: string | undefined;
+  let pages = 0;
+  while (true) {
+    pages++;
+    const page = await f.api.admin.principals(owner, {
+      cursor,
+      limit: 300,
+    });
+    for (const item of page.items) collected.set(item.ref, item);
+    if (!page.truncated) {
+      expect(page.next_cursor).toBeNull();
+      break;
+    }
+    expect(page.next_cursor).not.toBeNull();
+    cursor = page.next_cursor!;
+  }
+  expect(pages).toBeGreaterThanOrEqual(4);
+  expect(collected.get("agent:zzz")).toMatchObject({
+    state: "suspended",
+    unconfirmed_count: 1,
+  });
+  expect(collected.get("agent:zzz2")).toMatchObject({
+    kind: "agent",
+    state: "active",
+    unconfirmed_count: 1,
+  });
+  expect(collected.size).toBeGreaterThanOrEqual(1002);
+});
+
+test("R2-8: HTML-escaped additions (&, <, >) overflowing brief append advance epoch on nightly", async () => {
+  const f = await boot(false);
+  const addSet = async (kind: string, n: number, pad: number) => {
+    for (let i = 0; i < n; i++)
+      await save(f, owner, `${kind} letter ${i} ` + "w".repeat(pad), kind);
+  };
+  await addSet("rule", 4, 230);
+  await addSet("denial", 3, 160);
+  await addSet("decision", 3, 224);
+  await addSet("preference", 1, 278);
+  f.raw.run("UPDATE sp_settings SET brief_epoch_at=? WHERE id=1", [f.now()]);
+  f.tick(1000);
+  const esc = await save(f, owner, "&".repeat(130), "rule", { title: "Blue" });
+  const before = await f.api.brief(owner, {});
+  expect(before.text).toContain("- more append: use recall");
+  f.tick(86400_000);
+  await nightly(f.deps as any);
+  expect(
+    (f.raw.query("SELECT brief_epoch e FROM sp_settings").get() as any).e,
+  ).toBe(1);
+  const after = await f.api.brief(owner, {});
+  expect(after.segments.find((s) => s.name === "rule")?.ids).toContain(esc.id);
 });

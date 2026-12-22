@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 679 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 684 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,7 +41,7 @@ vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 679
+checked_shapes 684
 A15 sweep_boundaries rows_read bounded passed
 optimize available
 ```
@@ -62,6 +62,7 @@ optimize available
 | agent.token                   |      1 |     5 |     6 | system  |
 | aliases.store                 |      2 |     8 |     5 | write   |
 | audit.consent.grant           |      1 |     9 |     3 | write   |
+| audit.memory.decide           |      1 |     9 |     4 | write   |
 | audit.settings.terms          |      1 |     1 |     3 | write   |
 | audit.settings.update         |      1 |     9 |     2 | write   |
 | audit.setup                   |      1 |     1 |     1 | system  |
@@ -77,7 +78,7 @@ optimize available
 | blob.done                     |      1 |     2 |     1 | system  |
 | blob.stage                    |      2 |    46 |    12 | system  |
 | blob.written                  |      1 |     8 |     3 | system  |
-| brief.epoch                   |      1 |    18 |     2 | system  |
+| brief.epoch                   |      1 |    24 |     2 | system  |
 | brief.kind                    |      8 |    38 |    13 | visible |
 | brief.open                    |      2 |    38 |    10 | visible |
 | brief.recent                  |      2 |    38 |    10 | visible |
@@ -91,6 +92,7 @@ optimize available
 | copy.guard                    |      5 |    31 |     9 | system  |
 | copy.parents                  |      1 |    31 |     8 | system  |
 | copy.release                  |      3 |     8 |     4 | system  |
+| copy.unstage                  |      1 |     3 |     2 | system  |
 | decisions.audit_memories      |      1 |    36 |     8 | visible |
 | delete.done                   |      1 |     2 |     1 | system  |
 | delete.due                    |      1 |     3 |     2 | system  |
@@ -101,10 +103,10 @@ optimize available
 | digest.sources                |      1 |     6 |     3 | write   |
 | digest.stale                  |      1 |    28 |     4 | system  |
 | distill.principal             |      1 |     3 |     1 | system  |
-| entity.store                  |      5 |    37 |    10 | write   |
+| entity.store                  |      5 |    39 |    12 | write   |
 | expire                        |      1 |    21 |     2 | system  |
 | export.sources                |      1 |     3 |     1 | system  |
-| fact.confirm                  |      1 |    58 |    11 | write   |
+| fact.confirm                  |      1 |    62 |    13 | write   |
 | fact.done                     |      1 |     5 |     1 | system  |
 | fact.edge                     |      1 |     4 |     4 | write   |
 | fact.existing                 |      1 |     8 |     1 | system  |
@@ -112,12 +114,12 @@ optimize available
 | fact.finish                   |      1 |     4 |     2 | write   |
 | fact.insert                   |      1 |    18 |    25 | write   |
 | fact.pin                      |      1 |     4 |     4 | write   |
-| fact.prune                    |      1 |    21 |     5 | write   |
-| fact.reset                    |      1 |    14 |     5 | write   |
+| fact.prune                    |      1 |    21 |     6 | write   |
+| fact.reset                    |      1 |    16 |     6 | write   |
 | fact.revision                 |      1 |     4 |     3 | write   |
 | fact.sources                  |      1 |     5 |     7 | write   |
 | fact.visibility               |      1 |     9 |     1 | system  |
-| fts.store                     |      5 |    37 |    11 | write   |
+| fts.store                     |      5 |    39 |    13 | write   |
 | graph.G1                      |      2 |    38 |    13 | visible |
 | graph.G2                      |      2 |    40 |    42 | visible |
 | graph.links                   |      1 |    38 |    17 | visible |
@@ -153,7 +155,8 @@ optimize available
 | media.vector                  |      1 |    21 |     6 | system  |
 | media.verify_r2               |      1 |    37 |    11 | visible |
 | media.verify_thumb            |      1 |    38 |     9 | visible |
-| memory.decide                 |      3 |    38 |    20 | write   |
+| memory.decide                 |      3 |    39 |    22 | write   |
+| memory.decide_finish          |      1 |     3 |     2 | write   |
 | memory.edit                   |      1 |    35 |    28 | write   |
 | memory.finish                 |      1 |     4 |     2 | write   |
 | memory.forget                 |      2 |    35 |     8 | write   |
@@ -164,7 +167,7 @@ optimize available
 | memory.receipt                |      4 |    19 |    13 | write   |
 | memory.refs                   |      1 |     2 |     1 | system  |
 | memory.visible                |      2 |    35 |     8 | visible |
-| mentions.store                |      5 |    38 |    10 | write   |
+| mentions.store                |      5 |    40 |    12 | write   |
 | night.cursor                  |      1 |     2 |     0 | system  |
 | night.dismissed               |      1 |     2 |     1 | system  |
 | night.done                    |      1 |     2 |     4 | system  |
@@ -180,12 +183,13 @@ optimize available
 | principal.create_agent        |      1 |     1 |     1 | write   |
 | principal.find                |      1 |     2 |     1 | system  |
 | principal.has_observed        |      1 |     4 |     1 | system  |
-| principal.list                |      1 |     2 |     0 | system  |
-| principal.proposed            |      1 |     3 |     0 | system  |
+| principal.page_proposed       |      1 |     4 |     1 | system  |
+| principal.page_rows           |      1 |     3 |     1 | system  |
+| principal.page_unconfirmed    |      1 |     5 |     1 | system  |
+| principal.refs                |      1 |     4 |     3 | system  |
 | principal.resume              |      1 |     7 |     1 | write   |
 | principal.state               |      1 |    21 |     2 | write   |
-| principal.tokens              |      1 |     2 |     0 | system  |
-| principal.unconfirmed         |      1 |     6 |     0 | system  |
+| principal.tokens              |      1 |     7 |     1 | system  |
 | privacy.terms                 |      1 |     2 |     0 | system  |
 | profile.seen                  |      1 |     8 |     1 | system  |
 | proposal.claim                |      1 |    63 |    16 | review  |
@@ -195,11 +199,11 @@ optimize available
 | queue.defer                   |      1 |     3 |     3 | system  |
 | queue.done                    |      1 |     3 |     2 | system  |
 | queue.due                     |      1 |     3 |     2 | system  |
-| queue.extract_facts           |      5 |    39 |    11 | write   |
+| queue.extract_facts           |      5 |    41 |    13 | write   |
 | queue.ingest                  |      1 |    10 |     4 | write   |
 | queue.last                    |      1 |     2 |     1 | system  |
 | queue.retry                   |      1 |     3 |     3 | system  |
-| queue.sync                    |      7 |    38 |    11 | write   |
+| queue.sync                    |      7 |    40 |    13 | write   |
 | queue.target                  |      1 |    13 |     1 | system  |
 | recall.companions             |      2 |    38 |    16 | visible |
 | recall.drilldown              |     11 |    63 |    59 | visible |
@@ -451,29 +455,29 @@ optimize available
 | source.visibility             |      1 |     4 |     3 | write   |
 | stats.backfill                |      1 |    13 |     2 | system  |
 | stats.backfill.next           |      1 |     2 |     1 | system  |
-| stats.clear                   |      5 |    55 |     9 | write   |
+| stats.clear                   |      5 |    59 |    11 | write   |
 | stats.days                    |      1 |     2 |     2 | system  |
 | stats.legs                    |      1 |     2 |     1 | system  |
-| stats.store                   |      5 |    37 |    10 | write   |
+| stats.store                   |      5 |    39 |    12 | write   |
 | stats.top                     |      1 |    36 |     8 | visible |
 | supersedes.carry              |      1 |    12 |     6 | write   |
-| supersedes.close              |      4 |    44 |    14 | write   |
-| supersedes.decline            |      1 |    58 |    12 | write   |
-| supersedes.link               |      2 |    41 |    19 | write   |
+| supersedes.close              |      4 |    46 |    16 | write   |
+| supersedes.decline            |      1 |    62 |    14 | write   |
+| supersedes.link               |      2 |    43 |    21 | write   |
 | supersedes.propose            |      2 |    36 |    15 | write   |
 | sweep.cursor                  |      1 |     2 |     0 | system  |
 | sweep.next                    |      1 |     8 |     7 | system  |
 | tag.exact                     |      4 |    57 |     9 | visible |
 | tag.fuzzy                     |      4 |    59 |     9 | visible |
 | tags.list                     |      3 |    38 |    10 | visible |
-| tags.store                    |      5 |    38 |    10 | write   |
+| tags.store                    |      5 |    40 |    12 | write   |
 | terms.clear                   |      1 |     1 |     0 | system  |
 | terms.df                      |      1 |     3 |     1 | system  |
 | terms.list                    |      1 |     2 |     0 | system  |
 | terms.names                   |      1 |     3 |     1 | system  |
 | terms.private                 |      1 |     3 |     1 | system  |
 | tokens.list                   |      1 |     2 |     0 | system  |
-| trigrams.store                |      5 |    38 |    10 | write   |
+| trigrams.store                |      5 |    40 |    12 | write   |
 | usage.legs                    |      1 |     3 |     2 | system  |
 | usage.report                  |      2 |    35 |    10 | visible |
 | usage.retrieved               |      1 |     3 |     2 | system  |
@@ -481,12 +485,13 @@ optimize available
 | vector.parent                 |      1 |    21 |     1 | system  |
 | vector.purge                  |      1 |    21 |     1 | system  |
 | vector.skip                   |      1 |    21 |     2 | system  |
-| vocab.store                   |      5 |    37 |    10 | write   |
+| vocab.store                   |      5 |    39 |    12 | write   |
 | writes.closed_by_these        |      1 |     5 |     1 | system  |
 | writes.closed_preview         |      1 |    16 |     5 | system  |
 | writes.count                  |      1 |     6 |     5 | system  |
 | writes.fact_prune             |      1 |    21 |     4 | write   |
 | writes.fact_reset             |      1 |    14 |     4 | write   |
+| writes.finish                 |      1 |     4 |     2 | write   |
 | writes.kept_confirmed         |      2 |     6 |     4 | system  |
-| writes.revoke                 |      1 |    21 |    15 | write   |
+| writes.revoke                 |      1 |    21 |    16 | write   |
 | writes.targets                |      1 |     6 |     5 | system  |

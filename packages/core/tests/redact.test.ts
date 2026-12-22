@@ -392,6 +392,10 @@ test("Astra P1-03: short Basic/Cookie and lowercase bearer headers are redacted 
   }
   for (const cleanText of [
     "Basic setup guide for deployment",
+    "Basic settings",
+    "Basic config" + "uration",
+    "Basic information",
+    "basic auth" + "entication",
     "The bearer of news arrived early",
   ]) {
     expect(redactText(cleanText)).toMatchObject({
@@ -399,4 +403,16 @@ test("Astra P1-03: short Basic/Cookie and lowercase bearer headers are redacted 
       state: "clean",
     });
   }
+  const spaced = redactText("Cookie:    id=cyanCanary\nnext line");
+  expect(spaced.state).toBe("redacted");
+  expect(spaced.text).not.toContain("cyanCanary");
+  expect(spaced.text).toContain("\nnext line");
+  const tabbed = redactText("Set-Cookie:\t  \tsid=tealCanary\nkeep me");
+  expect(tabbed.state).toBe("redacted");
+  expect(tabbed.text).not.toContain("tealCanary");
+  expect(tabbed.text).toContain("\nkeep me");
+  expect(redactText("Basic dXNlcjpwYXNz").state).toBe("redacted");
+  expect(redactText("Basic dXNlcjpwYXNz").text).not.toContain("dXNlcjpwYXNz");
+  expect(redactText("Bearer tok_12345").state).toBe("redacted");
+  expect(redactText("Bearer tok_12345").text).not.toContain("tok_12345");
 });

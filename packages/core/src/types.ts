@@ -697,6 +697,15 @@ export interface PrincipalSummary {
   unconfirmed_count: number;
   proposed_count: number;
 }
+export interface PrincipalListRequest {
+  cursor?: string;
+  limit?: number;
+}
+export interface PrincipalListResult {
+  items: PrincipalSummary[];
+  next_cursor: string | null;
+  truncated: boolean;
+}
 export interface PrincipalStateResult {
   ref: string;
   kind: Principal["kind"];
@@ -749,7 +758,10 @@ export interface AdminApi {
     what: "tags" | "entities" | "copies" | "fts",
     opts?: { cursor?: string; limit?: number },
   ): Promise<{ done: number; next_cursor: string | null }>;
-  principals(p: Principal): Promise<PrincipalSummary[]>;
+  principals(
+    p: Principal,
+    req?: PrincipalListRequest,
+  ): Promise<PrincipalListResult>;
   principalState(
     p: Principal,
     ref: string,

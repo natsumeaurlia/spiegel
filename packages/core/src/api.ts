@@ -740,24 +740,39 @@ function admin(d: SpiegelDeps): AdminApi {
         next_cursor: rows.length === limit ? String(rows.at(-1)!.id) : null,
       };
     },
-    async principals(p) {
+    async principals(p, req = {}) {
       requireOwnerAdmin(p);
-      const [listed, tokens, unconfirmed, proposed] = await db.batch([
+      if (req.cursor !== undefined) check(validPrincipalRef(req.cursor, true));
+      const cursor = req.cursor ?? "";
+      const pageLimit = bounded(req.limit, 200, 500);
+      const refRows = await read<{ ref: string }>(
+        db,
         stmt(
-          "principal.list",
-          sql`SELECT id,ref,kind,label,state FROM sp_principals WHERE id>0 ORDER BY id LIMIT 1000`,
+          "principal.refs",
+          sql`SELECT ref FROM (SELECT ref FROM sp_principals WHERE id>0 AND ref>${cursor} UNION SELECT proposed_by ref FROM sp_memories WHERE authority='observed' AND status='approved' AND proposed_by>${cursor}) ORDER BY ref LIMIT ${pageLimit + 1}`,
+        ),
+      );
+      const truncated = refRows.length > pageLimit;
+      const pageRefs = refRows.slice(0, pageLimit).map((r) => r.ref);
+      const next_cursor = truncated ? pageRefs.at(-1)! : null;
+      if (!pageRefs.length)
+        return { items: [], next_cursor: null, truncated: false };
+      const [listed, unconfirmed, proposed, tokens] = await db.batch([
+        stmt(
+          "principal.page_rows",
+          sql`SELECT id,ref,kind,label,state FROM sp_principals WHERE ref IN ${ids(pageRefs)}`,
+        ),
+        stmt(
+          "principal.page_unconfirmed",
+          sql`SELECT proposed_by ref,count(*) n,max(created_at) last_at FROM sp_memories WHERE authority='observed' AND status='approved' AND proposed_by IN ${ids(pageRefs)} GROUP BY proposed_by`,
+        ),
+        stmt(
+          "principal.page_proposed",
+          sql`SELECT proposed_by ref,count(*) n FROM sp_memories WHERE status='proposed' AND proposed_by IN ${ids(pageRefs)} GROUP BY proposed_by`,
         ),
         stmt(
           "principal.tokens",
-          sql`SELECT principal_id,label,last_used_day FROM sp_tokens WHERE label<>'dashboard' ORDER BY id DESC LIMIT 2000`,
-        ),
-        stmt(
-          "principal.unconfirmed",
-          sql`SELECT m.proposed_by ref,count(*) n,max(m.created_at) last_at,p.id principal_id,p.kind principal_kind,p.label principal_label,p.state principal_state FROM sp_memories m LEFT JOIN sp_principals p ON p.ref=m.proposed_by WHERE m.authority='observed' AND m.status='approved' AND m.proposed_by>'' GROUP BY m.proposed_by LIMIT 1000`,
-        ),
-        stmt(
-          "principal.proposed",
-          sql`SELECT proposed_by ref,count(*) n FROM sp_memories WHERE status='proposed' AND proposed_by IS NOT NULL GROUP BY proposed_by LIMIT 1000`,
+          sql`SELECT principal_id,label,last_used_day FROM sp_tokens WHERE label<>'dashboard' AND principal_id IN (SELECT id FROM sp_principals WHERE ref IN ${ids(pageRefs)}) ORDER BY id DESC`,
         ),
       ]);
       const tokenLabel = new Map<number, string>();
@@ -776,72 +791,59 @@ function admin(d: SpiegelDeps): AdminApi {
         )
           tokenDay.set(t.principal_id, t.last_used_day);
       }
-      const obsMap = new Map<
+      const regMap = new Map<
         string,
         {
-          n: number;
-          last_at: number | null;
-          principal_id: number | null;
-          principal_kind: Principal["kind"] | null;
-          principal_label: string | null;
-          principal_state: "active" | "suspended" | null;
+          id: number;
+          ref: string;
+          kind: Principal["kind"];
+          label: string;
+          state: "active" | "suspended";
         }
       >();
-      for (const r of unconfirmed.rows as {
-        ref: string;
-        n: number;
-        last_at: number | null;
-        principal_id: number | null;
-        principal_kind: Principal["kind"] | null;
-        principal_label: string | null;
-        principal_state: "active" | "suspended" | null;
-      }[])
-        obsMap.set(r.ref, r);
-      const propMap = new Map<string, number>();
-      for (const r of proposed.rows as { ref: string; n: number }[])
-        propMap.set(r.ref, r.n);
-      const seen = new Set<string>();
-      const out: PrincipalSummary[] = [];
       for (const r of listed.rows as {
         id: number;
         ref: string;
         kind: Principal["kind"];
         label: string;
         state: "active" | "suspended";
-      }[]) {
-        seen.add(r.ref);
-        const obs = obsMap.get(r.ref);
-        out.push({
-          ref: r.ref,
-          kind: r.kind,
-          label: r.label || tokenLabel.get(r.id) || "",
-          state: r.state,
-          last_used_day:
-            tokenDay.get(r.id) || (obs?.last_at ? day(obs.last_at) : null),
-          unconfirmed_count: obs?.n ?? 0,
-          proposed_count: propMap.get(r.ref) ?? 0,
-        });
-      }
-      // Include registered writers beyond principal.list's page with their real DB state, plus unregistered imported writers.
-      for (const [ref, obs] of obsMap) {
-        if (seen.has(ref)) continue;
-        const pid = obs.principal_id;
-        out.push({
+      }[])
+        regMap.set(r.ref, r);
+      const obsMap = new Map<string, { n: number; last_at: number | null }>();
+      for (const r of unconfirmed.rows as {
+        ref: string;
+        n: number;
+        last_at: number | null;
+      }[])
+        obsMap.set(r.ref, { n: r.n, last_at: r.last_at });
+      const propMap = new Map<string, number>();
+      for (const r of proposed.rows as { ref: string; n: number }[])
+        propMap.set(r.ref, r.n);
+      const items: PrincipalSummary[] = pageRefs.map((ref) => {
+        const reg = regMap.get(ref);
+        const obs = obsMap.get(ref);
+        if (reg)
+          return {
+            ref,
+            kind: reg.kind,
+            label: reg.label || tokenLabel.get(reg.id) || "",
+            state: reg.state,
+            last_used_day:
+              tokenDay.get(reg.id) || (obs?.last_at ? day(obs.last_at) : null),
+            unconfirmed_count: obs?.n ?? 0,
+            proposed_count: propMap.get(ref) ?? 0,
+          };
+        return {
           ref,
-          kind: obs.principal_kind ?? "agent",
-          label:
-            obs.principal_label ||
-            (pid !== null ? tokenLabel.get(pid) : "") ||
-            "",
-          state: obs.principal_state ?? "active",
-          last_used_day:
-            (pid !== null ? tokenDay.get(pid) : undefined) ||
-            (obs.last_at ? day(obs.last_at) : null),
-          unconfirmed_count: obs.n,
+          kind: "agent",
+          label: "",
+          state: "active",
+          last_used_day: obs?.last_at ? day(obs.last_at) : null,
+          unconfirmed_count: obs?.n ?? 0,
           proposed_count: propMap.get(ref) ?? 0,
-        });
-      }
-      return out;
+        };
+      });
+      return { items, next_cursor, truncated };
     },
     async principalState(p, ref, action) {
       requireOwnerAdmin(p);
@@ -964,8 +966,9 @@ function admin(d: SpiegelDeps): AdminApi {
       );
       check(targetIds.length > 0, "CONFLICT");
       const time = now(d);
+      const marker = crypto.randomUUID();
       const exactGuard = sql`(SELECT count(*) FROM sp_memories c WHERE c.authority=${targetAuth} AND c.proposed_by=${by} AND c.status=${status} AND c.created_at>=${sinceMs} AND c.created_at<${untilMs})=${req.expected} AND (SELECT count(*) FROM sp_memories t WHERE t.id IN ${ids(targetIds)} AND t.authority=${targetAuth} AND t.proposed_by=${by} AND t.status=${status} AND t.created_at>=${sinceMs} AND t.created_at<${untilMs})=${targetIds.length}`;
-      const didRevoke = sql`(SELECT count(*) FROM sp_memories m WHERE m.id IN ${ids(targetIds)} AND m.status='revoked' AND m.updated_at=${time})=${targetIds.length}`;
+      const didRevoke = sql`(SELECT count(*) FROM sp_memories m WHERE m.id IN ${ids(targetIds)} AND m.status='revoked' AND m.sync_error=${marker})=${targetIds.length}`;
       const [closedRes, revokedRes] = await db.batch([
         stmt(
           "writes.closed_by_these",
@@ -973,7 +976,7 @@ function admin(d: SpiegelDeps): AdminApi {
         ),
         stmt(
           "writes.revoke",
-          sql`UPDATE sp_memories AS m SET status='revoked',approved_by=NULL,approved_at=NULL,updated_at=${time},vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE m.id IN ${ids(targetIds)} AND ${exactGuard} RETURNING id`,
+          sql`UPDATE sp_memories AS m SET status='revoked',approved_by=NULL,approved_at=NULL,sync_error=${marker},updated_at=${time},vector_id=NULL,blob_key=NULL,external_memory_id=NULL,sync_state='local_only',scope_generation=scope_generation+1 WHERE m.id IN ${ids(targetIds)} AND ${exactGuard} RETURNING id`,
           "write",
         ),
         stmt(
@@ -989,6 +992,11 @@ function admin(d: SpiegelDeps): AdminApi {
         stmt(
           "audit.writes.revoke",
           sql`INSERT INTO sp_audit_log(actor_ref,action,target) SELECT ${p.ref},'writes.revoke',${by + ":" + targetIds.length} WHERE ${didRevoke}`,
+          "write",
+        ),
+        stmt(
+          "writes.finish",
+          sql`UPDATE sp_memories SET sync_error=NULL WHERE id IN ${ids(targetIds)} AND sync_error=${marker}`,
           "write",
         ),
       ]);

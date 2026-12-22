@@ -115,8 +115,8 @@ test("HTTP principals, revoke, authority filter, and export/import preserve obse
   expect((await a.req("/api/principals", agentA)).status).toBe(403);
   const plistRes = (await (
     await a.req("/api/principals", ownerA)
-  ).json()) as any[];
-  const botEntry = plistRes.find((x) => x.label === "worker-bot");
+  ).json()) as any;
+  const botEntry = plistRes.items.find((x: any) => x.label === "worker-bot");
   expect(botEntry).toMatchObject({
     kind: "agent",
     state: "active",
@@ -247,9 +247,26 @@ test("HTTP principals, revoke, authority filter, and export/import preserve obse
   ).toBe(1);
   const plistAfter = (await (
     await a.req("/api/principals", ownerA)
-  ).json()) as any[];
-  const botAfter = plistAfter.find((x) => x.ref === botEntry.ref);
+  ).json()) as any;
+  const botAfter = plistAfter.items.find((x: any) => x.ref === botEntry.ref);
   expect(botAfter?.unconfirmed_count).toBe(0);
+  // Paginated GET /api/principals returns cursor/truncated and X-Next-Cursor/X-Truncated headers.
+  const page1Res = await a.req("/api/principals?limit=1", ownerA);
+  expect(page1Res.status).toBe(200);
+  expect(page1Res.headers.get("X-Truncated")).toBe("1");
+  expect(page1Res.headers.get("X-Next-Cursor")).toBeTruthy();
+  const page1 = (await page1Res.json()) as any;
+  expect(page1.items.length).toBe(1);
+  expect(page1.truncated).toBe(true);
+  const page2 = (await (
+    await a.req(
+      "/api/principals?limit=10&cursor=" +
+        encodeURIComponent(page1.next_cursor),
+      ownerA,
+    )
+  ).json()) as any;
+  expect(page2.truncated).toBe(false);
+  expect(page2.next_cursor).toBeNull();
 
   // Agent creates a proposed rule; POST /api/revoke with status="proposed" matches and revokes it.
   const propRule = (await (
@@ -329,4 +346,81 @@ test("HTTP POST /api/import validates every row mentionedAt before saving row ze
       n: 0,
     });
   }
+});
+
+test("R2-1 HTTP: PATCH /api/memories/:id 409 CONFLICT leaves observed row, pinned v2 target and audit unchanged", async () => {
+  const a = makeInstance();
+  const ownerA = (
+    (await (
+      await a.req("/api/setup", undefined, "POST", {
+        setup_token: "s".repeat(32),
+      })
+    ).json()) as any
+  ).token as string;
+  await a.req("/api/settings", ownerA, "PATCH", {
+    auto_approve_agent_writes: true,
+  });
+  const agentA = (
+    (await (
+      await a.req("/api/tokens", ownerA, "POST", {
+        label: "bot",
+        grants: ["read", "write"],
+        scopeKeys: ["space"],
+      })
+    ).json()) as any
+  ).token as string;
+  const memA = (
+    (await (
+      await a.req("/api/retain", ownerA, "POST", {
+        scope: "space",
+        kind: "observation",
+        body: "Dock alpha v1",
+      })
+    ).json()) as any
+  ).memories[0];
+  const memC = (
+    (await (
+      await a.req("/api/retain", ownerA, "POST", {
+        scope: "space",
+        kind: "observation",
+        body: "Dock gamma v1",
+      })
+    ).json()) as any
+  ).memories[0];
+  const memB = (
+    (await (
+      await a.req("/api/retain", agentA, "POST", {
+        scope: "space",
+        kind: "fact",
+        body: "Dock beta",
+        supersedes: [memA.id, memC.id],
+      })
+    ).json()) as any
+  ).memories[0];
+  await a.req("/api/memories/" + memA.id, ownerA, "PATCH", {
+    body: "Dock alpha v2",
+    pinned: true,
+  });
+  const auditsBefore = a.raw
+    .query("SELECT action,target FROM sp_audit_log ORDER BY id")
+    .all();
+  const patchRes = await a.req("/api/memories/" + memB.id, ownerA, "PATCH", {
+    action: "approve",
+    expectedVersion: 1,
+    supersedes: [memA.id, memC.id],
+    supersedesVersions: { [String(memA.id)]: 1, [String(memC.id)]: 1 },
+  });
+  expect(patchRes.status).toBe(409);
+  expect(
+    a.raw
+      .query("SELECT id,lifecycle,authority FROM sp_memories ORDER BY id")
+      .all(),
+  ).toEqual([
+    { id: memA.id, lifecycle: "current", authority: "stated" },
+    { id: memC.id, lifecycle: "current", authority: "stated" },
+    { id: memB.id, lifecycle: "current", authority: "observed" },
+  ]);
+  expect(
+    a.raw.query("SELECT action,target FROM sp_audit_log ORDER BY id").all(),
+  ).toEqual(auditsBefore);
 });

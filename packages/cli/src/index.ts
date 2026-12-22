@@ -16,7 +16,7 @@ const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|reflect|brief|dream|health|sync|principals|revoke|sessions|deploy [--free] [--url URL] [--json]\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+  "spiegel retain|recall|reflect|brief|dream|health|sync|principals|revoke|sessions|deploy [--free] [--url URL] [--json]\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
 /** The raster type named by the leading bytes, which the server checks again. */
 function rasterType(b: Uint8Array): MediaMimeType | undefined {
   const head = Buffer.from(b.subarray(0, 12)).toString("latin1");
@@ -59,6 +59,7 @@ export async function main(args: string[]) {
       occurred: string,
       "source-ref": string,
       limit: string,
+      cursor: string,
       filter: string,
       focus: string,
       "reference-time": string,
@@ -385,7 +386,14 @@ export async function main(args: string[]) {
     }
     case "principals": {
       const [sub = "list", ref] = rest;
-      if (sub === "list") return show(await call("principals"));
+      if (sub === "list") {
+        const qs = new URLSearchParams(
+          Object.entries({ cursor: v.cursor, limit: v.limit }).filter(
+            (e): e is [string, string] => !!e[1],
+          ),
+        ).toString();
+        return show(await call("principals" + (qs ? "?" + qs : "")));
+      }
       if ((sub === "suspend" || sub === "resume") && ref)
         return show(
           await call("principals/" + encodeURIComponent(ref) + "/" + sub, {}),

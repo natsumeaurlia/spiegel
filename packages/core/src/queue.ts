@@ -104,7 +104,7 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
     kind: Target,
     field: "vector_id" | "blob_key" | "external_memory_id",
     ref: string,
-    operation: () => Promise<void>,
+    operation: () => Promise<boolean | void>,
     reserveTokens?: number,
   ) {
     if (m[field] === ref) return;
@@ -151,7 +151,24 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
     const staged = await d.db.batch(staging);
     if (!staged[0].rows.length) return;
     try {
-      await operation();
+      const proceed = await operation();
+      if (proceed === false) {
+        await d.db.batch([
+          stmt(
+            "copy.unstage",
+            sql`DELETE FROM sp_external_deletes WHERE ${intent}`,
+          ),
+          ...(kind === "blob"
+            ? [
+                stmt(
+                  "blob.unstage",
+                  sql`DELETE FROM sp_blob_intents WHERE blob_key=${ref}`,
+                ),
+              ]
+            : []),
+        ]);
+        return;
+      }
       const col = raw(field);
       const commitTime = now(d);
       const res = await d.db.batch([
@@ -221,26 +238,32 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
   ) {
     let sent: Float32Array | undefined;
     if (m.vector_id !== id) {
+      const h = m.context_header
+        ? scrub(d.privacy, await safeTerms(d.privacy), m.context_header)
+        : null;
+      const embedText =
+        h && h.state !== "held" && h.text.trim()
+          ? h.text.trim() + "\n" + target.body
+          : target.body;
       await send(
         "vector",
         "vector_id",
         id,
         async () => {
-          const h = m.context_header
-            ? scrub(d.privacy, await safeTerms(d.privacy), m.context_header)
-            : null;
           const [values] = await timed(
-            d.embedder!.embed(
-              [
-                h && h.state !== "held" && h.text.trim()
-                  ? h.text.trim() + "\n" + target.body
-                  : target.body,
-              ],
-              "document",
-              { titles: [target.title] },
-            ),
+            d.embedder!.embed([embedText], "document", {
+              titles: [target.title],
+            }),
             8000,
           );
+          const alive = await read<{ ok: number }>(
+            d.db,
+            stmt(
+              "copy.guard",
+              sql`SELECT 1 ok FROM sp_memories WHERE ${copyLive("vector", now(d))} LIMIT 1`,
+            ),
+          );
+          if (!alive.length) return false;
           await timed(
             d.vectors!.upsert([{ id, values, partition: part }]),
             6000,
@@ -464,12 +487,12 @@ export function jobs(d: SpiegelDeps): JobsApi {
             const blobHappy = blobOn ? 2 : 0;
             const dropCost = dropOn ? 1 : 0;
             const vecHappy = vecOn
-              ? 3 +
+              ? 4 +
                 (s.config.knn?.enabled !== false ? 1 : 0) +
                 (m.origin === "ai" && v?.skipExtractedParent ? 1 : 0)
               : 0;
             const blobAbort = blobOn ? 3 : 0;
-            const vecAbort = blobHappy + dropCost + (vecOn ? 4 : 0);
+            const vecAbort = blobHappy + dropCost + (vecOn ? 5 : 0);
             const fullPath = blobHappy + dropCost + vecHappy + (amOn ? 4 : 0);
             return prefix + Math.max(blobAbort, vecAbort, fullPath);
           };

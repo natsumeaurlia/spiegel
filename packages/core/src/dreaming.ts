@@ -606,7 +606,7 @@ export const nightly = (async (
       stmt(
         "brief.epoch",
         // The second half settles the additions before they outgrow their own share, which would push the first of them out.
-        sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND ((SELECT count(*) FROM sp_memories WHERE status='approved' AND kind IN ('rule','decision','denial','preference') AND (approved_at>brief_epoch_at OR (lifecycle='superseded' AND updated_at>brief_epoch_at)))>=20 OR (SELECT total(length(title)+min(length(body),300)+length(CAST(id AS TEXT))+26) FROM sp_memories WHERE status='approved' AND lifecycle='current' AND authority<>'observed' AND kind IN ('rule','decision','denial','preference') AND approved_at>brief_epoch_at)>${s.config.brief.tokens * 3 * (s.config.brief.shares.append ?? 0)})`,
+        sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND ((SELECT count(*) FROM sp_memories WHERE status='approved' AND kind IN ('rule','decision','denial','preference') AND (approved_at>brief_epoch_at OR (lifecycle='superseded' AND updated_at>brief_epoch_at)))>=20 OR (SELECT total(length(replace(replace(replace(title||substr(body,1,300),'&','&amp;'),'<','&lt;'),'>','&gt;'))+length(CAST(id AS TEXT))+26) FROM sp_memories WHERE status='approved' AND lifecycle='current' AND authority<>'observed' AND kind IN ('rule','decision','denial','preference') AND approved_at>brief_epoch_at)>${s.config.brief.tokens * 3 * (s.config.brief.shares.append ?? 0)})`,
       ),
     ]);
   }

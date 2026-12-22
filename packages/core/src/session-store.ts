@@ -1621,16 +1621,39 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       } else tailFrom = tStart;
       let tRaw = tailFrom >= 0 ? s.slice(tailFrom) : "";
       if (tRaw && tailFrom > 0) {
-        const prevNl = s.lastIndexOf("\n", Math.max(0, tailFrom - 2));
-        const prevLine = s.slice(
-          Math.max(prevNl + 1, tailFrom - 256),
-          tailFrom - 1,
-        );
+        const before = s.slice(0, tailFrom);
+        const lastMatchIndex = (re: RegExp) => {
+          let last = -1;
+          for (const m of before.matchAll(re)) last = m.index ?? last;
+          return last;
+        };
+        const lastBegin = lastMatchIndex(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g);
+        const lastEnd = lastMatchIndex(/-----END [A-Z ]*PRIVATE KEY-----/g);
+        if (lastBegin > lastEnd) {
+          const endKey = /-----END [A-Z ]*PRIVATE KEY-----/.exec(tRaw);
+          if (endKey) {
+            const afterEnd = tRaw.indexOf(
+              "\n",
+              endKey.index + endKey[0].length,
+            );
+            tRaw = afterEnd >= 0 ? tRaw.slice(afterEnd + 1) : "";
+          } else {
+            tRaw = "";
+          }
+        }
+      }
+      if (tRaw && tailFrom > 0) {
+        // Walk backwards across blank lines so `password:\n\nvalue` split across the cut cannot leak.
+        let scanEnd = tailFrom;
+        while (scanEnd > 0 && /\s/.test(s[scanEnd - 1])) scanEnd--;
+        const prevNl = scanEnd > 0 ? s.lastIndexOf("\n", scanEnd - 1) : -1;
+        const prevLine = s.slice(Math.max(prevNl + 1, scanEnd - 256), scanEnd);
         if (
           /(?:[:=：]|(?:\b(?:Bearer|Basic))|(?:パスワード|パスコード|暗証番号|合言葉)\s*(?:は|が))\s*$/i.test(
             prevLine,
           )
         ) {
+          tRaw = tRaw.replace(/^(?:[ \t]*\r?\n)+/, "");
           const nextNl = tRaw.indexOf("\n");
           tRaw = nextNl >= 0 ? tRaw.slice(nextNl + 1) : "";
         }
@@ -1691,7 +1714,8 @@ export function sessions(d: SpiegelDeps): SessionsApi {
               : { ...scrubbed(text), truncated: false };
           if (r.truncated) truncated = true;
           if (r.state === "held") return drop("[確認待ち]");
-          return r.state === "redacted" ? drop(r.text) : v;
+          if (r.state === "redacted") return drop(r.text);
+          return r.truncated ? r.text : v;
         }
         if (Array.isArray(v)) return v.map((x) => walk(x, key, depth + 1));
         if (v && typeof v === "object")

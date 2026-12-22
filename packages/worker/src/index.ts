@@ -710,10 +710,21 @@ app.get(
     ),
   ),
 );
-app.get(
-  "/api/principals",
-  owner((api, p) => api.admin.principals(p)),
-);
+app.get("/api/principals", async (c) => {
+  admin(c);
+  const { api, p } = c.var;
+  const cursor = c.req.query("cursor");
+  const lim = number(c.req.query("limit"));
+  const res = await api.admin.principals(p, {
+    ...(cursor !== undefined ? { cursor } : {}),
+    ...(lim !== undefined ? { limit: lim } : {}),
+  });
+  return c.json(res, 200, {
+    "Cache-Control": "no-store",
+    ...(res.next_cursor ? { "X-Next-Cursor": res.next_cursor } : {}),
+    ...(res.truncated ? { "X-Truncated": "1" } : {}),
+  });
+});
 app.post(
   "/api/principals/:ref/suspend",
   owner((api, p, _, c) =>

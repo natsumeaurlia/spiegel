@@ -969,50 +969,64 @@ export function store(d: SpiegelDeps) {
         : raw("");
       supersedeGuard = sql`${edgeDrift}${verCheck}`;
     }
+    const marker = crypto.randomUUID();
     const where = and(
       sql`m.id=${id} AND m.version=${m.version}`,
       visible(d, p, "m", "manage"),
     );
+    const decided = and(
+      where,
+      sql`m.sync_error=${marker} AND m.scope_generation=${m.scope_generation + 1}`,
+    );
     const ss = [
       put(
         "memory.decide",
-        sql`UPDATE sp_memories AS m SET status=${status},approved_by=${status === "approved" ? p.ref : null},approved_at=${status === "approved" ? time : null},authority=${status === "approved" ? "stated" : m.authority},injection_approved_hash=${opts.confirmInjection ? m.content_hash : m.injection_approved_hash},updated_at=${time},${reset} WHERE ${where} AND m.status=${m.status}${supersedeGuard} RETURNING id`,
+        sql`UPDATE sp_memories AS m SET status=${status},approved_by=${status === "approved" ? p.ref : null},approved_at=${status === "approved" ? time : null},authority=${status === "approved" ? "stated" : m.authority},injection_approved_hash=${opts.confirmInjection ? m.content_hash : m.injection_approved_hash},sync_error=${marker},updated_at=${time},${reset} WHERE ${where} AND m.status=${m.status} AND m.scope_generation=${m.scope_generation}${supersedeGuard} RETURNING id`,
       ),
     ];
     if (status === "approved")
       ss.push(
-        ...indexStatements(d, await safeTerms(d.privacy), where, m, v.tags),
-        ...successor(d, p, where, opts.supersedes ?? [], time),
+        ...indexStatements(d, await safeTerms(d.privacy), decided, m, v.tags),
+        ...successor(d, p, decided, opts.supersedes ?? [], time),
         // Only what the approver names is closed. Naming a list, even an empty one, turns the other requests down.
         ...(opts.supersedes
           ? [
               put(
                 "supersedes.decline",
-                sql`UPDATE sp_edges AS e SET state='rejected',decided_by=${p.ref},decided_at=${time} WHERE e.src_id=${id} AND e.relation='supersedes' AND e.state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where} AND m.status='approved')`,
+                sql`UPDATE sp_edges AS e SET state='rejected',decided_by=${p.ref},decided_at=${time} WHERE e.src_id=${id} AND e.relation='supersedes' AND e.state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${decided} AND m.status='approved')`,
               ),
             ]
           : []),
         put(
           "fact.confirm",
-          sql`UPDATE sp_memories SET authority='stated' WHERE origin='ai' AND authority='observed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id=${id} AND memory_version=${m.version}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where} AND m.status='approved')`,
+          sql`UPDATE sp_memories SET authority='stated' WHERE origin='ai' AND authority='observed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id=${id} AND memory_version=${m.version}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${decided} AND m.status='approved')`,
         ),
-        enqueue(where),
+        enqueue(decided),
         ...(!["digest", "dream", "ai"].includes(m.origin)
-          ? enqueueExtract(d, where)
+          ? enqueueExtract(d, decided)
           : []),
       );
     else
       ss.push(
         put(
           "fact.reset",
-          sql`UPDATE sp_memory_state SET extracted_version=0 WHERE memory_id=${id} AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=${id} AND m.version=${m.version} AND m.scope_generation=${m.scope_generation + 1} AND m.status=${status})`,
+          sql`UPDATE sp_memory_state SET extracted_version=0 WHERE memory_id=${id} AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=${id} AND m.version=${m.version} AND m.scope_generation=${m.scope_generation + 1} AND m.status=${status} AND m.sync_error=${marker})`,
         ),
         put(
           "fact.prune",
-          sql`DELETE FROM sp_memories WHERE origin='ai' AND status='proposed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id=${id}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=${id} AND m.version=${m.version} AND m.scope_generation=${m.scope_generation + 1} AND m.status=${status})`,
+          sql`DELETE FROM sp_memories WHERE origin='ai' AND status='proposed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id=${id}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=${id} AND m.version=${m.version} AND m.scope_generation=${m.scope_generation + 1} AND m.status=${status} AND m.sync_error=${marker})`,
         ),
       );
-    ss.push(audit(p.ref, "memory.decide", id + ":" + status));
+    ss.push(
+      put(
+        "audit.memory.decide",
+        sql`INSERT INTO sp_audit_log(actor_ref,action,target) SELECT ${p.ref},'memory.decide',${id + ":" + status} WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=${id} AND m.sync_error=${marker})`,
+      ),
+      put(
+        "memory.decide_finish",
+        sql`UPDATE sp_memories SET sync_error=NULL WHERE id=${id} AND sync_error=${marker}`,
+      ),
+    );
     check((await db.batch(ss))[0].rows.length, "CONFLICT");
     return view((await row(p, id, "manage"))!);
   }
