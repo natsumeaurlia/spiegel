@@ -489,7 +489,8 @@ Round 5 looked at conversations between a person and an agent, at questions in J
 ### How it was measured
 
 - Scores come from the scorer of each benchmark, not from our own: found@8 for `recall-eval` (top 8 within 5,300 tokens) and recall@5 for LegalBench-RAG mini (top 5 within 4,096 tokens).
-- Conversations are stored through the session API, as an agent would store them, and read with `frame: "exchange"`. The rows of round 4 stored fixed 512-token chunks as documents. The same questions give the old engine 0.514 / 0.533 through the session API, against 0.597 / 0.700 with fixed chunks and `--frame`. Both are listed, and the higher one is the fair starting point.
+- The engine of round 4 (`461ff3c`) ran again on the same questions, banks and scorer in two ways: conversations stored through the session API and read with `frame: true`, and the fixed 512-token chunks of the earlier rounds. The better of the two is the starting point. The new engine stores conversations through the session API and reads them with `frame: "exchange"`. Documents use `chunk: "auto"`.
+- The scripts of this round are not in the repository. `benchmarks/amb` still runs the fixed-chunk path only.
 - A difference of three questions or fewer is not called an improvement, because many variants ran on the same questions.
 
 ### Kept levers
@@ -504,27 +505,38 @@ Round 5 looked at conversations between a person and an agent, at questions in J
 
 | Change                                                                   | Outcome (development split)                                                                              |
 | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
-| `bge-reranker-v2-m3` in place of `bge-reranker-base`                     | No gain beyond three questions, twice the size, not offered on Workers AI                                |
+| `bge-reranker-v2-m3` in place of `bge-reranker-base`                     | No gain beyond three questions, twice the size                                                           |
 | Choosing the document from its opening instead of its three best chunks  | Right document 0.76 to 0.81 for every variant, no variant ahead by more than three questions             |
 | Skipping the second reading by the reranker score or the words left over | No threshold separated questions about a document from questions inside it                               |
 | Speaker names replaced by roles for two-person chats                     | LoCoMo questions with any evidence within 4,000 tokens 0.991 to 0.953, so store named chats as documents |
 
 ### Round 5 development run
 
-| Suite                                                   | Round 4, fixed chunks | Round 4 engine, this harness | Round 5        |
-| ------------------------------------------------------- | --------------------- | ---------------------------- | -------------- |
-| `funes-memory` found@8 (72)                             | 0.597                 | 0.514                        | **0.861**      |
-| `funes-memory` found@8, reranker off                    | not measured          | not measured                 | 0.806          |
-| `swe-chat-zh` found@8 (30)                              | 0.700                 | 0.533                        | **0.900**      |
-| `funes-memory` questions put in Japanese, English logs  | not measured          | not measured                 | 0.569          |
-| the same with the English wording in `also`             | not measured          | not measured                 | **0.778**      |
-| LegalBench-RAG mini recall@5 (160)                      | not measured          | 0.285                        | **0.408**      |
-| PrecisionMemBench text (`memories` only)                | 59/77, ee 0.12        | 59/77, ee 0.12               | 60/77, ee 0.12 |
-| PrecisionMemBench text with 60 LoCoMo sessions as noise | not measured          | 60/77, ee 0.16               | 60/77, ee 0.16 |
-| LoCoMo-dev, all evidence turns in the top 10 (760)      | not measured          | 0.807                        | 0.813          |
-| LongMemEval-dev, all evidence turns in the top 10 (100) | not measured          | 0.760                        | 0.760          |
+| Suite                                                        | Round 4 engine, fixed chunks | Round 4 engine, sessions or `auto` | Round 5               |
+| ------------------------------------------------------------ | ---------------------------- | ---------------------------------- | --------------------- |
+| `funes-memory` found@8 (72)                                  | 0.542                        | 0.653                              | **0.861**             |
+| `funes-memory` found@8, reranker off                         | not measured                 | not measured                       | 0.806                 |
+| `swe-chat-zh` found@8 (30)                                   | 0.467                        | 0.733                              | **0.900**             |
+| `funes-memory`, questions in Japanese over English logs      | 0.250                        | not measured                       | **0.569**             |
+| the same with the English wording in `also`                  | not available                | not available                      | **0.778**             |
+| LegalBench-RAG mini recall@5 (160)                           | 0.364                        | 0.260                              | 0.408                 |
+| LoCoMo in Japanese, all evidence within 1,000 / 4,000 (232)  | 0.483 / 0.716                | 0.108 / 0.603                      | 0.522 / 0.746         |
+| LoCoMo in English, the same questions                        | 0.634 / 0.871                | 0.767 / 0.927                      | 0.763 / 0.918         |
+| PrecisionMemBench text (`memories` only)                     | 59/77, ee 0.12               | not measured                       | 60/77, ee 0.12        |
+| PrecisionMemBench text with 60 LoCoMo sessions as noise      | 60/77, ee 0.16               | not measured                       | 60/77, ee 0.16        |
+| LoCoMo-dev, all evidence turns in the top 10 / 20 / 50 (760) | 0.807 / 0.851 / 0.925        | not measured                       | 0.813 / 0.858 / 0.920 |
+| LongMemEval-dev, all evidence in the top 10 / 20 / 50 (100)  | 0.760 / 0.850 / 0.890        | not measured                       | 0.760 / 0.840 / 0.890 |
 
-A Japanese translation of three LoCoMo development conversations (232 questions, not in the repository because of the license of LoCoMo) went from 0.108 / 0.478 / 0.603 / 0.711 to 0.526 / 0.634 / 0.746 / 0.810 of questions with every evidence turn within 1,000 / 2,000 / 4,000 / 8,000 tokens. The English original stayed level (0.767 / 0.841 / 0.927 / 0.957 to 0.772 / 0.845 / 0.914 / 0.948).
+The last four rows use fixed chunks in both engines.
+
+What this shows:
+
+- **Conversations and questions in another language improved.** funes-memory gained 15 questions of 72 over the better old run, swe-chat-zh 5 of 30, and Japanese questions over English logs 23 of 72 without `also`.
+- **Japanese text stored with `chunk: "auto"` was cut far too long before**, because the limit counted characters and not tokens. Against chunks that were short from the start the gain is small: 7 to 9 questions of 232.
+- **The gain on documents is not settled.** Against the old engine with fixed chunks the difference on LegalBench is +0.044 with a 95% interval of -0.029 to +0.115 (40 questions up, 31 down). Within the new engine, reading on adds 0.044 with an interval of -0.003 to 0.092.
+- PrecisionMemBench, LoCoMo-dev and LongMemEval-dev are level: at every depth the difference is at most five questions of 760 and two of 100, up in the first ranks and down in the last.
+
+The Japanese LoCoMo questions are a translation of three development conversations. They are not in the repository because of the license of LoCoMo.
 
 Rows read in D1 for one question, mean of 12 on Miniflare: 44,467 to 9,170 with 78,789 document chunks and 20,971 to 11,983 with a conversation bank.
 

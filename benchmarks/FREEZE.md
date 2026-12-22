@@ -48,3 +48,26 @@ All held-out suites are evaluated once from this frozen commit using an external
 - Report aggregate metrics only in `README.md` and `docs/benchmarks.md`; never commit raw held-out records or question text.
 - Record every leak, degradation, and discrepancy against dev parity checks honestly.
 - Do not modify `packages/core/src/` or defaults based on held-out scores.
+
+# Benchmark Freeze (Round 5)
+
+This section freezes round 5 before its held-out questions are opened. The rules above stay: nothing under `packages/core/src/`, no migration and no retrieval default changes because of a held-out score.
+
+- Core source SHA-256, same method as above: `4b6f86f2c065fc7d8246224203906030efda965ecbb25215b3f19af26b41efd0` (`4b6f86f2c065`, 40 files)
+- Core and migrations signature SHA-256, same method as above: `f3183dced9f5d20588f8e560c9aaf6113fd40122b9fa7e9633ea8a653717a240`
+- Models: local `multilingual-e5-base` and `BAAI/bge-reranker-base` (`scale: "logit"`), rerank `on`, no model call when storing, unlimited search budget
+- Configuration: `defaults` in `packages/core/src/settings.ts`, unmodified
+
+Every official question of four sets runs once with the full banks, in the new engine and in the engine of round 4 (`461ff3c`), and is scored by the scorer of the benchmark:
+
+| Set                 | Metric   | Questions | Never used in development                                         |
+| ------------------- | -------- | --------: | ----------------------------------------------------------------- |
+| `funes-memory`      | found@8  |       240 | 168                                                               |
+| `swe-chat-zh`       | found@8  |       100 | 70                                                                |
+| `swe-chat-pt`       | found@8  |        36 | 36                                                                |
+| LegalBench-RAG mini | recall@5 |       776 | 371 (by a hash of the ID; the other 405 are the development half) |
+
+- New engine: conversations through the session API with `frame: "exchange"`; documents with `chunk: "auto"` and `frame: true`.
+- Engine of round 4: conversations through the session API and as fixed 512-token chunks, both with `frame: true`; documents as fixed 512-token chunks. The better run of a set is its baseline.
+- Reported for each set: development, held-out and all questions, and a 95% bootstrap interval of the paired difference on the held-out questions. A set counts as improved only when that interval lies above zero.
+- `funes-memory`, `swe-chat-zh`, `swe-chat-pt` and LegalBench-RAG had held-out scores in the freeze of v2. Those scores were known when round 5 began; the questions and the per-question results were not read.
