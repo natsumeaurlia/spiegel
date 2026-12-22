@@ -1,6 +1,7 @@
 import type {
   SpiegelConfig,
   RuntimeConfig,
+  RetrievalConfig,
   CellMode,
   Settings,
   SqlDriver,
@@ -143,6 +144,16 @@ export const defaults: SpiegelConfig = {
     lazyDense: false,
     partitionMode: "scope",
   },
+  retrieval: {
+    vnextDecide: true,
+    facetPrune: true,
+    anchorSwap: true,
+    sourceSplit: false,
+    nameRescue: false,
+    nearBest: false,
+    highlights: false,
+    gear2Reflect: true,
+  },
 };
 /** Fits the Workers Free plan: small cron batches, one Vectorize namespace per visibility and fewer vectors. */
 export const freePreset = (): Partial<SpiegelConfig> => ({
@@ -228,6 +239,13 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
     legacyReads,
     cellMode,
   };
+  const retrieval: RetrievalConfig = {
+    ...defaults.retrieval!,
+    ...(stored.retrieval && typeof stored.retrieval === "object"
+      ? (stored.retrieval as Partial<RetrievalConfig>)
+      : undefined),
+    ...d.config?.retrieval,
+  };
   const auto_approve_agent_writes =
     typeof stored.autoApproveAgentWrites === "boolean"
       ? stored.autoApproveAgentWrites
@@ -245,6 +263,7 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
       ...stored,
       ...d.config,
       runtime,
+      retrieval,
       brief: nested(defaults.brief, stored.brief, d.config?.brief),
       autoApproveAgentWrites: auto_approve_agent_writes,
     } as SpiegelConfig,

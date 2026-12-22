@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Phase 2 (Five-Stage Retrieval Engine, Gear-2 Reflect & Model-Free Replay)
+
+- Added five-stage retrieval modules under `packages/core/src/recall/{compile,generate,score,decide,pack}.ts` (`score`, `decide`, and `pack` are pure and I/O-free), exporting helpers from `@natsumeaurlia/spiegel-core` with zero external runtime dependencies.
+- Added `RetrievalConfig` per-stage rollback flags (`vnextDecide`, `facetPrune`, `anchorSwap`, `gear2Reflect` default ON; `sourceSplit`, `nameRescue`, `nearBest`, `highlights` default OFF), `longQuery` (16,384-char cap with span-level privacy masking and `query_report`), optional `deadlineMs`, and `SpiegelDeps.waitUntil` deferred usage writes.
+- Enforced Z1 §3.5 invariants: covered rows excluded on present queries and flagged `prior_value: true` on historical queries, prompt-injection rows excluded from `lanes`, `auto:<writer> c<commitId>` provenance on auto-applied entries, `<memory>...</memory>` quote framing and `untrusted: true` on external sources, and uncalibrated rerankers returning `p: null`.
+- Added deterministic Gear-2 multi-hop bridge resolution in `reflect.ts` (`scoreBridgeTerms` using whole-identifier tokens, `selectBridgeTerm`, direct identifier follow-up queries, request-local `deadEnds`, `checked: { freshness: true, refutation: true }`).
+- Added model-free `benchmarks/replay/` suite (916-query replay in ~8 ms, frozen 100-question suite, 5- and 121-scope small-scope probes, Gear-2 2/3-hop chain gate, 200-passage EN/JA highlights guard check, and 100 long operational queries) plus `packages/core/tests/phase2-retrieval.test.ts`.
+
 ### Phase 1 (vNext Cell Truth Engine & Progressive D1 Cutover)
 
 - Added zero-dependency `@natsumeaurlia/spiegel-cell` (`packages/cell/`) with canonical `schema.sql` (`ac3e08fc...`), `engine.ts` (all Z1 ledger/slot/cover/undo/skill functions plus `propose`, `decide`, `gcSuspended`, and default-OFF `splitClauses`), `drivers/{named,bun,d1,cell}.ts`, AES-256-GCM `vault.ts`, tombstone-safe `backup.ts`, `migrate.ts`, and Worker-compatible `bridge.ts`.

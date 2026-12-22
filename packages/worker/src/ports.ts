@@ -266,7 +266,10 @@ function vectors(result: unknown, count: number, dims: number) {
       return mrlSlice(x.embedding, dims);
     });
 }
-export function service(e: Env) {
+export function service(
+  e: Env,
+  ctx?: { waitUntil(promise: Promise<unknown>): void },
+) {
   const free = e.SPIEGEL_TIER === "free",
     dims = Number(e.SPIEGEL_EMBEDDING_DIMS ?? (free ? 256 : 768));
   check([128, 256, 512, 768].includes(dims), "SPIEGEL_EMBEDDING_DIMS");
@@ -306,6 +309,7 @@ export function service(e: Env) {
       privacy: defaultPrivacy(db),
       scope: keysetPolicy({ partitionMode: config?.vector?.partitionMode }),
       cell: createCellBridge(db),
+      ...(ctx?.waitUntil ? { waitUntil: (p) => ctx.waitUntil(p) } : {}),
       config,
     };
   const ai = e.AI,

@@ -46,7 +46,32 @@ export {
   extractLabels,
 } from "./text";
 export { personalizedPageRank, buildGraph } from "./recall/graph";
-export { reflect } from "./recall/reflect";
+export { reflect, scoreBridgeTerms, selectBridgeTerm } from "./recall/reflect";
+export {
+  compile,
+  detectQueryShape,
+  detectSourceClauses,
+  estimateQueryTokens,
+  MAX_LONG_QUERY_CHARS,
+} from "./recall/compile";
+export {
+  buildStageCandidates,
+  estimatePassageTokens,
+  extractSubjectNames,
+  fuzzyCorrectName,
+  inferStance,
+  pairConversationTurns,
+} from "./recall/generate";
+export {
+  scoreCandidates,
+  shrinkParams,
+  fusedRankScore,
+  calibratedOrder,
+  calibratedProb,
+  sigmoid,
+} from "./recall/score";
+export { decide } from "./recall/decide";
+export { pack, extractHighlights, calendarWindow } from "./recall/pack";
 export {
   classifyDense,
   excerpt,

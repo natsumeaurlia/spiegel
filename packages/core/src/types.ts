@@ -15,6 +15,7 @@ export interface SpiegelDeps {
   agentMemory?: AgentMemoryPort;
   proposals?: ProposalSink;
   cell?: CellBridgePort;
+  waitUntil?: (promise: Promise<unknown>) => void;
   config?: Partial<SpiegelConfig>;
 }
 
@@ -379,6 +380,18 @@ export interface RecallRequest {
   drilldown?: boolean;
   /** Preserve verbatim bodies without truncation when enforcing token budgets. */
   spanPreserve?: boolean;
+  /** Caller-supplied retrieval shape hint (`point`, `set`, `timeline`, `standing`, `infer`). */
+  shape?: QueryShape;
+  /** Caller-supplied facet labels/clauses for deterministic plan compilation. */
+  facets?: string[];
+  /** Caller-supplied entity/subject names for exact facet matching. */
+  names?: string[];
+  /** Allow long operational queries up to 16,384 UTF-16 code units with span-level privacy masking. */
+  longQuery?: boolean;
+  /** Return highlights-first excerpts with declared `omitted` sentence and guard counts. */
+  highlights?: boolean;
+  /** Optional per-request retrieval deadline in milliseconds before external model calls are skipped. */
+  deadlineMs?: number;
   explain?: boolean;
   /** Keys of the user a shared token acts for. They narrow the token's keys and never add to them. */
   audience?: string[];
@@ -406,7 +419,146 @@ export interface ReflectResult {
   grounded: boolean;
   abstained: RecallResult["abstained"];
   match_confidence: RecallResult["match_confidence"];
+  status?: "grounded" | "partial" | "abstained";
+  covered?: string[];
+  missing?: string[];
+  bridge_terms?: string[];
+  checked?: { freshness: boolean; refutation: boolean };
   degraded: RecallResult["degraded"] & { reflect: boolean };
+}
+
+export type QueryShape = "point" | "set" | "timeline" | "standing" | "infer";
+export type PassageStance =
+  "decided" | "rejected" | "proposed" | "open" | "fact" | "unknown";
+export interface QueryFacet {
+  id: number;
+  text: string;
+  units: string[];
+  kind: "content" | "source";
+}
+export interface QueryReport {
+  masked: { kind: string; count: number }[];
+  dropped_chars: number;
+  identifiers?: string[];
+  paths?: string[];
+  error_signatures?: string[];
+  embed_text_tokens?: number;
+  rerank_text_tokens?: number;
+}
+export interface RecallPlan {
+  safe: string;
+  held: boolean;
+  holdReason?: "dictionary_unavailable" | "no_clues";
+  facets: QueryFacet[];
+  shape: QueryShape;
+  history: boolean;
+  asOf: number | null;
+  time?: { from: number | null; to: number | null; tz: string };
+  names: string[];
+  identifiers: string[];
+  paths: string[];
+  errorSignatures: string[];
+  quotes: string[];
+  dates: string[];
+  question: string;
+  embedText: string;
+  rerankText: string;
+  report: QueryReport;
+}
+export interface HighlightOmitted {
+  sentences: number;
+  guards: number;
+}
+export interface KindCalibration {
+  n: number;
+  lambda: number;
+  b: number;
+  T: number;
+  alpha: number;
+  beta: number;
+  gamma: number;
+  tau: number;
+  auc: number;
+}
+export interface StageCand {
+  id: number;
+  source: string;
+  origin: string;
+  seq: number | null;
+  kind: string;
+  title?: string;
+  text?: string;
+  rank: Record<string, number>;
+  lnE: number;
+  logit: number | null;
+  exactIdent: boolean;
+  covers: number[];
+  existingRule?: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | null;
+  floorDrop?: boolean;
+  stance?: PassageStance;
+  authority?: Authority;
+  proposedBy?: string | null;
+  commitId?: number | null;
+  scope?: string;
+  at?: number | null;
+  validFrom?: number | null;
+  validUntil?: number | null;
+  lifecycle?: Lifecycle;
+  coveredBy?: number | null;
+  external?: boolean;
+  priorValue?: boolean;
+  directProof?: boolean;
+  drilled?: boolean;
+  conflicts?: number[];
+}
+export interface ScoredCand extends StageCand {
+  fused: number;
+  order: number;
+  p: number | null;
+  calibrated: boolean;
+}
+export interface PackedRecallItem {
+  id: number;
+  lane:
+    "evidence" | "context" | "scheduled" | "open" | "standing" | "conflicts";
+  facets: number[];
+  at: number | null;
+  stance: PassageStance;
+  origin: string;
+  text: string;
+  provenance?: string;
+  untrusted?: boolean;
+  prior_value?: boolean;
+  omitted?: HighlightOmitted;
+  expand?: string;
+}
+export interface RecallLanes {
+  evidence: PackedRecallItem[];
+  context: PackedRecallItem[];
+  scheduled: PackedRecallItem[];
+  open: PackedRecallItem[];
+  standing: PackedRecallItem[];
+  conflicts: [number, number][];
+}
+export interface RetrievalConfig {
+  /** Use the Phase 2 5-stage decide/pack path (false rolls back to legacy v3 gate). */
+  vnextDecide: boolean;
+  /** Demote same-facet competitors trailing the anchor by >= 3 logits to context. */
+  facetPrune: boolean;
+  /** Swap anchor when a non-admitted candidate leads by >= 3 logits and covers a facet. */
+  anchorSwap: boolean;
+  /** Split source-identifying clauses from content terms (OFF until 4-kind parity). */
+  sourceSplit: boolean;
+  /** Rescue abstentions using subject-name matches (OFF by default). */
+  nameRescue: boolean;
+  /** Expand with near-best candidates within 1 logit on AUC >= 0.85 kinds (OFF by default). */
+  nearBest: boolean;
+  /** Emit highlights-first excerpts with declared omitted sentence and guard counts. */
+  highlights: boolean;
+  /** Enable deterministic Gear-2 bridge-term + freshness/refutation reflect. */
+  gear2Reflect: boolean;
+  /** Optional default retrieval deadline in milliseconds. */
+  deadlineMs?: number;
 }
 
 export interface RecallResult {
@@ -420,6 +572,11 @@ export interface RecallResult {
   independent_evidence_count: number;
   strategy: "hybrid" | "identifier" | "time";
   time_intent: TimeIntent | null;
+  status?: "grounded" | "partial" | "abstained";
+  covered?: string[];
+  missing?: string[];
+  lanes?: RecallLanes;
+  query_report?: QueryReport;
   degraded: {
     dense: boolean;
     rerank: boolean;
@@ -1158,6 +1315,8 @@ export interface SpiegelConfig {
   /** Work one cron run may do. The `free` preset fits the Workers Free plan. */
   runtime?: RuntimeConfig;
   vector?: VectorConfig;
+  /** Phase 2 5-stage retrieval controls and per-stage rollback flags. */
+  retrieval?: RetrievalConfig;
   /** Default value for auto-approving clean MCP/agent writes when unset in sp_settings.config_json. */
   autoApproveAgentWrites?: boolean;
 }

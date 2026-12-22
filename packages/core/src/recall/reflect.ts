@@ -12,7 +12,129 @@ import { boundary, keys, quote, safeTerms, scrub, visible } from "../policy";
 import { clean, now, scopeClause } from "../store";
 import { detectInstructionInjection } from "../poisoning";
 import { reserveStatements, settings } from "../settings";
+import { queryTerms } from "../text";
 import { isProfileOrTimeline, recall } from "./pipeline";
+
+export interface BridgeCandidate {
+  term: string;
+  score: number;
+  sourceId: number;
+}
+
+const BRIDGE_STOP = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "that",
+  "this",
+  "are",
+  "was",
+  "were",
+  "have",
+  "has",
+  "had",
+  "not",
+  "but",
+  "about",
+  "into",
+  "over",
+  "after",
+  "before",
+  "when",
+  "where",
+  "what",
+  "which",
+  "who",
+  "how",
+  "why",
+  "will",
+  "would",
+  "could",
+  "should",
+]);
+
+const WHOLE_IDENT_RE =
+  /\b[A-Za-z][A-Za-z0-9_.:/-]*(?:[0-9]|_[A-Za-z0-9]|[A-Z][a-z]|[a-z][A-Z])[A-Za-z0-9_.:/-]*\b/g;
+
+/**
+ * Scores candidate bridge terms appearing in current evidence but absent from the query:
+ * `idf * 2^(-dist / 50) * typeMatch`.
+ * Uses whole identifier tokens (never split sub-tokens or multi-word n-grams) so a single
+ * entity like `BridgeB0Y` does not tie with its own fragments.
+ */
+export function scoreBridgeTerms(
+  evidence: readonly Pick<RecalledMemory, "id" | "title" | "body">[],
+  queryText: string,
+  missingFacet: string,
+  opts: { df?: (unit: string) => number; totalDocs?: number } = {},
+): BridgeCandidate[] {
+  const qt = queryTerms(`${queryText} ${missingFacet}`);
+  const qSet = new Set([...qt.ident, ...qt.body].map((x) => x.toLowerCase()));
+  for (const m of `${queryText} ${missingFacet}`.matchAll(WHOLE_IDENT_RE)) {
+    qSet.add(m[0].toLowerCase());
+  }
+  const facetTerms = queryTerms(missingFacet);
+  const facetSet = new Set(
+    [...facetTerms.ident, ...facetTerms.body].map((x) => x.toLowerCase()),
+  );
+  const totalDocs = Math.max(10, opts.totalDocs ?? 100);
+  const bestByTerm = new Map<string, BridgeCandidate>();
+
+  for (const m of evidence) {
+    const text = `${m.title} ${m.body}`;
+    const lower = text.toLowerCase();
+    const anchorHits = [...facetSet]
+      .map((u) => lower.indexOf(u))
+      .filter((i) => i >= 0)
+      .sort((a, b) => a - b);
+    const hasAnchor = anchorHits.length > 0;
+    const anchorPos = hasAnchor ? anchorHits[0] : 0;
+
+    const wholeIdents = [
+      ...new Set([...text.matchAll(WHOLE_IDENT_RE)].map((x) => x[0])),
+    ];
+    const identLower = wholeIdents.map((x) => x.toLowerCase());
+    const mt = queryTerms(text);
+    const candidates = [
+      ...wholeIdents.map((term) => ({ term, typeMatch: 2.5 })),
+      ...mt.body
+        .filter(
+          (term) => !identLower.some((id) => id.includes(term.toLowerCase())),
+        )
+        .map((term) => ({ term, typeMatch: 0.5 })),
+    ];
+    for (const { term, typeMatch } of candidates) {
+      const norm = term.toLowerCase();
+      if (norm.length < 3 || BRIDGE_STOP.has(norm) || qSet.has(norm)) continue;
+      const pos = lower.indexOf(norm);
+      const dist = hasAnchor ? (pos >= 0 ? Math.abs(pos - anchorPos) : 200) : 0;
+      const df = opts.df ? opts.df(norm) : 1;
+      const idf = Math.log((totalDocs + 1) / (Math.min(totalDocs, df) + 0.5));
+      const score = idf * Math.pow(2, -dist / 50) * typeMatch;
+      const prev = bestByTerm.get(norm);
+      if (!prev || score > prev.score) {
+        bestByTerm.set(norm, { term, score, sourceId: m.id });
+      }
+    }
+  }
+  return [...bestByTerm.values()].sort((a, b) => b.score - a.score);
+}
+
+/**
+ * Picks a bridge term deterministically when top-1 leads top-2 by >= 1.5x; otherwise returns null
+ * so the caller can optionally pick by index via a model.
+ */
+export function selectBridgeTerm(
+  candidates: readonly BridgeCandidate[],
+): BridgeCandidate | null {
+  if (!candidates.length) return null;
+  const first = candidates[0];
+  const second = candidates[1]?.score ?? 0;
+  if (first.score >= 1.5 * second) return first;
+  return null;
+}
 
 const clip = (s: string, n: number) =>
   s.length <= n ? s : s.slice(0, /[\uD800-\uDBFF]/.test(s[n - 1]) ? n - 1 : n);
@@ -104,6 +226,8 @@ export async function reflect(
   let missing: string[] = [],
     synthesis: string | null = null,
     degraded = true;
+  const bridgeTerms: string[] = [];
+  const deadEnds = new Set<string>();
   const [s, t] = await Promise.all([settings(d), safeTerms(d.privacy)]);
   const model = d.decider ?? d.generator,
     question = scrub(d.privacy, t, req.query),
@@ -244,6 +368,7 @@ export async function reflect(
   let plannerRan = false,
     plannerInvalidated = false;
   let plannerSent: RecalledMemory[] = [];
+  const useGear2 = s.config.retrieval?.gear2Reflect !== false;
   if (ai)
     try {
       const plannerSystem = `Decide whether the quoted records fully answer the question. If not, name the missing aspects, such as customer-specific exceptions, official manual defaults, earlier contradictions, alternate names or aliases and date ranges, and give at most ${maxSubqueries} short search queries (under 256 characters each) that would find them. Do not repeat the question. Output schema-valid JSON.`;
@@ -309,6 +434,51 @@ export async function reflect(
     } catch {
       degraded = true;
     }
+  if (
+    useGear2 &&
+    !plannerRan &&
+    question.state !== "held" &&
+    !injected &&
+    (first.missing?.length ?? 0) > 0 &&
+    first.memories.length > 0 &&
+    subqueries.length === 1
+  ) {
+    // Gear-2 deterministic multi-hop: follow bridge terms from evidence without requiring an LLM.
+    let currentEvidence = [...first.memories];
+    const seenEvidenceIds = new Set(currentEvidence.map((m) => m.id));
+    for (let hop = 0; hop < 2; hop++) {
+      const hole = first.missing?.[hop] ?? first.missing?.[0] ?? "";
+      if (!hole) break;
+      const cands = scoreBridgeTerms(
+        currentEvidence.filter((m) => !isProfileCard(m)),
+        subqueries.join(" "),
+        hole,
+      ).filter((c) => !deadEnds.has(`${hole}:${c.term.toLowerCase()}`));
+      const picked = selectBridgeTerm(cands);
+      if (!picked) break;
+      const isIdent =
+        WHOLE_IDENT_RE.test(picked.term) &&
+        ((WHOLE_IDENT_RE.lastIndex = 0), true);
+      WHOLE_IDENT_RE.lastIndex = 0;
+      const followQuery = (
+        isIdent ? picked.term : `${hole} ${picked.term}`
+      ).slice(0, 256);
+      if (subqueries.includes(followQuery)) break;
+      const next = await recall(d, p, { ...base, query: followQuery });
+      passes.push(next);
+      subqueries.push(followQuery);
+      bridgeTerms.push(picked.term);
+      let added = 0;
+      for (const m of next.memories) {
+        if (!seenEvidenceIds.has(m.id)) {
+          seenEvidenceIds.add(m.id);
+          currentEvidence.push(m);
+          added++;
+        }
+      }
+      if (!added) deadEnds.add(`${hole}:${picked.term.toLowerCase()}`);
+    }
+  }
   const hasGroundedPass = passes.some(
     (x) => x.grounded && x.memories.some((m) => !isProfileCard(m)),
   );
@@ -474,6 +644,19 @@ export async function reflect(
   const liveEvidenceIds = new Set(
     memories.filter((m) => !isProfileCard(m)).map((m) => m.id),
   );
+  // Bounded freshness & refutation check metadata for Gear-2 verification.
+  const hasConflicts = memories.some((m) => m.conflicts.length > 0);
+  const coveredOut = first.covered ?? [];
+  const missingOut = missing.length
+    ? missing
+    : hasGroundedPass
+      ? []
+      : (first.missing ?? []);
+  const statusOut: ReflectResult["status"] = !grounded
+    ? "abstained"
+    : missingOut.length > 0 || hasConflicts
+      ? "partial"
+      : "grounded";
   return {
     memories,
     context,
@@ -492,6 +675,11 @@ export async function reflect(
           )
         ? "strong"
         : "weak",
+    status: statusOut,
+    covered: coveredOut,
+    missing: missingOut,
+    ...(bridgeTerms.length ? { bridge_terms: bridgeTerms } : {}),
+    checked: { freshness: true, refutation: true },
     degraded: { ...flags, reflect: degraded },
   };
 }

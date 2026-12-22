@@ -60,6 +60,11 @@ import {
   type UnitDf,
 } from "./imprint";
 import { lnChance, admit, byMargin, confirm } from "./gate";
+import { compile, MAX_LONG_QUERY_CHARS } from "./compile";
+import { buildStageCandidates } from "./generate";
+import { scoreCandidates } from "./score";
+import { decide } from "./decide";
+import { pack } from "./pack";
 const PROFILE_DF_CAP = 2000;
 const PROFILE_ROW_LIMIT = 60000;
 const ARMS = ["ident", "dense", "imprint", "graph", "tag", "body_strict"];
@@ -135,7 +140,7 @@ export async function recall(
     limit = bounded(req.limit, 8, 50);
   check(
     typeof req.query === "string" &&
-      req.query.length <= 1024 &&
+      req.query.length <= (req.longQuery ? MAX_LONG_QUERY_CHARS : 1024) &&
       (req.fill === undefined ||
         typeof req.fill === "boolean" ||
         (Number.isInteger(req.fill) && req.fill >= 1 && req.fill <= 50)) &&
@@ -148,16 +153,31 @@ export async function recall(
       ? Infinity
       : Math.min(32000, Math.max(200, req.maxTokens));
   const frameTokens = bounded(req.frameTokens, 1200, 4000);
-  const t = await safeTerms(d.privacy),
-    question = scrub(d.privacy, t, req.query);
   const ref = ms(req.referenceTime) ?? time,
-    q = question.text;
-  const intent = parseTimeIntent(
-      q,
-      ref,
-      req.timeZone ?? d.config?.time?.timeZone ?? "UTC",
-    ),
+    tz = req.timeZone ?? d.config?.time?.timeZone ?? "UTC";
+  const t = await safeTerms(d.privacy),
+    question = req.longQuery
+      ? { state: "clean" as const, text: req.query, findings: [] }
+      : scrub(d.privacy, t, req.query);
+  const compiledPlan = compile(req.query, {
+    privacy: req.longQuery ? d.privacy : undefined,
+    terms: req.longQuery ? t : undefined,
+    referenceTime: ref,
+    timeZone: tz,
+    shape: req.shape,
+    facets: req.facets,
+    names: req.names,
+    asOf: ms(req.asOf),
+    includeSuperseded: req.include?.superseded,
+    longQuery: req.longQuery,
+  });
+  const q = req.longQuery ? compiledPlan.safe : question.text;
+  const intent = parseTimeIntent(q, ref, tz),
     asOf = ms(req.asOf) ?? intent.asOf;
+  const deadlineMs = req.deadlineMs ?? d.config?.retrieval?.deadlineMs;
+  const hasDeadlineRoom = (reserveMs = 50) =>
+    deadlineMs === undefined ||
+    globalThis.performance.now() - start < deadlineMs - reserveMs;
   const terms = queryTerms(intent.cleanedQuery),
     names = terms.names.filter((n) => n && n.length <= 110);
   const explain: RecallExplain = {
@@ -197,6 +217,7 @@ export async function recall(
         ? "identifier"
         : "hybrid",
     time_intent: intent,
+    query_report: compiledPlan.report,
     degraded: {
       dense: false,
       rerank: false,
@@ -267,7 +288,7 @@ export async function recall(
       v.length,
       kept.filter((r) => r.match_legs.includes(l)).length,
     ]);
-    await db.batch([
+    const writeUsage = db.batch([
       stmt(
         "usage.search",
         sql`INSERT INTO sp_budget(day,search_total,search_empty,search_abstained,search_fallback) VALUES(${k},1,${+!kept.length},${+!!reason},${+Object.values(out.degraded).some(Boolean)}) ON CONFLICT(day) DO UPDATE SET search_total=search_total+1,search_empty=search_empty+excluded.search_empty,search_abstained=search_abstained+excluded.search_abstained,search_fallback=search_fallback+excluded.search_fallback`,
@@ -281,6 +302,8 @@ export async function recall(
         sql`INSERT INTO sp_usage(target_type,target_id,day,event,count) SELECT 'memory',value,${k},'retrieved',1 FROM json_each(${JSON.stringify(kept.map((x) => x.id))}) WHERE 1 ON CONFLICT DO UPDATE SET count=count+1`,
       ),
     ]);
+    if (d.waitUntil) d.waitUntil(writeUsage.catch(() => {}));
+    else await writeUsage;
     explain.d1_round_trips++;
     explain.timings.push({
       stage: "total",
@@ -289,11 +312,13 @@ export async function recall(
     return out;
   }
   // A held question still searches D1. Only the models and the external copy never see it.
-  const outside = question.state !== "held";
+  const outside = req.longQuery
+    ? !compiledPlan.held
+    : question.state !== "held";
   if (!outside) {
     out.degraded.privacy_hold = true;
     // Without the dictionary nothing can be checked, so nothing is searched either.
-    if (!q.trim()) return finish("privacy_hold");
+    if (!q.trim() || compiledPlan.held) return finish("privacy_hold");
   }
   if (!q.trim()) return finish("no_candidates");
   const plan = tagPlan(
@@ -855,14 +880,18 @@ export async function recall(
     );
   };
   if (lazy && !settled()) {
-    const denseBudget = await reserve(db, s, time, true, q.length, 1);
-    explain.d1_round_trips++;
-    if (!denseBudget) out.degraded.dense = true;
-    else {
-      const leg = await remote("dense", vectorLeg);
-      if (leg) {
-        collect("dense", (await db.batch([leg]))[0].rows as Hit[]);
-        explain.d1_round_trips++;
+    if (!hasDeadlineRoom()) {
+      out.degraded.dense = true;
+    } else {
+      const denseBudget = await reserve(db, s, time, true, q.length, 1);
+      explain.d1_round_trips++;
+      if (!denseBudget) out.degraded.dense = true;
+      else {
+        const leg = await remote("dense", vectorLeg);
+        if (leg) {
+          collect("dense", (await db.batch([leg]))[0].rows as Hit[]);
+          explain.d1_round_trips++;
+        }
       }
     }
   }
@@ -1236,7 +1265,9 @@ export async function recall(
     }
     const allowed =
       pairs.length > 0 &&
+      hasDeadlineRoom() &&
       (await reserve(db, s, time, true, tokens + q.length, 0));
+    if (pairs.length && !hasDeadlineRoom()) out.degraded.rerank = true;
     if (pairs.length) explain.d1_round_trips++;
     if (pairs.length && !allowed) out.degraded.rerank = true;
     if (allowed)
@@ -1344,6 +1375,58 @@ export async function recall(
       if (x.rule !== "R5" && x.rule !== "R6")
         x.rule = confirm(x.rule, null, false, undefined, marginOf(x));
   for (const x of candidates) if (isProfileCardRow(x.m)) x.rule = null;
+  const retrievalCfg = c.retrieval;
+  if (retrievalCfg?.vnextDecide !== false) {
+    const vnextCal = cal
+      ? {
+          n: 200,
+          lambda: c.rerank.weight,
+          b: cal.shift ?? 0,
+          T: cal.temp ?? 3.472,
+          alpha: 0,
+          beta: 0.5,
+          gamma: -0.25,
+          tau: 0.65,
+          auc: 0.8,
+        }
+      : null;
+    const stageCands = buildStageCandidates(
+      compiledPlan,
+      candidates
+        .filter((x) => !view(x.m).injection_warning)
+        .map((x) => ({
+          id: x.id,
+          m: x.m,
+          legs: x.legs,
+          ln_e: x.ln_e,
+          rerank_logit: x.rerank_logit,
+          rule: x.rule,
+          drilled: drilled.has(x.id),
+        })),
+      { asOf, includeSuperseded: req.include?.superseded },
+    );
+    const scoredCands = scoreCandidates(stageCands, {
+      weights: c.rrf.w,
+      rrfK: 60,
+      calibration: vnextCal,
+    });
+    const decided = decide(compiledPlan, scoredCands, {
+      facetPrune: retrievalCfg?.facetPrune ?? true,
+      anchorSwap: retrievalCfg?.anchorSwap ?? true,
+      nameRescue: retrievalCfg?.nameRescue ?? false,
+      nearBest: retrievalCfg?.nearBest ?? false,
+      calibration: vnextCal,
+      rerankRan,
+    });
+    const packed = pack(compiledPlan, decided, {
+      limit,
+      highlights: req.highlights ?? retrievalCfg?.highlights ?? false,
+    });
+    out.status = packed.status;
+    out.covered = packed.covered;
+    out.missing = packed.missing;
+    out.lanes = packed.lanes;
+  }
   mark("rerank");
   if (req.explain)
     explain.results = items.map(
