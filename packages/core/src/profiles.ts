@@ -1,8 +1,34 @@
 import type { SpiegelDeps, Principal, Settings } from "./types";
 import { sql, stmt, read, hash, bounded, day } from "./driver";
-import { type Row, boundary, quote } from "./policy";
+import { type Row, boundary, quote, visible } from "./policy";
 import { store, now } from "./store";
 import { reserve } from "./settings";
+import { invented } from "./grounding";
+/** How this night's cards are stored. Where nobody asks first they apply at once and replace the ones in view. */
+export interface Night {
+  auto: boolean;
+  run: string;
+  cards: { id: number; title: string; is_internal: number }[];
+}
+export const shownCards = (d: SpiegelDeps, p: Principal, key: string) =>
+  read<Night["cards"][number]>(
+    d.db,
+    stmt(
+      "night.cards",
+      sql`SELECT m.id,m.title,m.is_internal FROM sp_memories m WHERE m.scope_key=${key} AND m.kind='card' AND m.origin='dream' AND ${visible(d, p)}`,
+      "visible",
+    ),
+  );
+export const cardStatus = (
+  night: Night,
+  title: string,
+  isInternal: number,
+) => ({
+  status: night.auto ? undefined : ("proposed" as const),
+  supersedes: night.cards
+    .filter((x) => x.title === title && +!!x.is_internal === isInternal)
+    .map((x) => x.id),
+});
 type Card = { profile: string; timeline: string };
 const sections: Record<string, string> = {
   preference: "Preferences",
@@ -104,14 +130,18 @@ async function generate(d: SpiegelDeps, s: Settings, members: Row[]) {
     });
     const items = (v: unknown) =>
       (Array.isArray(v) ? v : [])
-        .filter((x): x is string => typeof x === "string" && !!x.trim())
+        .filter(
+          (x): x is string =>
+            typeof x === "string" && !!x.trim() && !invented(input, x),
+        )
         .map((x) => "- " + x.trim().slice(0, 200));
     const events = (Array.isArray(a.timeline) ? a.timeline : [])
       .filter(
         (e) =>
           /^\d{4}-\d\d-\d\d$/.test(e?.date) &&
           typeof e.event === "string" &&
-          e.event.trim(),
+          e.event.trim() &&
+          !invented(input, e.event),
       )
       .map((e) => e.date + ": " + e.event.trim().slice(0, 200));
     return {
@@ -143,6 +173,7 @@ export async function consolidateProfiles(
   scopeKey: string,
   members: Row[],
   s: Settings,
+  night: Night = { auto: false, run: "", cards: [] },
 ): Promise<{ profiles: number; timelines: number }> {
   const made = { profiles: 0, timelines: 0 };
   if (s.config.profiles?.enabled === false) return made;
@@ -198,12 +229,14 @@ export async function consolidateProfiles(
           title,
           body: ai?.[k] || base[k],
           tags: ["card:" + k],
-          status: "proposed",
+          ...cardStatus(night, title, isInternal),
         },
         {
           origin: "dream",
           fingerprint: fps[i],
           members: pinned,
+          requireAutoApprove: night.auto,
+          run: night.run,
           ...(isInternal ? { forceInternal: true } : {}),
         },
       );

@@ -10,11 +10,11 @@ It aims to return the memories that matter and nothing else. Recall combines ide
 
 - Hybrid recall with rank fusion, personalized PageRank over entities and a scale-invariant evidence gate (`fill` context tier and `frame` neighbor framing opt-in).
 - Memory kinds for rules, denials, decisions, exceptions, facts, preferences, observations and handoffs, with revisions, validity intervals and supersession.
-- Briefings for the start of an agent session, with a stable prefix for prompt caching.
-- Nightly consolidation that proposes links (with confidence and evidence notes), summaries and cards for review.
-- Cloudflare-native structured decisions (`/api/decide`), online trajectory audits (`/api/audit-trajectory`, MCP `spiegel_audit_trajectory`) and salience-filtered session distillation (`/api/distill`, MCP `spiegel_distill`) powered by Workers AI (`SPIEGEL_DECISION_MODEL`).
-- Privacy redaction before storage, embedding or model calls, and poisoning checks that route suspicious writes to review.
-- Dashboard with a knowledge graph, live recall with gate evidence, review queue and settings.
+- Briefings for the start of an agent session, separating person-approved rules from learned automatic rules (`sp_commits` / `undo`) with a stable prefix for prompt caching.
+- Nightly consolidation that updates grounded profile/timeline cards immediately in `auto` scopes (or proposes links, summaries and cards in opt-in `approve` scopes).
+- Cloudflare-native structured decisions (`/api/decide`), online trajectory audits (`/api/audit-trajectory`, MCP `spiegel_audit_trajectory`) and grounding-checked session distillation (`/api/distill`, MCP `spiegel_distill`) powered by Workers AI (`SPIEGEL_DECISION_MODEL`).
+- Privacy redaction before storage, embedding or model calls, zero-approval ground+sheet layering (`sp_covers` + `undo`), skill `runnable()` checks, and poisoning checks that route suspicious writes to review.
+- Dashboard with a knowledge graph, live recall with gate evidence, Learned automatically / Undo / Lock views, Waiting for a person queue, opt-in approve scopes and settings.
 - CLI and a Tasklog plugin (in-process SDK, service binding or remote MCP).
 
 ## Benchmarks and comparison

@@ -415,8 +415,13 @@ function target(args: unknown) {
 }
 /** A tool's result never reaches memory text; the call becomes one line. A tool turn's content is its result. */
 function render(t: Pick<TurnRow, "role" | "content" | "tool_calls_json">) {
+  // A line inside a turn that looks like the start of another speaker's turn moves in by one space.
+  const content = t.content.replace(
+    /^(?=(?:user|assistant|system|tool|developer|ユーザー|アシスタント|用户|助手)\s*[:：])/gimu,
+    " ",
+  );
   const lines =
-    t.role !== "tool" && t.content.trim() ? [t.role + ": " + t.content] : [];
+    t.role !== "tool" && content.trim() ? [t.role + ": " + content] : [];
   for (const c of toolCalls(t.tool_calls_json))
     lines.push(`[tool: ${c.name}${target(c.arguments)}]`);
   return lines.join("\n");
@@ -1272,9 +1277,11 @@ async function flushSession(
       const isLastOfBatch = idx === units.length - 1;
       const nextFlushedSeq = isLastOfBatch ? upto : u.endSeq;
       const isSystemFlush = p.ref === "system";
+      // Turns saved before writers were recorded answer to the job itself. Internal scopes still ask.
       const unitForcedByAuthor =
         isSystemFlush &&
-        (!u.author || (!!fresh.is_internal && u.author.kind === "agent"));
+        !!fresh.is_internal &&
+        (!u.author || u.author.kind === "agent");
       const unitPrincipal: Principal =
         isSystemFlush && u.author && !unitForcedByAuthor
           ? {
@@ -1318,6 +1325,7 @@ async function flushSession(
           forceOwnerRef: fresh.owner_ref,
           requireScopeMatch: true,
           requireAutoApprove: unitStatus === undefined,
+          run: "flush:" + fresh.id + ":" + nextBatch,
           author: u.author?.ref ?? null,
           actorIndependentKey: true,
           extraGuard,
@@ -1413,7 +1421,7 @@ async function flushSession(
   }
 }
 
-/** Learns from sessions that went quiet. Results stay proposed by default; when auto_approve_agent_writes is enabled, eligible clean flushes without an explicit proposed mark may be approved. */
+/** Learns from sessions that went quiet. What it stores applies at once and can be undone by run; a scope that asks first, an explicit proposed mark or a privacy hold keeps it for a person. */
 export async function flushDueSessions(
   d: SpiegelDeps,
   opts: {
@@ -1974,7 +1982,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       ss.push(
         put(
           "session.author",
-          sql`INSERT OR IGNORE INTO sp_session_authors(session_pk,seq_from,ref,kind,approves) SELECT s.id,s.last_seq-${fresh.length - 1},${p.ref},${p.kind},${canApprove} FROM sp_sessions s WHERE ${turnGuard} AND (${p.ref}||char(0)||${p.kind}||char(0)||${canApprove}) IS NOT (SELECT a.ref||char(0)||a.kind||char(0)||a.approves FROM sp_session_authors a WHERE a.session_pk=s.id ORDER BY a.seq_from DESC LIMIT 1)`,
+          sql`INSERT OR IGNORE INTO sp_session_authors(session_pk,seq_from,ref,kind,approves) SELECT s.id,s.last_seq-${fresh.length - 1},${p.ref},${p.kind},${canApprove} FROM sp_sessions s WHERE ${turnGuard} AND (${p.ref}||char(0)||${p.kind}||char(0)||CAST(${canApprove} AS INTEGER)) IS NOT (SELECT a.ref||char(0)||a.kind||char(0)||a.approves FROM sp_session_authors a WHERE a.session_pk=s.id ORDER BY a.seq_from DESC LIMIT 1)`,
         ),
       );
       for (const [i, m] of fresh.entries()) {

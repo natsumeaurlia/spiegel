@@ -102,22 +102,35 @@ test("the plugin's MCP mode keeps its contract with /mcp", async () => {
       }),
     );
     const id = old.memories[0].id as number;
-    // P1: a write via the plugin waits for a person, whatever the instance setting says.
-    const saved = await s.remote.retain(member, {
+    const change = {
       scope: "space",
       body: "The amber beacon listens on port 9555.",
       kind: "decision",
-      supersedes: [id],
-    } as any);
-    expect(saved.memories[0].status).toBe("proposed");
-    // P2: a field /mcp does not publish is dropped without an error and closes nothing.
-    expect(saved.superseded).toBe(0);
+      supersedes: [{ id, version: 1 }],
+    } as const;
+    // P1: the scope's mode decides. Unset, a write via the plugin applies at once, and one call takes it back.
+    const saved = await s.remote.retain(member, change as any);
+    expect(saved).toMatchObject({ superseded: 1, previous_id: id });
+    expect(saved.memories[0].status).toBe("approved");
+    expect(
+      await s.remote.undo(member, { commit: saved.commit_id! }),
+    ).toMatchObject({ restored: [id] });
+    // P2: the old row was never written to.
     expect(
       s.raw.query("SELECT lifecycle FROM sp_memories WHERE id=?").get(id),
     ).toEqual({ lifecycle: "current" });
     expect(
       s.raw.query("SELECT count(*) n FROM sp_edges").get() as object,
     ).toEqual({ n: 0 });
+    // In a scope that waits, the same write is a proposal and hides nothing.
+    await s.send("/api/scopes/mode", s.owner, {
+      scope: "space",
+      review_mode: "approve",
+      expected: "auto",
+    });
+    expect(
+      (await s.remote.retain(member, change as any)).memories[0].status,
+    ).toBe("proposed");
     // P3: ungrounded candidates are not mixed in unless the caller asks for them.
     const hit = await s.remote.recall(member, { query: "amber beacon port" });
     expect(hit.memories.map((m) => m.id)).toEqual([id]);
@@ -163,7 +176,12 @@ test("tool names and fields of /mcp stay as published", async () => {
         ],
       ]),
     );
-    expect(fields).toMatchSnapshot();
+    // Phase 0.5 adds one tool and one field. The rest stays as published.
+    const { undo, ...rest } = fields as Record<string, string[]>;
+    expect(undo).toEqual(["commit,memory,run", ""]);
+    const before = rest.retain[0].replace(",supersedes", "");
+    expect(before).not.toBe(rest.retain[0]);
+    expect({ ...rest, retain: [before, rest.retain[1]] }).toMatchSnapshot();
   } finally {
     s.done();
   }

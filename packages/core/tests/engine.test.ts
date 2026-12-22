@@ -325,6 +325,11 @@ test("stale remote writes and retries leave durable compensation", async () => {
 });
 test("nightly proposals, conflicting titles, skills, snapshot invalidation and reconciliation", async () => {
   const { db, deps, api, tick } = await base();
+  await api.admin.setScopeMode(p, {
+    scope: "space",
+    review_mode: "approve",
+    expected: "auto",
+  });
   for (const [title, body] of [
     ["Transport", "Enable the backup relay"],
     ["Change window", "Never enable the backup relay"],

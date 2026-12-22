@@ -71,7 +71,7 @@ const distillGen: Generator = {
       keep: true,
       kind: "fact",
       title: "Release schedule",
-      memory: "Cobalt lantern deployment runs on Tuesdays at 10:00 JST.",
+      memory: "Cobalt lantern deployment runs on Tuesdays.",
       evidence: "Cobalt lantern deployment runs on Tuesdays",
       confidence: 0.95,
     } as T;
@@ -85,7 +85,7 @@ const turnBatch = (prefix: string, content: string) =>
     content: `${content} step ${i}`,
   }));
 
-test("default OFF keeps agent retain, session flush and distill proposed", async () => {
+test("turned OFF, agent retain, session flush and distill stay proposed", async () => {
   const { db, api } = makeFixture(undefined, distillGen);
   await ensureSchema(db);
   await api.admin.updateSettings(owner, {
@@ -93,8 +93,11 @@ test("default OFF keeps agent retain, session flush and distill proposed", async
     ai_enabled: true,
     consent_at: Date.now(),
   });
-  const s = await api.admin.settings(owner);
-  expect(s.auto_approve_agent_writes).toBe(false);
+  // On when nobody has set it. Off makes every scope wait for a person.
+  expect((await api.admin.settings(owner)).auto_approve_agent_writes).toBe(
+    true,
+  );
+  await api.admin.updateSettings(owner, { auto_approve_agent_writes: false });
 
   const retained = await api.retain(agent, {
     scope: "space",
@@ -328,7 +331,7 @@ test("config.autoApproveAgentWrites defaults ON and DB update overrides to false
   expect(second.memories[0].status).toBe("proposed");
 });
 
-test("AA1: member without write:approved and host policy forcing proposed stay proposed even when auto-approve is ON", async () => {
+test("AA1: a member without write:approved applies unconfirmed, and only the scope or the host makes a write wait", async () => {
   const { db, api } = makeFixture();
   await ensureSchema(db);
   await api.admin.updateSettings(owner, { auto_approve_agent_writes: true });
@@ -343,10 +346,28 @@ test("AA1: member without write:approved and host policy forcing proposed stay p
     scope: "space",
     body: "Member note without write:approved grant",
   });
-  expect(memberRes.memories[0].status).toBe("proposed");
+  expect(await api.get(owner, memberRes.memories[0].id)).toMatchObject({
+    status: "approved",
+    authority: "observed",
+  });
   expect(
     (await api.recall(owner, { query: "Member note without" })).memories,
-  ).toHaveLength(0);
+  ).toHaveLength(1);
+  await api.admin.setScopeMode(owner, {
+    scope: "space",
+    review_mode: "approve",
+    expected: "auto",
+  });
+  const waits = await api.retain(member, {
+    scope: "space",
+    body: "Member entry where a person approves first",
+  });
+  expect(waits.memories[0].status).toBe("proposed");
+  await api.admin.setScopeMode(owner, {
+    scope: "space",
+    review_mode: "auto",
+    expected: "approve",
+  });
 
   // Custom host ScopePolicy returning { allowed: true, status: "proposed" } without autoApproveEligible stays proposed.
   const basePolicy = keysetPolicy();
@@ -473,7 +494,7 @@ test("AA5: turning auto_approve_agent_writes OFF before memory.insert or during 
           keep: true,
           kind: "decision",
           title: "Mid-flight OFF decision",
-          memory: "Onyx harbor migration runs on Thursdays at 09:00 UTC.",
+          memory: "Onyx harbor migration runs on Thursdays.",
           evidence: "Onyx harbor migration runs on Thursdays",
           confidence: 0.95,
         } as T;
@@ -672,7 +693,7 @@ test("Round 4 AA6: conflicted updateSettings causes zero audit rows, zero copies
   expect(audits.some((a) => a.action === "consent.withdraw")).toBe(false);
 });
 
-test("Round 4 AA1: review-required member and host-forced agent turns stay proposed across cron and owner flushes", async () => {
+test("Round 4 AA1: a member's turns apply unconfirmed and host-forced agent turns stay proposed across cron and owner flushes", async () => {
   const member: Principal = {
     kind: "member",
     ref: "member:bob",
@@ -726,17 +747,29 @@ test("Round 4 AA1: review-required member and host-forced agent turns stay propo
   clock.now += 11 * 60_000;
   await flushDueSessions(deps, { idleMs: 600_000 });
   const rows = raw
-    .query("SELECT source_ref, status FROM sp_memories ORDER BY id")
-    .all() as { source_ref: string; status: string }[];
+    .query(
+      "SELECT source_ref, status, authority, proposed_by FROM sp_memories ORDER BY id",
+    )
+    .all();
   expect(rows).toEqual([
-    { source_ref: "session:aa1-member", status: "proposed" },
-    { source_ref: "session:aa1-forced", status: "proposed" },
+    {
+      source_ref: "session:aa1-member",
+      status: "approved",
+      authority: "observed",
+      proposed_by: "member:bob",
+    },
+    {
+      source_ref: "session:aa1-forced",
+      status: "proposed",
+      authority: "candidate",
+      proposed_by: "agent:forced",
+    },
   ]);
   expect(
     (await api.recall(reader, { query: "Member review" })).memories,
-  ).toHaveLength(0);
+  ).toHaveLength(1);
 
-  // Owner manual flush on a new turn from the same review-required callers also keeps proposed.
+  // The owner flushing a member's new turn does not put the owner's word behind it.
   await api.sessions.append(member, {
     scope: "space",
     sessionId: "aa1-member-manual",
@@ -745,9 +778,15 @@ test("Round 4 AA1: review-required member and host-forced agent turns stay propo
   await api.sessions.flush(owner, "aa1-member-manual", { force: true });
   expect(
     raw
-      .query("SELECT status FROM sp_memories WHERE source_ref=?")
+      .query(
+        "SELECT status, authority, proposed_by FROM sp_memories WHERE source_ref=?",
+      )
       .get("session:aa1-member-manual"),
-  ).toEqual({ status: "proposed" });
+  ).toEqual({
+    status: "approved",
+    authority: "observed",
+    proposed_by: "member:bob",
+  });
 });
 
 test("Round 4 AA4 and AA7: distill honors explicit status proposed and stops mid-run when caller is suspended", async () => {

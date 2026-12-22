@@ -572,6 +572,7 @@ test("without consent, or for a proposed memory, nothing is analyzed, uploaded o
   const p = await on.api.media.retainWithMedia(agent, {
     scope: "space",
     body: "Agent screenshot",
+    status: "proposed",
     media: [image()],
   });
   expect(p.memories[0].status).toBe("proposed");

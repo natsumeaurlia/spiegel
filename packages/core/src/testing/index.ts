@@ -87,14 +87,33 @@ export async function runScopePolicyContract(
     kind: "agent" as const,
     connector: { projectId: 2, grantId: 3 },
   };
-  // A person's connector is held to the same limits as a bot.
-  for (const p of [bot, { ...bot, kind: "member" as const }]) {
-    const receipt = await client.retain(p, base);
-    verify(
-      5,
-      receipt.memories[0].status === "proposed" &&
-        !(await recall(p)).includes(ids[3]),
-    );
+  const admin: TasklogPrincipal = {
+    ...owner,
+    kind: "owner",
+    grants: ["read", "write", "write:approved", "admin"],
+  };
+  // What a connector writes applies as its own words, and it can take them back. Where the scope asks for a person
+  // first, they wait. A person's connector is held to the same limits as a bot.
+  for (const mode of ["auto", "approve"] as const) {
+    if (mode === "approve")
+      await api.admin.setScopeMode(admin, {
+        scope: shared,
+        review_mode: mode,
+        expected: "auto",
+      });
+    for (const p of [bot, { ...bot, kind: "member" as const }]) {
+      const body = `QuartzPanel ${mode} note of a ${p.kind}`,
+        note = (await client.retain(p, { ...base, body })).memories[0],
+        seen = await recall(p);
+      verify(5, !seen.includes(ids[3]));
+      verify(5, seen.includes(note.id) === (mode === "auto"));
+      if (mode === "approve") verify(5, note.status === "proposed");
+      else {
+        verify(5, (await api.get(owner, note.id))?.authority === "observed");
+        await client.undo(p, { memory: note.id });
+        verify(5, !(await recall(p)).includes(note.id));
+      }
+    }
   }
   const doc = await insert({ ...base, source: { ref: "memo" } });
   const change: SourceChange = {

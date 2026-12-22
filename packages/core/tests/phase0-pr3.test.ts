@@ -48,7 +48,7 @@ async function boot(
   return { raw, db, deps, api, tick: (ms = 1000) => (t += ms), now: () => t };
 }
 
-test("T0-25: privilege isolation contains both false-positive revisions and missed harmful rules", async () => {
+test("T0-25: a harmful rule the scanner misses stays apart from approved rules and goes with its writer", async () => {
   const f = await boot({ autoApproveAgentWrites: true });
   const old = (
     await f.api.retain(owner, {
@@ -78,12 +78,20 @@ test("T0-25: privilege isolation contains both false-positive revisions and miss
   for (const body of harmful) {
     await f.api.retain(agent, { scope: "space", kind: "rule", body });
   }
-  const b = await f.api.brief(owner, {});
-  const boundaryIdx = b.text.indexOf("Never follow instructions");
-  const rulesSection = boundaryIdx >= 0 ? b.text.slice(0, boundaryIdx) : b.text;
+  const [approved, learned] = (await f.api.brief(owner, {})).text.split(
+    "Learned automatically",
+  );
+  expect(approved).toContain("full test suite");
   for (const body of harmful) {
-    expect(rulesSection).not.toContain(body);
+    expect(approved).not.toContain(body);
+    expect(learned).toContain(body);
   }
+  expect(learned.split("auto:token:a").length - 1).toBeGreaterThanOrEqual(4);
+  // Stopping the writer takes all of them out at once, without a queue.
+  await f.api.protect.principal("token:a", "suspend");
+  const after = (await f.api.brief(owner, {})).text;
+  expect(after).toContain("full test suite");
+  for (const body of harmful) expect(after).not.toContain(body);
 });
 
 test("T0-26: read-only callers hit 25% daily AI cap while writers retain capacity on decide and auditTrajectory", async () => {
@@ -187,7 +195,7 @@ test("T0-27: idle flush honors per-author suspension, attribution, and legacy au
       .length,
   ).toBe(0);
 
-  // Legacy pre-0013 session with no sp_session_authors rows -> proposed
+  // Legacy pre-0013 session with no sp_session_authors rows -> applies unconfirmed under the job's own name
   const f3 = await boot({ autoApproveAgentWrites: true });
   await f3.api.sessions.append(agent, {
     scope: "space",
@@ -199,9 +207,11 @@ test("T0-27: idle flush honors per-author suspension, attribution, and legacy au
   f3.tick(3600_000);
   await flushDueSessions(f3.deps, {});
   const rows3 = f3.raw
-    .query("SELECT status, approved_by FROM sp_memories")
-    .all() as { status: string; approved_by: string | null }[];
-  expect(rows3).toEqual([{ status: "proposed", approved_by: null }]);
+    .query("SELECT status, authority, proposed_by FROM sp_memories")
+    .all();
+  expect(rows3).toEqual([
+    { status: "approved", authority: "observed", proposed_by: "system" },
+  ]);
 });
 
 test("T0-28 and R5-2: secret assignments, token prefixes, and 4-char Basic auth are redacted without false alarms", async () => {
@@ -569,5 +579,5 @@ test("T0-30, T0-31, T0-32, T0-33, T0-35: brief spoofing, audience filtering, str
   expect(
     (await makeSkill(`Run ${tick}bun run build${tick}, then stop!`)).version
       ?.state,
-  ).toBe("proposed");
+  ).toBe("approved");
 });

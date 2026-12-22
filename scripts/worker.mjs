@@ -144,21 +144,31 @@ if (serve) {
       "dreaming",
       "tags",
       "memories",
+      "commits",
     ])
       await call("/api/" + route, null, token);
     const agent = (
       await call("/api/tokens", { grants: ["read", "write"] }, token)
     ).token;
-    assert.equal(
-      (
-        await call(
-          "/api/retain",
-          { scope: "space", body: "Pending approval" },
-          agent,
-        )
-      ).memories[0].status,
-      "proposed",
+    // What an agent writes applies at once and can be taken back. Where the scope asks for a person, it waits.
+    const note = async (body) =>
+      (await call("/api/retain", { scope: "space", body }, agent)).memories[0];
+    const applied = await note("Agent deploy note");
+    assert.equal(applied.status, "approved");
+    const { undone } = await call("/api/undo", { memory: applied.id }, agent);
+    assert.deepEqual(
+      undone.map((x) => x.id),
+      [applied.id],
     );
+    const setMode = (review_mode, expected) =>
+      call(
+        "/api/scopes/mode",
+        { scope: "space", review_mode, expected },
+        token,
+      );
+    await setMode("approve", "auto");
+    assert.equal((await note("Agent note that waits")).status, "proposed");
+    await setMode("auto", "approve");
     assert.equal((await request("/api/settings", null, agent)).status, 403);
     const issued = await call("/api/tokens", { grants: ["read"] }, token);
     const agentCookie = (
@@ -430,7 +440,22 @@ if (serve) {
       },
       token,
     );
-    assert.match(viaMcp.result.content[0].text, /"status":"proposed"/);
+    assert.match(viaMcp.result.content[0].text, /"status":"approved"/);
+    // D1 passes every number as REAL and counts what triggers changed too, which bun:sqlite does not.
+    for (const id of ["1", "2"])
+      await call(
+        "/api/sessions/s1/append",
+        { scope: "space", messages: [{ id, role: "user", content: "Hi" }] },
+        token,
+      );
+    assert.deepEqual(
+      await column("SELECT count(*) FROM sp_session_authors"),
+      [1],
+    );
+    const gone = "/api/memories/" + written.memories[0].id;
+    assert.deepEqual(await call(gone, null, token, {}, "DELETE"), {
+      removed: 1,
+    });
     const recovered = await call("/api/setup/recover", { setup_token: secret });
     assert.equal((await request("/api/settings", null, token)).status, 401);
     assert.equal((await request("/api/graph", null, agent)).status, 401);

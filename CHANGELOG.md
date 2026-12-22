@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Phase 0.5A (Zero-Approval Default, Ground + Sheet & Undo)
+
+- Zero-approval default (`0014_zero_approval.sql`): added `sp_scope_modes` (no row means `auto`; owner opt-in `approve` for shared/organization scopes), `sp_commits`, `sp_covers`, `idx_sp_memories_learned` and trigger `sp_cover_replaced`. Flipped `auto_approve_agent_writes` default to ON (`SPIEGEL_AUTO_APPROVE_AGENT_WRITES="false"` / `"0"` turns it OFF globally). Supersedes prior default-OFF descriptions in Wave 0 / v3 entries below.
+- Ground + sheet (`store.ts`, `policy.ts`, `undo.ts`): removed `AUTO_KINDS`; clean/redacted writes across all kinds apply immediately as `authority='observed'` without mutating or closing underlying person-approved rows (`sp_covers`) or locked (`pinned`) rows. External sources downgrade to `observed` with aliases stripped and no supersession. Added `POST /api/undo`, `GET /api/commits`, `GET /api/scopes` `modes`, `POST /api/scopes/mode`, CLI `recent`/`undo`/`mode`, MCP `spiegel_undo` (15 tools total), version-checked MCP `supersedes: [{ id, version }]` (resolving `T0-23`), and Dashboard **Learned automatically** / **Undo** / **Lock** / **Scopes that wait for a person**.
+- Grounding & skill guard (`grounding.ts`, `extract.ts`, `decisions.ts`, `profiles.ts`, `dreaming.ts`, `poisoning.ts`): required verbatim `quote` checks (`ungrounded()`) for extracted facts (`T0-22`), distillation and nightly cards; prevented extracted facts from inheriting parent `authority`/`approved_by`; unified executable-syntax checks in `runnable()` across nested fences, lists, quoted/uppercase headers and invisible/full-width characters; updated `brief()` to four ordered sections (person-approved, learned automatically, untrusted quoted data, latest automatic changes).
+- D1 REAL parity (`Z-22`): fixed `session_authors` integer/REAL comparison, `m<id>` source ref formatting in `extract.ts`, and `forget` change counts excluding trigger/cascade rows.
+- Updated Tasklog contract `C5`, test suites (44 files patched + 20 new tests in `packages/core/tests/zero-approval.test.ts`), and docs.
+
 ### Phase 0 S6 (Benchmark Guardrails, Replay Export & Scaffolding)
 
 - Hardened `scripts/no-benchmark-strings.ts` to cover the new coding and stream benchmark suites, `.mjs`/`.toml`/`.md`/`.py` extensions, and `benchmarks/registry.json` forbidden IDs/fragments.

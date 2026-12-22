@@ -24,6 +24,7 @@ import {
   type RetainResult,
   type RecallRequest,
   type BriefRequest,
+  type UndoTarget,
   type SourceChange,
   type MemoryKind,
   type MemoryStatus,
@@ -557,6 +558,20 @@ app.delete(
   "/api/memories/:id",
   json((api, p, _, c) => api.forget(p, { id: c.var.id })),
 );
+app.post(
+  "/api/undo",
+  json((api, p, b) => api.undo(p, b)),
+);
+app.get(
+  "/api/commits",
+  json((api, p, _, c) =>
+    api.commits(p, {
+      ...page(c),
+      run: c.req.query("run"),
+      changes: c.req.query("changes") === "1",
+    }),
+  ),
+);
 app.get(
   "/api/tags",
   json((api, p, _, c) =>
@@ -750,7 +765,14 @@ app.post(
 );
 app.get(
   "/api/scopes",
-  owner(async (_, p) => ({ scopes: p.scopeKeys })),
+  owner(async (api, p) => ({
+    scopes: p.scopeKeys,
+    modes: await api.admin.scopeModes(p),
+  })),
+);
+app.post(
+  "/api/scopes/mode",
+  owner((api, p, b) => api.admin.setScopeMode(p, b)),
 );
 app.post(
   "/api/scopes",
@@ -810,6 +832,9 @@ app.get("/api/export", async (c) => {
       m.is_internal === internal(m.scope),
   );
   await write(db, audit(p.ref, "export", items.length));
+  const asking = (await api.admin.scopeModes(p)).filter(
+    (x) => x.review_mode === "approve",
+  );
   return c.body(
     items
       .map((m) => {
@@ -849,6 +874,8 @@ app.get("/api/export", async (c) => {
       "Content-Type": "application/x-ndjson",
       "X-Next-Cursor": list.next_cursor ?? "",
       "X-Skipped": String(list.items.length - items.length),
+      // No line carries the mode of its scope, so whoever imports this file sets these first.
+      "X-Approve-Scopes": asking.map((x) => encodeURIComponent(x.scope)).join(),
     },
   );
 });
@@ -973,6 +1000,10 @@ export class SpiegelRpc
     valid(i);
     return (await open(this.env)).api.brief(claim(p), i);
   }
+  async undo(p: PrincipalClaim, i: UndoTarget) {
+    valid(i);
+    return (await open(this.env)).api.undo(claim(p), i);
+  }
   async protectSource(c: SourceChange) {
     valid(c);
     const { api, db } = await open(this.env);
@@ -986,9 +1017,12 @@ export class SpiegelRpc
     check(typeof ref === "string" && ref.length > 0);
     const { db } = await open(this.env);
     const [r] = await db.batch([
-      stmt("rpc.forget", sql`DELETE FROM sp_memories WHERE source_ref=${ref}`),
+      stmt(
+        "rpc.forget",
+        sql`DELETE FROM sp_memories WHERE source_ref=${ref} RETURNING id`,
+      ),
       audit("host", "memory.forget", ref),
     ]);
-    return { removed: r.changes };
+    return { removed: r.rows.length };
   }
 }

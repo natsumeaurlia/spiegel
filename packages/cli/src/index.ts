@@ -11,13 +11,15 @@ import {
   type RetainInput,
   type Health,
   type MediaMimeType,
+  type ScopeModeView,
+  type UndoResult,
 } from "@natsumeaurlia/spiegel-core";
 import { deploy } from "./deploy";
 const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|reflect|brief|dream|health|sync|principals|revoke|sessions|deploy [--free] [--url URL] [--json]\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor TOKEN | --after REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+  "spiegel retain|recall|reflect|brief|recent|undo|mode|dream|health|sync|principals|revoke|sessions|deploy [--free] [--url URL] [--json]\nrecent [--scope SCOPE] [--limit N] [--cursor TOKEN] lists what applied without a person\nundo c12 | m34 | s5 | RUN takes back one change, one memory, one skill version or a whole run\nmode [SCOPE auto|approve] shows or sets which scopes wait for a person\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor TOKEN | --after REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
 /** The raster type named by the leading bytes, which the server checks again. */
 function rasterType(b: Uint8Array): MediaMimeType | undefined {
   const head = Buffer.from(b.subarray(0, 12)).toString("latin1");
@@ -368,6 +370,50 @@ export async function main(args: string[]) {
       });
       return v.json ? show(r) : console.log(r.text);
     }
+    case "recent": {
+      const query = Object.entries({
+        changes: "1",
+        scope: v.scope,
+        limit: v.limit,
+        cursor: v.cursor,
+      }).filter((e): e is [string, string] => e[1] !== undefined);
+      return show(await call("commits?" + new URLSearchParams(query)));
+    }
+    case "undo": {
+      const [what = ""] = rest,
+        [, type, id] = /^([cms])(\d+)$/.exec(what) ?? [];
+      if (!what) throw Error(usage);
+      const target = type
+        ? {
+            [{ c: "commit", m: "memory", s: "skill" }[type]!]: Number(id),
+          }
+        : { run: what };
+      const undone = [],
+        restored = [];
+      let r: UndoResult;
+      // One call takes back up to 200 entries of a run.
+      do {
+        r = await call<UndoResult>("undo", target);
+        undone.push(...r.undone);
+        restored.push(...r.restored);
+      } while (r.more);
+      return show({ undone, restored, left: r.left });
+    }
+    case "mode": {
+      const [scope, review_mode = ""] = rest;
+      const { modes } = await call<{ modes: ScopeModeView[] }>("scopes");
+      if (!scope) return show(modes);
+      const old = modes.find((m) => m.scope === scope);
+      if (!old || !["auto", "approve"].includes(review_mode))
+        throw Error(usage);
+      return show(
+        await call("scopes/mode", {
+          scope,
+          review_mode,
+          expected: old.review_mode,
+        }),
+      );
+    }
     case "dream":
       return show(await (v.run ? call("dream", {}) : call("dreaming")));
     case "health": {
@@ -450,6 +496,7 @@ export async function main(args: string[]) {
         return show({ imported: cleaned.length });
       }
       const file = await open(v.export!, "wx", 0o600);
+      let asking = "";
       try {
         let cursor: string | null = "";
         do {
@@ -458,11 +505,19 @@ export async function main(args: string[]) {
           );
           await file.writeFile(await res.text());
           cursor = res.headers.get("X-Next-Cursor");
+          asking = res.headers.get("X-Approve-Scopes") ?? "";
         } while (cursor);
       } finally {
         await file.close();
       }
-      return show({ exported: v.export });
+      // The file does not hold modes. Run `spiegel mode SCOPE approve` for these before importing it elsewhere.
+      return show({
+        exported: v.export,
+        approve_scopes: asking
+          .split(",")
+          .filter(Boolean)
+          .map(decodeURIComponent),
+      });
     }
     default:
       throw Error(usage);

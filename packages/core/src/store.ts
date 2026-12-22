@@ -33,6 +33,12 @@ import {
 } from "./driver";
 import {
   visible,
+  covered,
+  coveredBy,
+  directs,
+  fromOutside,
+  asksFirst,
+  waits,
   columns,
   view,
   safeTerms,
@@ -61,7 +67,6 @@ import { detectInstructionInjection } from "./poisoning";
 import { splitSession, chunkHeaders, extractContextHeader } from "./sessions";
 import { parseTimeIntent } from "./time";
 import { redactSourceRef } from "./redact";
-import { settings } from "./settings";
 export const now = (d: SpiegelDeps) => (d.clock ?? Date.now)();
 export const scopeClause = (scope?: string[]) =>
   scope ? sql`m.scope_key IN ${ids(scope)}` : raw("1");
@@ -275,11 +280,7 @@ export function indexStatements(
     )
     .join("\n");
   const canonical = [m.canonical_name || given.canonical].filter(safe),
-    // Another name chosen by an unconfirmed writer must not put its memory in searches for that name.
-    aliases = unique([
-      ...(m.authority === "observed" ? [] : JSON.parse(m.aliases)),
-      ...given.aliases,
-    ]).filter(safe);
+    aliases = unique([...JSON.parse(m.aliases), ...given.aliases]).filter(safe);
   const names = identifiers(text).filter(safe);
   const identTokensList = identTokens([
     ...canonical,
@@ -386,7 +387,8 @@ export function indexStatements(
         sql`INSERT OR IGNORE INTO sp_tag_trigrams(tri,vocab_id) SELECT j.value->>2,v.id FROM sp_memories m CROSS JOIN json_each(${JSON.stringify(tris.slice(i, i + 350))}) j CROSS JOIN sp_tag_vocab v ON v.scope_key=m.scope_key AND v.key=j.value->>0 AND v.norm=j.value->>1 WHERE ${valid}`,
       ),
     );
-  if (canonical.length && aliases.length)
+  // This table names no writer, so a row here would outlive an undo. Until a person confirms it, the name finds its own memory only.
+  if (canonical.length && aliases.length && m.authority !== "observed")
     result.push(
       put(
         "aliases.store",
@@ -425,7 +427,7 @@ const outdated = (
   list: Target[],
   mode: "visible" | "manage",
 ) =>
-  sql`EXISTS(SELECT 1 FROM json_each(${JSON.stringify(list)}) j CROSS JOIN sp_memories b ON b.id=j.value->>0 WHERE b.scope_key=${key} AND b.status='approved' AND (b.superseded_by IS NOT NULL OR b.lifecycle='superseded' OR b.version<>j.value->>1) AND ${visible(d, p, "b", mode)})`;
+  sql`EXISTS(SELECT 1 FROM json_each(${JSON.stringify(list)}) j CROSS JOIN sp_memories b ON b.id=j.value->>0 WHERE b.scope_key=${key} AND b.status='approved' AND (b.superseded_by IS NOT NULL OR b.lifecycle='superseded' OR b.version<>j.value->>1 OR ${covered(d, "b", now(d))}) AND ${visible(d, p, "b", mode, now(d), null)})`;
 export const closeSuperseded = (
   where: SqlFragment,
   time: number,
@@ -441,26 +443,54 @@ function proposeSuccessor(
   p: Principal,
   where: SqlFragment,
   previous: number[],
-  time: number,
-  author: string | null,
 ) {
   check(previous.length <= 64 && previous.every(Number.isSafeInteger));
   if (!previous.length) return [];
-  const own = author
-    ? sql`(m.status='approved' AND m.authority='observed' AND b.authority='observed' AND b.proposed_by=${author} AND b.pinned=0 AND b.kind IN ('observation','fact','handoff'))`
-    : raw("0");
   return [
     put(
       "supersedes.propose",
-      sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,relation,origin,state,src_version,dst_version,decided_by,decided_at) SELECT m.id,b.id,'supersedes','agent',iif(${own},'accepted','proposed'),m.version,b.version,iif(${own},${author},NULL),iif(${own},${time},NULL) FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND b.id IN ${ids(previous)} AND b.status='approved' AND b.lifecycle<>'superseded' AND ${visible(d, p, "b")} RETURNING dst_id,state`,
-    ),
-    closeSuperseded(
-      where,
-      time,
-      sql`e.dst_id IN ${ids(previous)} AND e.decided_at=${time}`,
+      sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,relation,origin,state,src_version,dst_version) SELECT m.id,b.id,'supersedes','agent','proposed',m.version,b.version FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND b.id IN ${ids(previous)} AND b.status='approved' AND b.lifecycle<>'superseded' AND ${visible(d, p, "b")} RETURNING dst_id`,
     ),
   ];
 }
+/** An unconfirmed write hides what it names and closes nothing: it joins the chain of each memory it named. */
+function hide(
+  d: SpiegelDeps,
+  p: Principal,
+  where: SqlFragment,
+  previous: number[],
+) {
+  check(previous.length <= 64 && previous.every(Number.isSafeInteger));
+  if (!previous.length) return [];
+  const named = sql`${where} AND b.id IN ${ids(previous)} AND b.scope_key=m.scope_key AND b.id<m.id AND b.status='approved' AND b.pinned=0 AND b.lifecycle<>'superseded' AND ${visible(d, p, "b")}`;
+  return [
+    put(
+      "covers.first",
+      sql`INSERT INTO sp_covers(memory_id,chain) SELECT b.id,b.id FROM sp_memories m CROSS JOIN sp_memories b WHERE ${named} AND NOT EXISTS(SELECT 1 FROM sp_covers c WHERE c.memory_id=b.id)`,
+    ),
+    put(
+      "covers.add",
+      sql`INSERT OR IGNORE INTO sp_covers(memory_id,chain,replaced) SELECT m.id,c.chain,b.id FROM sp_memories m CROSS JOIN sp_memories b CROSS JOIN sp_covers c WHERE c.memory_id=b.id AND ${named} RETURNING replaced id`,
+    ),
+  ];
+}
+/** Once a person stands behind one member of a chain, the others end for good. */
+const settle = (where: SqlFragment, id: number, time: number) =>
+  put(
+    "covers.close",
+    sql`UPDATE sp_memories SET lifecycle='superseded',valid_until=min(coalesce(valid_until,${time}),${time}),superseded_by=${id},updated_at=${time},scope_generation=scope_generation+1 WHERE id<>${id} AND superseded_by IS NULL AND status='approved' AND id IN (SELECT c.memory_id FROM sp_covers mine CROSS JOIN sp_covers c WHERE mine.memory_id=${id} AND c.chain=mine.chain) AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where})`,
+  );
+/** The write named a locked memory. Both stay, and the link shows a person the disagreement. */
+const clash = (
+  d: SpiegelDeps,
+  p: Principal,
+  where: SqlFragment,
+  previous: number[],
+) =>
+  put(
+    "supersedes.locked",
+    sql`INSERT OR IGNORE INTO sp_edges(src_id,dst_id,relation,origin,state,src_version,dst_version) SELECT m.id,b.id,'contradicts','agent','accepted',m.version,b.version FROM sp_memories m CROSS JOIN sp_memories b ON b.scope_key=m.scope_key AND b.id<>m.id WHERE ${where} AND b.id IN ${ids(previous)} AND b.pinned=1 AND b.status='approved' AND ${visible(d, p, "b")}`,
+  );
 function successor(
   d: SpiegelDeps,
   p: Principal,
@@ -483,13 +513,9 @@ function successor(
     ),
   ];
 }
-/** Kinds that may take effect without a person: they describe what occurred and direct nobody. */
-export const AUTO_KINDS: ReadonlySet<string> = new Set([
-  "observation",
-  "fact",
-  "handoff",
-]);
 export interface RetainInternal {
+  /** Names the entries one job stored, so one call can take all of them back. */
+  run?: string;
   /** Who wrote the text, when a system job stores it on their behalf. */
   author?: string | null;
   forceAuthority?: Authority;
@@ -519,7 +545,7 @@ export function store(d: SpiegelDeps) {
         db,
         stmt(
           "memory." + mode,
-          sql`SELECT ${columns} FROM sp_memories m WHERE m.id=${id} AND ${visible(d, p, "m", mode)} LIMIT 1`,
+          sql`SELECT ${columns}${mode === "visible" ? raw("") : sql`,${coveredBy(d, "m", now(d))} covered_by`} FROM sp_memories m WHERE m.id=${id} AND ${visible(d, p, "m", mode)} LIMIT 1`,
           mode === "manage" ? "review" : "visible",
         ),
       )
@@ -553,21 +579,26 @@ export function store(d: SpiegelDeps) {
             ms(i.mentionedAt),
           ),
       );
+      const run = derived?.run ?? "document:" + crypto.randomUUID();
       let out: RetainResult | undefined;
       for (const [idx, body] of chunks.entries()) {
         if (!body.trim()) continue;
-        const x = await retain(p, {
-          ...i,
-          // The first stored chunk replaces the old memory; the others would find it already replaced.
-          supersedes: out ? undefined : i.supersedes,
-          chunk: "none",
-          body,
-          contextHeader: headers[idx] ?? undefined,
-          source: { ...i.source, ref, seq: idx },
-          idempotencyKey: i.idempotencyKey
-            ? i.idempotencyKey + ":" + idx
-            : undefined,
-        });
+        const x = await retain(
+          p,
+          {
+            ...i,
+            // The first stored chunk replaces the old memory; the others would find it already replaced.
+            supersedes: out ? undefined : i.supersedes,
+            chunk: "none",
+            body,
+            contextHeader: headers[idx] ?? undefined,
+            source: { ...i.source, ref, seq: idx },
+            idempotencyKey: i.idempotencyKey
+              ? i.idempotencyKey + ":" + idx
+              : undefined,
+          },
+          { ...derived, run },
+        );
         if (!out) out = x;
         else {
           out.created += x.created;
@@ -593,7 +624,14 @@ export function store(d: SpiegelDeps) {
     const time = now(d),
       terms = await safeTerms(d.privacy);
     const isDerived = !!(derived?.origin && derived?.members);
-    const source = i.source;
+    // An agent that cites a page without saying so is still citing a page.
+    const source =
+      i.source &&
+      !i.source.type &&
+      (p.kind === "agent" || derived?.requireAutoApprove) &&
+      /^https?:/i.test(i.source.ref)
+        ? { ...i.source, type: "web" }
+        : i.source;
     const rawHeader =
       i.contextHeader ||
       (typeof i.body === "string"
@@ -640,40 +678,48 @@ export function store(d: SpiegelDeps) {
           tags,
           context_header: header,
         }));
-    let status: MemoryStatus =
-      injection ||
-      // A held memory stays hidden, so it cannot replace one that people read.
-      (state === "held" &&
-        (!i.confirmPrivacy || !terms || replaced.length > 0)) ||
-      isDerived ||
-      i.status === "proposed"
+    // Nobody stands behind these yet: an agent's own write, or one a job makes for somebody.
+    const job = !!derived?.requireAutoApprove,
+      unattended =
+        !injection &&
+        state !== "held" &&
+        (!isDerived || job) &&
+        i.status !== "proposed" &&
+        (decision.status === "approved"
+          ? job
+          : decision.autoApproveEligible === true),
+      auto = unattended && !(await waits(d, key));
+    const status: MemoryStatus = auto
+      ? "approved"
+      : job ||
+          injection ||
+          // A held memory stays hidden, so it cannot replace one that people read.
+          (state === "held" &&
+            (!i.confirmPrivacy || !terms || replaced.length > 0)) ||
+          isDerived ||
+          i.status === "proposed"
         ? "proposed"
         : decision.status;
-    let autoApproved = false;
-    if (
-      !injection &&
-      state !== "held" &&
-      !isDerived &&
-      i.status !== "proposed" &&
-      status === "proposed" &&
-      decision.autoApproveEligible === true &&
-      AUTO_KINDS.has(f.kind) &&
-      (await settings(d)).auto_approve_agent_writes
-    ) {
-      status = "approved";
-      autoApproved = true;
-    }
-    // A job storing on an agent's behalf is held to the same kinds as the agent itself.
-    if (
-      derived?.requireAutoApprove &&
-      status === "approved" &&
-      !AUTO_KINDS.has(f.kind)
-    )
-      status = "proposed";
-    const needsAutoApprove = autoApproved || !!derived?.requireAutoApprove;
     const observed =
-      (needsAutoApprove || derived?.forceAuthority === "observed") &&
-      status === "approved";
+      auto || (derived?.forceAuthority === "observed" && status === "approved");
+    const outside = status === "approved" && fromOutside(source?.type),
+      locked =
+        observed &&
+        replaceIds.length > 0 &&
+        (
+          await read(
+            db,
+            stmt(
+              "supersedes.pinned",
+              sql`SELECT 1 n FROM sp_memories m WHERE m.id IN ${ids(replaceIds)} AND m.scope_key=${key} AND m.pinned=1 AND m.status='approved' AND m.lifecycle<>'superseded' LIMIT 1`,
+              "review",
+            ),
+          )
+        ).length > 0,
+      // Kept as a note: it directs nobody and replaces nothing, and the writer hears which memories stayed.
+      inert = outside || locked;
+    if (inert && directs(f.kind)) f.kind = "observation";
+    if (outside) f.aliases = "[]";
     const author = derived?.author === undefined ? p.ref : derived.author;
     const content = await hash(JSON.stringify([f, tags]));
     const fp =
@@ -718,10 +764,9 @@ export function store(d: SpiegelDeps) {
     const extraGuard = derived?.extraGuard
       ? sql` AND (${derived.extraGuard})`
       : raw("");
-    const autoApproveGuard =
-      needsAutoApprove && status === "approved"
-        ? sql` AND (EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND coalesce(json_extract(config_json,'$.autoApproveAgentWrites'),${+!!d.config?.autoApproveAgentWrites})=1))`
-        : raw("");
+    const autoApproveGuard = auto
+      ? sql` AND NOT ${asksFirst(d, key)}`
+      : raw("");
     const stale = replaced.length
       ? outdated(
           d,
@@ -765,12 +810,23 @@ export function store(d: SpiegelDeps) {
       );
     }
     if (derived?.extraStatements) ss.push(...derived.extraStatements(fresh));
+    if (observed)
+      ss.push(
+        put(
+          "commit.add",
+          sql`INSERT INTO sp_commits(target_type,target_id,version,scope_key,actor_ref,run,created_at) SELECT 'memory',m.id,m.version,m.scope_key,m.proposed_by,${derived?.run ?? null},${time} FROM sp_memories m WHERE ${fresh}`,
+        ),
+      );
     const closing = ss.length;
     if (status === "approved" && state !== "held") {
       ss.push(
-        ...(observed
-          ? proposeSuccessor(d, p, fresh, replaceIds, time, author)
-          : successor(d, p, fresh, replaceIds, time)),
+        ...(inert
+          ? locked
+            ? [clash(d, p, fresh, replaceIds)]
+            : []
+          : observed
+            ? hide(d, p, fresh, replaceIds)
+            : successor(d, p, fresh, replaceIds, time)),
         ...indexStatements(
           d,
           terms,
@@ -798,9 +854,7 @@ export function store(d: SpiegelDeps) {
           );
       }
     } else if (replaceIds.length)
-      ss.push(
-        ...proposeSuccessor(d, p, fresh, replaceIds, time, null).slice(0, 1),
-      );
+      ss.push(...proposeSuccessor(d, p, fresh, replaceIds));
     const existing = and(where, sql`m.scope_key=${key}`);
     ss.push(
       put(
@@ -809,7 +863,7 @@ export function store(d: SpiegelDeps) {
       ),
       stmt(
         "memory.receipt",
-        sql`SELECT id,version,status,scope_key scope,(SELECT r.content_hash FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=1) first_hash FROM sp_memories m WHERE ${existing}${extraGuard} LIMIT 1`,
+        sql`SELECT id,version,status,scope_key scope,(SELECT r.content_hash FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=1) first_hash,(SELECT max(c.id) FROM sp_commits c WHERE c.target_type='memory' AND c.target_id=m.id AND c.undone_at IS NULL) commit_id,(SELECT min(c.replaced) FROM sp_covers c WHERE c.memory_id=m.id) previous_id FROM sp_memories m WHERE ${existing}${extraGuard} LIMIT 1`,
         "write",
       ),
     );
@@ -820,6 +874,8 @@ export function store(d: SpiegelDeps) {
       receipt = results[receiptIdx]
         .rows as (RetainResult["memories"][number] & {
         first_hash: string;
+        commit_id: number | null;
+        previous_id: number | null;
       })[],
       memories = receipt.map(({ id, version, status, scope }) => ({
         id,
@@ -838,12 +894,7 @@ export function store(d: SpiegelDeps) {
         receipt[0].first_hash === content,
       "CONFLICT",
     );
-    if (
-      !memories.length &&
-      needsAutoApprove &&
-      status === "approved" &&
-      !(await settings(d)).auto_approve_agent_writes
-    )
+    if (!memories.length && auto && (await waits(d, key)))
       return retain(
         p,
         { ...i, status: "proposed" },
@@ -862,16 +913,18 @@ export function store(d: SpiegelDeps) {
     check(memories.length, "FORBIDDEN");
     if (derived?.onAfterResults)
       derived.onAfterResults(results.slice(receiptIdx + 1));
-    const hasClose = ss[closing + 1]?.name === "supersedes.close";
-    const applied = hasClose
-      ? (results[closing + 1].rows as { id: number }[]).map((x) => x.id)
+    const linked = (k: number) =>
+      (results[closing + k]?.rows ?? []) as { id: number; dst_id: number }[];
+    const applied = ["covers.add", "supersedes.close"].includes(
+      ss[closing + 1]?.name,
+    )
+      ? unique(linked(1).map((x) => x.id))
       : [];
     const pending =
       ss[closing]?.name === "supersedes.propose"
-        ? (results[closing].rows as { dst_id: number; state: string }[])
-            .filter((x) => x.state === "proposed")
-            .map((x) => x.dst_id)
+        ? linked(0).map((x) => x.dst_id)
         : [];
+    const { commit_id, previous_id } = receipt[0];
     return {
       memories,
       created,
@@ -885,6 +938,10 @@ export function store(d: SpiegelDeps) {
             },
           }
         : {}),
+      ...(commit_id ? { commit_id } : {}),
+      ...(previous_id ? { previous_id } : {}),
+      ...(derived?.run ? { run: derived.run } : {}),
+      ...(inert && replaceIds.length ? { conflicts: replaceIds } : {}),
       privacy_state: state,
       injection_review: injection,
       forced_scope: decision.forceScope ?? null,
@@ -981,6 +1038,11 @@ export function store(d: SpiegelDeps) {
           ...Object.values(f),
         )},content_hash=${content},status=${status},version=version+1,updated_at=${time},expires_at=${patch.expiresAt === undefined ? old.expires_at : ms(patch.expiresAt)},pinned=${Number(patch.pinned ?? old.pinned)},authority=iif(m.authority='observed','stated',m.authority),approved_by=iif(m.authority='observed',${p.ref},m.approved_by),${reset} WHERE ${guard} RETURNING id`,
       ),
+      // A person's edit wins over whatever was hiding this memory.
+      ...(status === "approved" &&
+      ["current", "open_question"].includes(f.lifecycle)
+        ? [settle(where, id, time)]
+        : []),
       put(
         "supersedes.carry",
         sql`UPDATE sp_edges SET src_version=${old.version + 1} WHERE src_id=${id} AND src_version=${old.version} AND relation='supersedes' AND state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where})`,
@@ -1070,6 +1132,11 @@ export function store(d: SpiegelDeps) {
       const staleTargets = sql` AND NOT ${outdated(d, p, m.scope_key, replaced, "manage")}`;
       supersedeGuard = sql`${edgeDrift}${staleTargets}`;
     }
+    // Something has replaced it since, so approving it now would only close what people read instead.
+    check(status !== "approved" || !m.superseded_by, "CONFLICT");
+    // Bringing back a write that was taken back must not hide a newer one of the same chain.
+    if (status === "approved" && m.status !== "approved")
+      supersedeGuard = sql`${supersedeGuard} AND NOT ${covered(d, "m", time)}`;
     const marker = crypto.randomUUID();
     const where = and(
       sql`m.id=${id} AND m.version=${m.version}`,
@@ -1095,13 +1162,15 @@ export function store(d: SpiegelDeps) {
           v.tags,
         ),
         ...successor(d, p, decided, replaceIds, time),
+        settle(decided, id, time),
         put(
           "supersedes.decline",
           sql`UPDATE sp_edges AS e SET state='rejected',decided_by=${p.ref},decided_at=${time} WHERE e.src_id=${id} AND e.relation='supersedes' AND e.state='proposed' AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${decided} AND m.status='approved')`,
         ),
         put(
           "fact.confirm",
-          sql`UPDATE sp_memories SET authority='stated' WHERE origin='ai' AND authority='observed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id=${id} AND memory_version=${m.version}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${decided} AND m.status='approved')`,
+          // The text is a person's now, but a model still worded the facts, so they answer to the job and not to the writer.
+          sql`UPDATE sp_memories SET proposed_by='system' WHERE origin='ai' AND authority='observed' AND id IN (SELECT digest_id FROM sp_digest_members WHERE memory_id=${id} AND memory_version=${m.version}) AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${decided} AND m.status='approved')`,
         ),
         enqueue(decided),
         ...(!["digest", "dream", "ai"].includes(m.origin)
@@ -1159,7 +1228,7 @@ export function store(d: SpiegelDeps) {
       db,
       stmt(
         "memory.list",
-        sql`SELECT ${columns} FROM sp_memories m WHERE ${and(...clauses)} ORDER BY m.updated_at DESC,m.id DESC LIMIT ${limit + 1}`,
+        sql`SELECT ${columns}${mode === "visible" ? raw("") : sql`,${coveredBy(d, "m", now(d))} covered_by`} FROM sp_memories m WHERE ${and(...clauses)} ORDER BY m.updated_at DESC,m.id DESC LIMIT ${limit + 1}`,
         mode === "review" ? "review" : "visible",
       ),
     );
@@ -1179,7 +1248,7 @@ export function store(d: SpiegelDeps) {
       "id" in target
         ? sql`m.id=${target.id}`
         : sql`m.source_ref=${target.sourceRef}`;
-    const [copies, { changes }] = await db.batch([
+    const [copies, gone] = await db.batch([
       stmt(
         "memory.forget_copies",
         sql`SELECT DISTINCT s.session_id id,s.scope_key scope FROM sp_memories m CROSS JOIN sp_sessions s ON s.scope_key=m.scope_key AND s.session_id=substr(m.source_ref,9) WHERE m.source_ref LIKE 'session:%' AND ${where} AND ${visible(d, p, "m", "manage")} AND EXISTS(SELECT 1 FROM sp_session_turns t WHERE t.session_pk=s.id) LIMIT 100`,
@@ -1187,13 +1256,16 @@ export function store(d: SpiegelDeps) {
       ),
       put(
         "memory.forget",
-        sql`DELETE FROM sp_memories AS m WHERE ${where} AND ${visible(d, p, "m", "manage")}`,
+        sql`DELETE FROM sp_memories AS m WHERE ${where} AND ${visible(d, p, "m", "manage")} RETURNING id`,
       ),
       audit(p.ref, "memory.forget", "id" in target ? target.id : "source"),
     ]);
     // The sessions it was learned from still hold the words, and session search still finds them.
     const sessions = copies.rows as { id: string; scope: string }[];
-    return { removed: changes, ...(sessions.length ? { sessions } : {}) };
+    return {
+      removed: gone.rows.length,
+      ...(sessions.length ? { sessions } : {}),
+    };
   }
   async function revisions(p: Principal, id: number) {
     return (

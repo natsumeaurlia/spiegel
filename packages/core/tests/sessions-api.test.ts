@@ -364,7 +364,7 @@ test("ten turn ends or ten idle minutes flush a document that holds tool call li
   expect(bodies).toContain("[tool: shell bun test]");
   expect(bodies).toContain("user: Review the parser module step a");
   expect(bodies).not.toContain("marmotlantern");
-  expect(saved.every((m) => m.status === "proposed")).toBe(true);
+  expect(saved.every((m) => m.status === "approved")).toBe(true);
   expect(saved.every((m) => m.source_ref === "session:builder")).toBe(true);
   const after = (await api.get(owner, "builder"))!.session;
   expect(after).toMatchObject({
@@ -398,7 +398,7 @@ test("ten turn ends or ten idle minutes flush a document that holds tool call li
   });
   const idle = (await memories()).at(-1)!;
   expect(idle).toMatchObject({
-    status: "proposed",
+    status: "approved",
     source_ref: "session:idle.chat",
   });
   expect(idle.body).toBe(
@@ -733,14 +733,14 @@ test("held turns, internal sessions, links, suspended principals and injected te
   ).toEqual(["project:x:internal"]);
   await expect(api.flush(agent, "secret.chat")).rejects.toThrow("FORBIDDEN");
   expect(await api.remove(agent, "secret.chat")).toEqual({ removed: 0 });
-  // An agent writes as an agent: its flushed memories wait for review, and it cannot delete others' sessions.
+  // An agent writes as an agent: its flushed memories apply unconfirmed, and it cannot delete others' sessions.
   await api.append(agent, {
     scope: "space",
     sessionId: "agent.chat",
     messages: [say("g1", "assistant", "Summarised the sprint retro notes")],
   });
   await api.flush(agent, "agent.chat");
-  expect((await memories()).at(-1)!.status).toBe("proposed");
+  expect((await memories()).at(-1)!.status).toBe("approved");
   await expect(api.remove(agent, "private.chat")).rejects.toThrow("FORBIDDEN");
 
   const request = {
@@ -889,7 +889,7 @@ test("sessions reject dot IDs and PII sessionIds, keep flushes proposed, scrub m
     (await db.all<{ n: number }>("SELECT count(*) n FROM sp_sessions"))[0].n,
   ).toBe(0);
 
-  // Owner flush and owner auto-flush never promote agent-appended turns to approved.
+  // Owner flush and owner auto-flush never put a person's word behind agent-appended turns.
   await api.append(agent, {
     scope: "space",
     sessionId: "shared.agent",
@@ -897,9 +897,14 @@ test("sessions reject dot IDs and PII sessionIds, keep flushes proposed, scrub m
   });
   await api.flush(owner, "shared.agent");
   expect((await memories()).at(-1)).toMatchObject({
-    status: "proposed",
+    status: "approved",
     source_ref: "session:shared.agent",
   });
+  expect(
+    await db.all(
+      "SELECT authority,proposed_by FROM sp_memories WHERE source_ref='session:shared.agent'",
+    ),
+  ).toEqual([{ authority: "observed", proposed_by: agent.ref }]);
 
   // Metadata URL with quote never corrupts metadata_json, and held metadata falls back to {}.
   await api.append(owner, {
@@ -1012,7 +1017,7 @@ test("P1 S1: idle and manual flush inherit session owner_ref and is_internal and
   expect(memRow).toMatchObject({
     owner_ref: "user:p",
     is_internal: 0,
-    status: "proposed",
+    status: "approved",
   });
 
   // Approve and then suspend user:p: another owner with user:p scope cannot read either the session or the memory.

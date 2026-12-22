@@ -14,6 +14,7 @@ import { sql, raw, stmt, ms, day, check, and, ids, bounded } from "../driver";
 import {
   keys,
   visible,
+  coveredBy,
   view,
   columns,
   safeTerms,
@@ -432,6 +433,12 @@ export async function recall(
         (u) => (df.get(u) ?? 0) <= PROFILE_DF_CAP,
       )
     : [];
+  // An automatic write hides what it replaces only from readers of the present. History shows both.
+  const coverAt =
+      asOf ?? (intent.history || req.include?.superseded ? null : time),
+    shown = (alias = "m") => visible(d, p, alias, "visible", time, coverAt),
+    hiddenBy =
+      coverAt === null ? sql`,${coveredBy(d, "m", time)} covered_by` : raw("");
   const lifecycleAllowed: SqlFragment[] = [];
   if (asOf !== null)
     lifecycleAllowed.push(
@@ -448,10 +455,12 @@ export async function recall(
       );
   }
   const allowed = [
-    visible(d, p),
+    shown(),
     scopeClause(req.scope),
     clean,
     tags.predicate,
+    // A nightly card repeats its members, so it answers only where a reader asks for cards.
+    raw("NOT (m.origin='dream' AND m.authority='observed')"),
     ...lifecycleAllowed,
   ];
   const window = intent.window,
@@ -643,7 +652,7 @@ export async function recall(
       .flat()
       .map((x, i) => ({ ...x, score: 1 / (i + 1) }));
   mark("resolve");
-  const readable = and(visible(d, p), scopeClause(req.scope), clean);
+  const readable = and(shown(), scopeClause(req.scope), clean);
   // The unit counts come back while the query is embedded; IMPRINT then ranks inside D1.
   const [found, unitRows] = await Promise.all([
     Promise.all([
@@ -701,7 +710,11 @@ export async function recall(
   }
   const cardAt = asOf ?? time;
   if (req.includeProfile === true) {
-    const cardFilter = and(visible(d, p), scopeClause(req.scope), clean);
+    const cardFilter = and(
+      visible(d, p, "m", "visible", time, cardAt),
+      scopeClause(req.scope),
+      clean,
+    );
     for (const norm of ["profile", "timeline"] as const)
       queries.push(
         stmt(
@@ -922,13 +935,13 @@ export async function recall(
     stmt(
       "recall.recheck",
       legacyReads
-        ? sql`SELECT ${columns},f.ident_tokens,f.body_tokens FROM sp_memories m LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.id IN ${pool} AND ${where} LIMIT 60`
-        : sql`SELECT ${columns},f.ident_tokens,f.body_tokens FROM json_each(${rankedIds}) j CROSS JOIN sp_memories m ON m.id=j.value LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE ${where} LIMIT 60`,
+        ? sql`SELECT ${columns}${hiddenBy},f.ident_tokens,f.body_tokens FROM sp_memories m LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.id IN ${pool} AND ${where} LIMIT 60`
+        : sql`SELECT ${columns}${hiddenBy},f.ident_tokens,f.body_tokens FROM json_each(${rankedIds}) j CROSS JOIN sp_memories m ON m.id=j.value LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE ${where} LIMIT 60`,
       "visible",
     ),
     stmt(
       "recall.companions",
-      sql`SELECT e.src_id a,e.dst_id b,e.relation FROM sp_edges e CROSS JOIN sp_memories ma ON ma.id=e.src_id CROSS JOIN sp_memories mb ON mb.id=e.dst_id WHERE (e.src_id IN ${pool} OR e.dst_id IN ${pool}) AND e.state='accepted' AND ${c.knn?.enabled === false ? raw("e.origin<>'semantic_knn'") : raw("1")} AND (e.src_version IS NULL OR e.src_version=ma.version) AND (e.dst_version IS NULL OR e.dst_version=mb.version) AND ${visible(d, p, "ma")} AND ${visible(d, p, "mb")} LIMIT 300`,
+      sql`SELECT e.src_id a,e.dst_id b,e.relation FROM sp_edges e CROSS JOIN sp_memories ma ON ma.id=e.src_id CROSS JOIN sp_memories mb ON mb.id=e.dst_id WHERE (e.src_id IN ${pool} OR e.dst_id IN ${pool}) AND e.state='accepted' AND ${c.knn?.enabled === false ? raw("e.origin<>'semantic_knn'") : raw("1")} AND (e.src_version IS NULL OR e.src_version=ma.version) AND (e.dst_version IS NULL OR e.dst_version=mb.version) AND ${shown("ma")} AND ${shown("mb")} LIMIT 300`,
       "visible",
     ),
     // The other chunks of the best sources, so a passage the legs missed can still reach the reranker.
@@ -936,7 +949,7 @@ export async function recall(
       ? [
           stmt(
             "recall.drilldown",
-            sql`SELECT ${columns},f.ident_tokens,f.body_tokens,j.aid FROM (SELECT a.value aid,m.scope_key k,m.source_ref r,m.source_seq q,min(a.key) o FROM json_each(${rankedIds}) a CROSS JOIN sp_memories m ON m.id=a.value WHERE m.source_ref IS NOT NULL AND ${where} GROUP BY m.scope_key,m.source_ref ORDER BY o LIMIT ${dd.topSources}) j CROSS JOIN sp_memories m ON m.scope_key=j.k AND m.source_ref=j.r LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.source_ref IS NOT NULL AND m.origin<>'ai' AND (j.q IS NULL OR m.source_seq BETWEEN j.q-32 AND j.q+32) AND m.id NOT IN ${pool} AND ${where} ORDER BY (SELECT count(*) FROM json_each(${JSON.stringify(scored)}) u WHERE instr(' '||f.ident_tokens||' '||f.body_tokens||' ',' '||u.value||' ')>0) DESC,abs(coalesce(m.source_seq,0)-coalesce(j.q,0)),m.id LIMIT ${dd.maxExtra}`,
+            sql`SELECT ${columns}${hiddenBy},f.ident_tokens,f.body_tokens,j.aid FROM (SELECT a.value aid,m.scope_key k,m.source_ref r,m.source_seq q,min(a.key) o FROM json_each(${rankedIds}) a CROSS JOIN sp_memories m ON m.id=a.value WHERE m.source_ref IS NOT NULL AND ${where} GROUP BY m.scope_key,m.source_ref ORDER BY o LIMIT ${dd.topSources}) j CROSS JOIN sp_memories m ON m.scope_key=j.k AND m.source_ref=j.r LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.source_ref IS NOT NULL AND m.origin<>'ai' AND (j.q IS NULL OR m.source_seq BETWEEN j.q-32 AND j.q+32) AND m.id NOT IN ${pool} AND ${where} ORDER BY (SELECT count(*) FROM json_each(${JSON.stringify(scored)}) u WHERE instr(' '||f.ident_tokens||' '||f.body_tokens||' ',' '||u.value||' ')>0) DESC,abs(coalesce(m.source_seq,0)-coalesce(j.q,0)),m.id LIMIT ${dd.maxExtra}`,
             "visible",
           ),
         ]
@@ -1045,7 +1058,7 @@ export async function recall(
           (-Math.max(0, ref - (m.mentioned_at ?? m.created_at)) /
             (86400000 * half));
     x.lifecycle_factor =
-      m.lifecycle === "superseded"
+      m.covered_by || m.lifecycle === "superseded"
         ? 0.5
         : m.lifecycle === "historical" && !intent.history
           ? 0.6
@@ -1374,9 +1387,7 @@ export async function recall(
       evidence: x.rule ? ruleEvidence[x.rule] : "context",
       match_legs: x.legs.map((l) => l.leg),
       conflicts,
-      denied_by: companions
-        .filter((m) => m.kind === "denial" && m.authority !== "observed")
-        .map((m) => m.id),
+      denied_by: companions.filter((m) => m.kind === "denial").map((m) => m.id),
       supporting: [],
     };
     sources.set(source, item);
@@ -1477,7 +1488,7 @@ export async function recall(
           `(SELECT ${alias}s.source_type FROM sp_memory_sources ${alias}s WHERE ${alias}s.memory_id=${alias}.id AND ${alias}s.source_ref=${alias}.source_ref ORDER BY ${alias}s.cited DESC,${alias}s.source_type LIMIT 1)`,
         );
       const frameWhere = and(
-        visible(d, p, "m"),
+        shown(),
         scopeClause(req.scope),
         clean,
         raw("m.origin NOT IN ('dream','digest','ai')"),

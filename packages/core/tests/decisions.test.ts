@@ -209,7 +209,7 @@ test("auditTrajectory filters unauthorized memory IDs, detects injection and rec
   expect(usage).toEqual([{ target_id: m1, count: 1 }]);
 });
 
-test("distill selects high-salience windows, skips held text, deduplicates and writes proposed memories only", async () => {
+test("distill selects high-salience windows, skips held text, deduplicates and stores unconfirmed notes only", async () => {
   const calls: string[] = [];
   const decider: Generator = {
     model: "@cf/google/gemma-4-26b-a4b-it",
@@ -255,7 +255,8 @@ test("distill selects high-salience windows, skips held text, deduplicates and w
     }),
   ).rejects.toThrow("FORBIDDEN");
 
-  // Agent write proposes memories (never auto-approved) and skips held window.
+  // An agent's call stores what the text says, unconfirmed, and skips the held window. A plain string names no
+  // speaker, so the rule in it becomes a note.
   const out = await api.decisions.distill(agent, {
     scope: "space",
     transcript,
@@ -269,12 +270,14 @@ test("distill selects high-salience windows, skips held text, deduplicates and w
   expect(out.skipped_held).toBe(1);
   expect(out.candidates).toHaveLength(1);
   expect(out.proposed).toBe(1);
-  expect(out.candidates[0].status).toBe("proposed");
+  expect(out.candidates[0].status).toBe("approved");
   expect(calls.every((u) => !u.includes("9876543210"))).toBe(true);
-  const stored = await db.all<{ status: string }>(
-    "SELECT status FROM sp_memories WHERE scope_key='space'",
+  const stored = await db.all(
+    "SELECT kind,status,authority FROM sp_memories WHERE scope_key='space'",
   );
-  expect(stored).toEqual([{ status: "proposed" }]);
+  expect(stored).toEqual([
+    { kind: "observation", status: "approved", authority: "observed" },
+  ]);
 });
 
 test("nightly dreaming uses decider, skips 'none' relations and persists confidence and note", async () => {
@@ -297,6 +300,12 @@ test("nightly dreaming uses decider, skips 'none' relations and persists confide
     },
   };
   const { api } = await setup(decider);
+  // Links that a person accepts are proposed only where a person approves first.
+  await api.admin.setScopeMode(owner, {
+    scope: "space",
+    review_mode: "approve",
+    expected: "auto",
+  });
   await api.retain(owner, {
     scope: "space",
     title: "Retry A",

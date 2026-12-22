@@ -29,13 +29,16 @@ import {
   boundary,
   can,
   columns,
+  directs,
   keys,
   quote,
   safeTerms,
   scrub,
   visible,
+  waits,
   type Row,
 } from "./policy";
+import { flat, ungrounded } from "./grounding";
 import { clean, now, store } from "./store";
 import { reserve, reserveStatements, settings } from "./settings";
 import { detectInstructionInjection } from "./poisoning";
@@ -511,6 +514,7 @@ export async function distill(
   check(req.status === undefined || req.status === "proposed");
   const propose = req.propose !== false;
   check(can(p, propose ? "write" : "read"), "FORBIDDEN");
+  let asks = true;
   if (propose) {
     const decision = await d.scope.writable(p, req.scope, {
       scope: req.scope,
@@ -519,6 +523,7 @@ export async function distill(
       source: req.source ? { ...req.source, seq: 0 } : undefined,
     });
     check(decision.allowed, "FORBIDDEN");
+    asks = await waits(d, decision.forceScope ?? req.scope);
   }
   const susp = await read<{ n: number }>(
     d.db,
@@ -579,6 +584,14 @@ export async function distill(
     boundary +
     "\nExtract at most one durable long-term memory (rule, denial, decision, exception, fact, preference, handoff or observation) from the quoted session window. Set keep=false for small talk, transient chatter or unclear content. Keep memory concise and factual; cite a short verbatim evidence snippet.";
 
+  // Only what the person typed can direct an agent, and a plain string does not say which words were theirs.
+  const typed =
+    typeof req.transcript === "string"
+      ? []
+      : req.transcript
+          .filter((x) => x.role === "user")
+          .map((x) => flat(scrub(d.privacy, terms, x.content).text));
+  const run = "distill:" + crypto.randomUUID();
   const candidates: DistillCandidate[] = [];
   const seen = new Set<string>();
   let skipped_held = 0;
@@ -658,15 +671,25 @@ export async function distill(
       salience: w.salience,
     };
     if (propose) {
-      const flat = (v: string) =>
-        v.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
-      // A quote that is not in the window is invented, so a person decides.
-      const autoApproveDistill =
-        !!s.auto_approve_agent_writes &&
-        !windowInjected &&
-        !!candidate.evidence &&
-        flat(scrubbed.text).includes(flat(candidate.evidence)) &&
-        req.status !== "proposed";
+      const auto = !asks && !windowInjected && req.status !== "proposed";
+      // Nobody looks before it applies, so what the window does not say word for word is returned and not stored.
+      if (
+        auto &&
+        ungrounded(
+          scrubbed.text,
+          candidate.evidence,
+          candidate.title + "\n" + candidate.body,
+        )
+      ) {
+        candidates.push(candidate);
+        continue;
+      }
+      if (
+        auto &&
+        directs(candidate.kind) &&
+        !typed.some((x) => x.includes(flat(candidate.evidence)))
+      )
+        candidate.kind = "observation";
       const saved = await store(d).retain(
         p,
         {
@@ -674,10 +697,10 @@ export async function distill(
           kind: candidate.kind,
           title: candidate.title,
           body: candidate.body,
-          status: autoApproveDistill ? undefined : "proposed",
+          status: auto ? undefined : "proposed",
           source: req.source ? { ...req.source, seq: w.index } : undefined,
         },
-        { requireAutoApprove: autoApproveDistill },
+        { requireAutoApprove: auto, run },
       );
       if (saved.memories[0]) {
         candidate.memory_id = saved.memories[0].id;
@@ -698,6 +721,7 @@ export async function distill(
     skipped_held,
     candidates,
     proposed,
+    ...(proposed ? { run } : {}),
   };
 }
 

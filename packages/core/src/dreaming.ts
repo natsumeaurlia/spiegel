@@ -33,11 +33,12 @@ import {
   quote,
   briefLine,
   briefAppendBudget,
+  waits,
 } from "./policy";
 import { store, now, scopeClause, clean, closeSuperseded } from "./store";
 import { settings, reserve } from "./settings";
 import { queryTerms } from "./text";
-import { consolidateProfiles } from "./profiles";
+import { cardStatus, consolidateProfiles, shownCards } from "./profiles";
 const stale = (d: SpiegelDeps, p: Principal) =>
   sql`NOT EXISTS(SELECT 1 FROM sp_proposal_sources a LEFT JOIN sp_memories m ON m.id=a.memory_id WHERE a.proposal_id=q.id AND (m.id IS NULL OR m.version<>a.memory_version OR m.scope_key<>q.scope_key OR m.valid_until<=${now(d)} OR m.valid_from>${now(d)} OR NOT (${visible(d, p)}))) AND EXISTS(SELECT 1 FROM sp_proposal_sources b WHERE b.proposal_id=q.id)`;
 export async function proposals(
@@ -145,17 +146,24 @@ export async function review(
     limit,
     cursor: req.cursor,
   });
-  const items: ReviewItem[] = list.items.map((memory) => {
-    const reasons = [
-      ...(memory.privacy_state === "held" ? (["privacy_hold"] as const) : []),
-      ...(memory.injection_warning ? (["injection"] as const) : []),
-    ];
-    return {
-      type: "memory",
-      memory,
-      reasons: reasons.length ? reasons : ["proposed"],
-    };
-  });
+  const items: ReviewItem[] = list.items
+    // An automatic summary that lost a member waits for the next night, not for a person.
+    .filter(
+      (x) =>
+        x.authority !== "observed" ||
+        !["digest", "dream", "ai"].includes(x.origin),
+    )
+    .map((memory) => {
+      const reasons = [
+        ...(memory.privacy_state === "held" ? (["privacy_hold"] as const) : []),
+        ...(memory.injection_warning ? (["injection"] as const) : []),
+      ];
+      return {
+        type: "memory",
+        memory,
+        reasons: reasons.length ? reasons : ["proposed"],
+      };
+    });
   if (can(p, "write:approved") && p.kind !== "agent") {
     if (list.items.length) {
       const versionById = new Map(list.items.map((m) => [m.id, m.version]));
@@ -381,6 +389,13 @@ export const nightly = (async (
       ),
       members = recent.slice(0, 20);
     if (members.length < 2) continue;
+    // Where nobody asks first, cards apply at once, and links or tasks that only a person could accept are not made.
+    const auto = !(await waits(d, key)),
+      night = {
+        auto,
+        run: "night:" + today,
+        cards: auto ? await shownCards(d, p, key) : [],
+      };
     const tokens = members.map(
       (m) => new Set(queryTerms(m.title + " " + m.body).body),
     );
@@ -405,7 +420,7 @@ export const nightly = (async (
       number | null,
       string | null,
     ][] = [];
-    for (let i = 0; i < members.length; i++)
+    for (let i = 0; !auto && i < members.length; i++)
       for (let j = i + 1; j < members.length; j++) {
         const a = members[i],
           b = members[j];
@@ -540,7 +555,8 @@ export const nightly = (async (
           scopeDone = false;
           break;
         }
-        if (kind === "digest" && group.length < 4) continue;
+        // The digest repeats the card; it exists so that a person can pick one of the two.
+        if (kind === "digest" && (auto || group.length < 4)) continue;
         const fp =
           (kind === "digest" ? "digest:" : "dream:card:") + fingerprint;
         if (
@@ -562,12 +578,14 @@ export const nightly = (async (
             kind,
             title: kind === "card" ? "Project Card" : "Digest",
             body,
-            status: "proposed",
+            ...cardStatus(night, "Project Card", isInternal),
           },
           {
             origin: kind === "card" ? "dream" : "digest",
             fingerprint: fp,
             members: group,
+            requireAutoApprove: auto,
+            run: night.run,
             ...(isInternal ? { forceInternal: true } : {}),
           },
         );
@@ -577,6 +595,7 @@ export const nightly = (async (
         scopeDone = false;
         break;
       }
+      if (auto) continue;
       const title =
         "Review " +
         (group.find((x) => x.lifecycle === "open_question")?.title ||
@@ -600,7 +619,7 @@ export const nightly = (async (
       break;
     }
     try {
-      const made = await consolidateProfiles(d, p, key, recent, s);
+      const made = await consolidateProfiles(d, p, key, recent, s, night);
       result.profiles += made.profiles;
       result.timelines += made.timelines;
     } catch {
@@ -670,7 +689,7 @@ export const nightly = (async (
       stmt(
         "brief.epoch",
         // The second half settles the additions before they outgrow their own share, which would push the first of them out.
-        sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND ((SELECT count(*) FROM sp_memories WHERE status='approved' AND kind IN ('rule','decision','denial','preference') AND (approved_at>brief_epoch_at OR (lifecycle='superseded' AND updated_at>brief_epoch_at)))>=20 OR (${+appendOverflow}=1 AND brief_epoch_at=${appendEpochAt}))`,
+        sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND ((SELECT count(*) FROM sp_memories WHERE status='approved' AND authority<>'observed' AND kind IN ('rule','decision','denial','preference') AND (approved_at>brief_epoch_at OR (lifecycle='superseded' AND updated_at>brief_epoch_at)))>=20 OR (${+appendOverflow}=1 AND brief_epoch_at=${appendEpochAt}))`,
       ),
     ]);
   }

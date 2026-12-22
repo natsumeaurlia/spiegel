@@ -38,6 +38,12 @@ export const plain = (text: string) =>
 export const detectInstructionInjection = (text: string) =>
   INJECTION.test(plain(text));
 
+const RUNS =
+  /(^|\s)!`|```!|~~~!|^[ \t]*["']?(?:allowed-tools|hooks)["']?[ \t]*:/im;
+/** Whether a host would run something while it loads a skill: !`command`, a ```! block anywhere in a line, or what a header line grants. */
+export const runnable = (text: string) =>
+  RUNS.test(text) || RUNS.test(plain(text));
+
 /** Text for inside a prompt fence: no tag in it can open or close one. */
 export const fenced = (text: string) =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");

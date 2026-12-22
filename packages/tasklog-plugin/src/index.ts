@@ -179,7 +179,12 @@ export function createTasklogRemote(opts: Options): TasklogRemote {
       );
       if (binding) return binding.retain(c, i);
       check(!internal(i.scope), "FORBIDDEN");
-      return call("retain", { ...i, status: "proposed" });
+      // The scope's mode on the server decides whether this applies at once or waits.
+      return call("retain", i);
+    },
+    async undo(p, target) {
+      const c = await principal(p);
+      return binding ? binding.undo(c, target) : call("undo", target);
     },
     async recall(p, i) {
       const c = await principal(p);

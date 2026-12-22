@@ -101,13 +101,15 @@ export const defaults: SpiegelConfig = {
       decision: 0.18,
       preference: 0.07,
       append: 0.1,
-      exception: 0.06,
-      open: 0.04,
-      index: 0.02,
-      recent: 0.07,
-      card: 0.03,
-      topic: 0.03,
-      skills: 0.02,
+      auto: 0.09,
+      exception: 0.04,
+      open: 0.02,
+      index: 0.01,
+      recent: 0.04,
+      card: 0.02,
+      topic: 0.02,
+      skills: 0.01,
+      changes: 0.02,
     },
   },
   calibration: {
@@ -196,7 +198,7 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
   const auto_approve_agent_writes =
     typeof stored.autoApproveAgentWrites === "boolean"
       ? stored.autoApproveAgentWrites
-      : !!d.config?.autoApproveAgentWrites;
+      : (d.config?.autoApproveAgentWrites ?? true);
   return {
     ...x,
     enabled: !!r.enabled,

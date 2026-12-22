@@ -13,6 +13,10 @@ import type {
   Health,
   RevisionView,
   AdminApi,
+  CommitView,
+  ScopeModeView,
+  UndoResult,
+  UndoTarget,
   SessionView,
   SessionGetResult,
   SessionSearchResult,
@@ -94,6 +98,9 @@ const Memory = ({ m }: { m: MemoryView }) => (
       {m.status === "approved" && m.privacy_state === "held"
         ? " · held, not searchable"
         : ""}
+      {m.status === "approved" && m.authority === "observed"
+        ? " · learned automatically"
+        : ""}
     </small>
     <h3>{m.title || m.canonical_name || m.scope}</h3>
     <p class="body">{m.body}</p>
@@ -104,9 +111,27 @@ const Memory = ({ m }: { m: MemoryView }) => (
     </div>
   </>
 );
+/** A locked memory stays in force whatever agents write; they only leave a note that disagrees. */
+function Lock({ m }: { m: MemoryView }) {
+  const [on, setOn] = useState(m.pinned);
+  return (
+    <button
+      aria-pressed={on}
+      onClick={() =>
+        run(async () => {
+          await api("memories/" + m.id, { pinned: !on }, "PATCH");
+          setOn(!on);
+        })
+      }
+    >
+      {on ? "Unlock" : "Lock"}
+    </button>
+  );
+}
 const Details = ({ m }: { m: MemoryView }) => (
   <>
     <Memory m={m} />
+    {m.status === "approved" && <Lock m={m} />}
     <dl>
       {Object.entries({
         Lifecycle: m.lifecycle,
@@ -290,7 +315,8 @@ const pages: Record<string, [string, FunctionComponent<Props>]> = {
   Mirror: ["Knowledge network", Mirror],
   Recall: ["Live recall", Recall],
   Sessions: ["Agent sessions", Sessions],
-  Review: ["Review queue", Review],
+  Learned: ["Learned automatically", Learned],
+  Review: ["Waiting for a person", Review],
   Dreaming: ["Nightly dreaming", Dreaming],
   Skills: ["Skills library", Skills],
   Health: ["Health & activity", Activity],
@@ -1101,12 +1127,86 @@ function SessionSearch(props: { scope: string; open: (s: Ref) => void }) {
     </article>
   );
 }
+type Commits = { items: CommitView[]; next_cursor: string | null };
+/** What applied without a person, the newest first. One click takes an entry, or everything from its run, back. */
+function Learned({ scope, reload }: Props) {
+  const [list, setList] = useState<Commits>();
+  const load = (cursor = "") =>
+    run(async () => {
+      const query = new URLSearchParams({
+        limit: "30",
+        ...(scope && { scope }),
+        ...(cursor && { cursor }),
+      });
+      const r = await api<Commits>("commits?" + query);
+      setList((old) => ({
+        ...r,
+        items: [...((cursor && old?.items) || []), ...r.items],
+      }));
+    });
+  useEffect(() => load(), []);
+  if (!list) return <Loading />;
+  const undo = (target: UndoTarget) =>
+    run(async () => {
+      while ((await api<UndoResult>("undo", target)).more);
+      reload();
+    });
+  const names = (ids: number[]) => ids.map((id) => "m" + id).join(", ");
+  return (
+    <>
+      {!list.items.length && <Empty title="Nothing learned yet" />}
+      {list.items.map((x) => (
+        <article key={x.id}>
+          <small>
+            c{x.id} · {x.kind ?? x.type} · {x.scope} · {x.actor} ·{" "}
+            {fmt(x.created_at)}
+          </small>
+          <h3>{x.title}</h3>
+          <p class="body">{x.excerpt}</p>
+          {x.replaced.length > 0 && (
+            <p>Hides {names(x.replaced)}. Undo puts it back in force.</p>
+          )}
+          {x.conflicts.length > 0 && (
+            <p>
+              Disagrees with {names(x.conflicts)}, which is locked and stays in
+              force.
+            </p>
+          )}
+          <div class="row">
+            {x.open ? (
+              <button onClick={() => undo({ commit: x.id })}>Undo</button>
+            ) : (
+              <span>
+                {x.undone_at
+                  ? "Undone by " + x.undone_by
+                  : "Confirmed, changed or replaced since"}
+              </span>
+            )}
+            {x.open && x.run && (
+              <button onClick={() => undo({ run: x.run! })}>
+                Undo everything from this run
+              </button>
+            )}
+          </div>
+        </article>
+      ))}
+      {list.next_cursor && (
+        <button onClick={() => load(list.next_cursor!)}>Older</button>
+      )}
+    </>
+  );
+}
 function Review({ scope, reload }: Props) {
   const queue = useLoad(() => api<ReviewQueue>("review" + suffix(scope)));
   if (!queue) return <Loading />;
-  if (!queue.items.length) return <Empty title="No pending reviews" />;
+  if (!queue.items.length) return <Empty title="Nothing is waiting" />;
   return (
     <>
+      <p>
+        These look private or like instructions, were saved as proposals, or
+        belong to a scope that waits for a person. Everything else is already in
+        force and listed under Learned.
+      </p>
       {queue.items.map((r) => (
         <Item r={r} reload={reload} />
       ))}
@@ -1372,10 +1472,11 @@ function Preferences({ reload }: Props) {
         last_cron: object;
       }>("settings"),
       api<{ term: string; kind: string }[]>("settings/terms"),
+      api<{ modes: ScopeModeView[] }>("scopes"),
     ]),
   );
   if (!data) return <Loading />;
-  const [{ settings: s, bindings, last_cron }, terms] = data;
+  const [{ settings: s, bindings, last_cron }, terms, { modes }] = data;
   const words = (kind: string) =>
     terms
       .filter((t) => t.kind === kind)
@@ -1442,18 +1543,17 @@ function Preferences({ reload }: Props) {
                 name="auto_approve_agent_writes"
                 defaultChecked={!!s.auto_approve_agent_writes}
               />{" "}
-              Auto-approve clean MCP and agent writes
+              Apply what agents write at once
             </label>
           </div>
           <p>
-            Applies only to clean or redacted descriptive kinds (observation,
-            fact, handoff) from MCP retain/append_session, agent retain, session
-            flushes and distill, stored as unconfirmed (observed). Normative
-            kinds, privacy holds (held), prompt injection detections and derived
-            cards still require review. Toggling this flag does not rotate
-            consent or remove external copies. Revoking a token only blocks
-            future API calls; suspending a principal hides its unconfirmed
-            memories.
+            Rules, preferences, facts, names and skills from agents, sessions
+            and nightly runs take effect without a click. Each one is listed
+            under Learned, where one click takes it back. Text that looks
+            private or like instructions still waits. Revoking a token only
+            blocks future API calls; suspending a principal hides everything it
+            wrote that no person confirmed. Turn this off to make every scope
+            wait for a person.
           </p>
           <div class="row">
             {limits.map((k) => (
@@ -1472,6 +1572,34 @@ function Preferences({ reload }: Props) {
             </label>
           </div>
         </Form>
+      </article>
+      <article>
+        <h3>Scopes that wait for a person</h3>
+        <p>
+          Turn this on only for a scope that an organization shares and wants to
+          approve. Rules agents wrote there go out of sight until a person
+          confirms them.
+        </p>
+        <div class="row">
+          {modes.map(({ scope, review_mode: expected }) => (
+            <label>
+              <input
+                type="checkbox"
+                checked={expected === "approve"}
+                onChange={(e) => {
+                  const review_mode = e.currentTarget.checked
+                    ? "approve"
+                    : "auto";
+                  run(async () => {
+                    await api("scopes/mode", { scope, review_mode, expected });
+                    reload();
+                  });
+                }}
+              />{" "}
+              {scope}
+            </label>
+          ))}
+        </div>
       </article>
       <article>
         <h3>Private terms</h3>

@@ -343,6 +343,7 @@ test("fewer vectors: extracted parents and closed memories drop theirs, empty sc
         ].map((body) => ({
           title: "",
           body,
+          quote: "Alice said she moved to Berlin last week.",
           kind: "fact",
           occurred_start: "",
           occurred_end: "",
@@ -479,10 +480,11 @@ test("the information gate skips atomic statements and chunks of one source and 
         opts.schema as { properties: { facts: { maxItems: number } } }
       ).properties.facts.maxItems;
       calls.push({ system, user, max });
-      const fact = (chunk_index: number, body: string) => ({
+      const fact = (chunk_index: number, body: string, quote = body) => ({
         chunk_index,
         title: "",
         body,
+        quote,
         kind: "fact",
         occurred_start: "",
         occurred_end: "",
@@ -494,15 +496,23 @@ test("the information gate skips atomic statements and chunks of one source and 
           ? [
               fact(
                 0,
-                "The billing service moved from MySQL to Postgres in 2025.",
+                "The billing service moved from MySQL to Postgres.",
+                "Billing moved to Postgres.",
               ),
               fact(
                 1,
                 "The reporting jobs read from the Postgres replica nightly.",
+                "Reports read the replica.",
               ),
               fact(7, "A fact that names no chunk of the request."),
             ]
-          : [fact(0, "Finance reads the archived invoices every month.")],
+          : [
+              fact(
+                0,
+                "Finance reads the archived invoices every month.",
+                "Finance reads them.",
+              ),
+            ],
       } as T;
     },
   };
@@ -724,6 +734,7 @@ test("deleting AI facts restores parent vector while consent withdrawal and susp
         ].map((body) => ({
           title: "",
           body,
+          quote: "Alice said she moved to Berlin last week.",
           kind: "fact",
           occurred_start: "",
           occurred_end: "",
@@ -772,7 +783,7 @@ test("deleting AI facts restores parent vector while consent withdrawal and susp
   const parent2 = (
     await api.retain(owner, {
       scope: "team",
-      body: "Alice said she likes Berlin. She commutes by bike.",
+      body: "Alice said she moved to Berlin last week. She commutes by bike.",
       source: { ref: "chat-consent" },
       extractFacts: true,
     })
@@ -1206,8 +1217,9 @@ test("Free-tier batched fact extraction handles 2 parents x 12 facts under stric
     facts: [0, 1].flatMap((chunk_index) =>
       Array.from({ length: perChunk }, (_, i) => ({
         chunk_index,
-        title: `Project fact c${chunk_index}-${i}`,
-        body: `Project service component ${chunk_index}-${i} runs on Postgres cluster ${i} in region eu-central.`,
+        title: `Project fact ${"ab"[chunk_index]}${"abcdefghijkl"[i]}`,
+        body: `Project service component ${"ab"[chunk_index]}${"abcdefghijkl"[i]} runs on Postgres in region eu-central.`,
+        quote: "It updated twelve service components across the cluster.",
         kind: "fact",
         occurred_start: "2026-01-10",
         occurred_end: "",
@@ -1392,8 +1404,9 @@ test("mid-extraction D1 budget deferral preserves pending queue rows, avoids pre
         facts: [0, 1].flatMap((chunk_index) =>
           Array.from({ length: 12 }, (_, i) => ({
             chunk_index,
-            title: `Deferred fact c${chunk_index}-${i}`,
-            body: `Deferred project detail ${chunk_index}-${i} tracks migration batch ${i} cleanly.`,
+            title: `Deferred fact ${"ab"[chunk_index]}${"abcdefghijkl"[i]}`,
+            body: `Deferred project detail ${"ab"[chunk_index]}${"abcdefghijkl"[i]} tracks its migration batch cleanly.`,
+            quote: "It split into twelve tracked milestones.",
             kind: "fact",
             occurred_start: "2026-01-12",
             occurred_end: "",

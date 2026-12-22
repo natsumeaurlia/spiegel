@@ -115,7 +115,7 @@ test("MCP schemas omit unconstrained object flags and implementation limits", as
   const distillTool = result.tools.find(
     (t: { name: string }) => t.name === "spiegel_distill",
   );
-  expect(distillTool.description).toContain("auto_approve_agent_writes");
+  expect(distillTool.description).toContain("spiegel_undo");
 });
 test("MCP accepts boolean or counted fill, strict integer IDs and omits null options", async () => {
   for (const fill of [true, false, 5, 50, null]) {
@@ -660,7 +660,7 @@ test("MCP write tools whitelist published fields and strip undocumented options 
       scope: "s",
       body: "whitelisted body",
       title: "t",
-      supersedes: [1, 2],
+      supersedes: [{ id: 1, version: 2, extra: "drop" }],
       confirmPrivacy: true,
       extractFacts: true,
       chunk: "none",
@@ -677,12 +677,12 @@ test("MCP write tools whitelist published fields and strip undocumented options 
   const retInput = JSON.stringify(stored);
   expect(retInput).toContain('"body":"whitelisted body"');
   expect(retInput).toContain('"ref":"doc-1"');
+  expect(retInput).toContain('"supersedes":[{"id":1,"version":2}]');
   expect(retInput).not.toMatch(
-    /supersedes|confirmPrivacy|extractFacts|chunk|extra|"status":"approved"/,
+    /confirmPrivacy|extractFacts|chunk|extra|"status":"approved"/,
   );
   expect(ignored).toEqual(
     expect.arrayContaining([
-      "supersedes",
       "confirmPrivacy",
       "extractFacts",
       "chunk",

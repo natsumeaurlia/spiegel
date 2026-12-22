@@ -266,13 +266,14 @@ export function service(e: Env) {
   const free = e.SPIEGEL_TIER === "free",
     dims = Number(e.SPIEGEL_EMBEDDING_DIMS ?? (free ? 256 : 768));
   check([128, 256, 512, 768].includes(dims), "SPIEGEL_EMBEDDING_DIMS");
-  const autoApproveEnv =
-    e.SPIEGEL_AUTO_APPROVE_AGENT_WRITES === "true" ||
-    e.SPIEGEL_AUTO_APPROVE_AGENT_WRITES === "1";
+  // Unset means on. Only an explicit "false" or "0" makes every scope wait for a person.
+  const waits = ["false", "0"].includes(
+    e.SPIEGEL_AUTO_APPROVE_AGENT_WRITES ?? "",
+  );
   const db = d1(e.DB),
     config = withPreset(
       e.SPIEGEL_TIER,
-      autoApproveEnv ? { autoApproveAgentWrites: true } : undefined,
+      waits ? { autoApproveAgentWrites: false } : undefined,
     ),
     d: SpiegelDeps = {
       db,

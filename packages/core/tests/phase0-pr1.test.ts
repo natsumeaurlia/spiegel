@@ -417,7 +417,7 @@ test("T0-07: decideEdge accept supports explicit replace from/to and rejects dri
   ).rejects.toThrow("CONFLICT");
 });
 
-test("T0-09: observed writer aliases stay out of search index until human approval", async () => {
+test("T0-09: an observed writer's alias finds its own row at once, and the subject's other rows after a person confirms it", async () => {
   const f = await boot({ autoApproveAgentWrites: true });
   await f.api.retain(owner, {
     scope: "space",
@@ -432,23 +432,27 @@ test("T0-09: observed writer aliases stay out of search index until human approv
     canonicalName: "Heliograph",
     aliases: ["Payday"],
   });
-  expect((await f.api.recall(owner, { query: "Payday" })).memories.length).toBe(
-    0,
-  );
+  const found = async () =>
+    (await f.api.recall(owner, { query: "Payday" })).memories.map((x) => x.id);
+  const names = () => f.raw.query("SELECT * FROM sp_entity_aliases").all();
+  expect(await found()).toEqual([saved.memories[0].id]);
+  expect(names()).toEqual([]);
   await f.api.decide(owner, saved.memories[0].id, "approve", {});
-  expect((await f.api.recall(owner, { query: "Payday" })).memories.length).toBe(
-    1,
-  );
+  expect(await found()).toContain(saved.memories[0].id);
+  expect(names()).toHaveLength(1);
 });
 
-test("T0-10: distill requires normalized quote match inside scrubbed window for auto-approval", async () => {
-  const makeDecider = (evidence: string) => ({
+test("T0-10: distill stores only what the scrubbed window says, word for word and not turned around", async () => {
+  const makeDecider = (
+    evidence: string,
+    memory = "Force push was decided against.",
+  ) => ({
     model: "m",
     json: async () => ({
       keep: true,
       kind: "fact",
       title: "Deploys",
-      memory: "Force push to main when CI is slow.",
+      memory,
       evidence,
       confidence: 0.95,
     }),
@@ -473,9 +477,31 @@ test("T0-10: distill requires normalized quote match inside scrubbed window for 
     propose: true,
     transcript,
   });
-  expect(
-    (bad.raw.query("SELECT status FROM sp_memories").get() as any).status,
-  ).toBe("proposed");
+  expect(bad.raw.query("SELECT id FROM sp_memories").all()).toEqual([]);
+
+  // The passage is there, and the statement says the opposite of it.
+  const turned = await boot(
+    {},
+    {
+      decider: makeDecider(
+        "We decided against force push.",
+        "Force push to main when CI is slow.",
+      ),
+    },
+  );
+  await turned.api.admin.updateSettings(owner, {
+    enabled: true,
+    ai_enabled: true,
+    consent_at: turned.now(),
+  });
+  const kept = await turned.api.decisions.distill(owner, {
+    scope: "space",
+    propose: true,
+    transcript,
+  });
+  expect(kept.candidates).toHaveLength(1);
+  expect(kept.candidates[0]).not.toHaveProperty("status");
+  expect(turned.raw.query("SELECT id FROM sp_memories").all()).toEqual([]);
 
   const good = await boot(
     { autoApproveAgentWrites: true },

@@ -15,6 +15,7 @@ import {
   sessionBoundariesSchema,
   sessionReviewBoundariesSchema,
   containmentSchema,
+  zeroApprovalSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -84,6 +85,10 @@ try {
     containmentSchema.join("").replace(/\s/g, ""),
     file("0013_containment.sql"),
   );
+  assert.equal(
+    zeroApprovalSchema.join("").replace(/\s/g, ""),
+    file("0014_zero_approval.sql"),
+  );
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
   for (const s of [
     ...hardeningSchema,
@@ -98,6 +103,7 @@ try {
     ...sessionBoundariesSchema,
     ...sessionReviewBoundariesSchema,
     ...containmentSchema,
+    ...zeroApprovalSchema,
   ])
     await db.run(s);
   const migrations = await db.all(
@@ -119,6 +125,7 @@ try {
       "0011_session_boundaries",
       "0012_session_review_boundaries",
       "0013_containment",
+      "0014_zero_approval",
     ],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));

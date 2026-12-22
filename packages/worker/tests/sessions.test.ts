@@ -509,7 +509,7 @@ test("agents never reach internal sessions, a shared ID needs a scope and every 
     expect((await call(path, { token, json }))[0]).toBe(413);
 });
 
-test("MCP append_session auto-flushes as proposed even with an owner token", async () => {
+test("MCP append_session auto-flushes apply unconfirmed even with an owner token", async () => {
   const { token, raw, env } = await setup();
   const postMcp = async (i: number) => {
     const r = await worker.fetch(
@@ -555,11 +555,11 @@ test("MCP append_session auto-flushes as proposed even with an owner token", asy
   expect(last.flushed).toBe(true);
   expect(last.retained).toBeGreaterThan(0);
   const rows = raw
-    .query<{ status: string }, []>(
-      "SELECT status FROM sp_memories WHERE source_ref='session:mcp.auto'",
+    .query<{ status: string; authority: string }, []>(
+      "SELECT status,authority FROM sp_memories WHERE source_ref='session:mcp.auto'",
     )
     .all();
   expect(rows.length).toBeGreaterThan(0);
-  expect(rows.every((x) => x.status === "proposed")).toBe(true);
-  expect(rows.some((x) => x.status === "approved")).toBe(false);
+  expect(rows.every((x) => x.status === "approved")).toBe(true);
+  expect(rows.some((x) => x.authority !== "observed")).toBe(false);
 });

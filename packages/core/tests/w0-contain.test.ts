@@ -78,6 +78,13 @@ async function boot(auto = true) {
   };
 }
 
+/** From here on a person approves first in this scope. */
+const ask = (f: Awaited<ReturnType<typeof boot>>) =>
+  f.api.admin.setScopeMode(owner, {
+    scope: "space",
+    review_mode: "approve",
+    expected: "auto",
+  });
 const save = async (
   f: Awaited<ReturnType<typeof boot>>,
   p: Principal,
@@ -95,24 +102,37 @@ const save = async (
   return { ...r, id: r.memories[0].id };
 };
 
-test("only descriptive kinds take effect without a person", async () => {
+test("every kind takes effect without a person, and none does where a person approves first", async () => {
   const f = await boot();
-  for (const k of ["rule", "denial", "decision", "exception", "preference"])
+  const kinds = [
+    "rule",
+    "denial",
+    "decision",
+    "exception",
+    "preference",
+    "observation",
+    "fact",
+    "handoff",
+  ];
+  for (const kind of kinds)
     expect(
-      f.get((await save(f, bot, `The ${k} entry for cobalt gate`, k)).id),
+      f.get((await save(f, bot, `The ${kind} entry, cobalt gate`, kind)).id),
     ).toMatchObject({
-      status: "proposed",
-      authority: "candidate",
-      owner_ref: null,
-    });
-  for (const k of ["observation", "fact", "handoff"])
-    expect(
-      f.get((await save(f, bot, `The ${k} entry for amber gate`, k)).id),
-    ).toMatchObject({
+      kind,
       status: "approved",
       authority: "observed",
       owner_ref: null,
       proposed_by: "agent:bot",
+    });
+  await ask(f);
+  for (const kind of kinds)
+    expect(
+      f.get((await save(f, bot, `The ${kind} entry, amber gate`, kind)).id),
+    ).toMatchObject({
+      kind,
+      status: "proposed",
+      authority: "candidate",
+      owner_ref: null,
     });
 });
 
@@ -288,7 +308,7 @@ test("a rule a person approved in an older version still reaches the brief", asy
   expect(await ids()).toBeUndefined();
 });
 
-test("a denial no person confirmed is shown as a conflict and denies nothing", async () => {
+test("a denial no person confirmed denies while it is in force, and not where a person approves first", async () => {
   const f = await boot();
   const fact = await save(
     f,
@@ -314,15 +334,16 @@ test("a denial no person confirmed is shown as a conflict and denies nothing", a
     return [m.conflicts, m.denied_by];
   };
   expect(await links()).toEqual([[denial.id], [denial.id]]);
-  // A row the release before approved on its own.
   f.raw.run(
     "UPDATE sp_memories SET authority='observed',proposed_by='agent:bot' WHERE id=?",
     [denial.id],
   );
-  expect(await links()).toEqual([[denial.id], []]);
+  expect(await links()).toEqual([[denial.id], [denial.id]]);
+  await ask(f);
+  expect(await links()).toEqual([[], []]);
 });
 
-test("facts extracted from an observed parent keep its writer, hold rules for review, and confirm on parent approval", async () => {
+test("facts extracted from an observed parent keep its writer, never become rules, and outlive the parent's approval", async () => {
   const f = await boot();
   const gen: Generator = {
     model: "mock-extract",
@@ -333,12 +354,14 @@ test("facts extracted from an observed parent keep its writer, hold rules for re
             kind: "rule",
             title: "Freeze rule",
             body: "Never deploy the amber beacon on Mondays.",
+            quote: "Never deploy the amber beacon on Mondays.",
             tags: ["ops"],
           },
           {
             kind: "fact",
             title: "Port fact",
             body: "The amber beacon uses port 9443.",
+            quote: "The amber beacon uses port 9443.",
             tags: ["ops"],
           },
         ],
@@ -363,14 +386,15 @@ test("facts extracted from an observed parent keep its writer, hold rules for re
     kids.map((k) => [k.kind, k.status, k.authority, k.proposed_by]),
   ).toEqual([
     ["fact", "approved", "observed", "agent:bot"],
-    ["rule", "proposed", "candidate", "agent:bot"],
+    ["observation", "approved", "observed", "agent:bot"],
   ]);
   const factId = kids.find((k) => k.kind === "fact").id as number;
+  // The note is a person's now. A model still worded the fact, so it answers to the job and not to the agent.
   await f.api.decide(owner, parent.id, "approve");
   expect(f.get(factId)).toMatchObject({
     status: "approved",
-    authority: "stated",
-    proposed_by: "agent:bot",
+    authority: "observed",
+    proposed_by: "system",
   });
 });
 
@@ -421,7 +445,9 @@ test("admin principals, suspend/resume imported writer, authority filter, import
     "INSERT INTO sp_memory_sources(memory_id,source_type,source_ref) SELECT id,'session','session:legacy' FROM sp_memories WHERE content_hash='sys-obs-1'",
   );
   // Seed a proposed row so principal.proposed aggregates non-empty data.
-  await save(f, bot, "Never skip checksum checks", "rule");
+  await save(f, bot, "Never skip checksum checks", "rule", {
+    status: "proposed",
+  });
 
   // Authority filter returns only observed rows.
   const obsList = await f.api.list(owner, { authority: "observed", limit: 50 });
@@ -557,7 +583,7 @@ test("admin principals, suspend/resume imported writer, authority filter, import
   expect(secondBatch).toMatchObject({ matched: 5, revoked: 5, remaining: 0 });
 });
 
-test("supersedes waits for a person unless the writer replaces its own note", async () => {
+test("supersedes waits where a person approves first, and elsewhere hides without closing", async () => {
   const f = await boot();
   const old = await save(
     f,
@@ -565,6 +591,7 @@ test("supersedes waits for a person unless the writer replaces its own note", as
     "The staging database is Postgres 14",
     "decision",
   );
+  await ask(f);
   const p = await save(
     f,
     bot,
@@ -582,21 +609,37 @@ test("supersedes waits for a person unless the writer replaces its own note", as
     lifecycle: "superseded",
     superseded_by: p.id,
   });
+  await f.api.admin.setScopeMode(owner, {
+    scope: "space",
+    review_mode: "auto",
+    expected: "approve",
+  });
   const mine = await save(f, bot, "The amber beacon listens on port 9443"),
     theirs = await save(f, peer, "The cobalt gate listens on port 9555");
   const nu = await save(f, bot, "Both listen on port 9777 now", "observation", {
     supersedes: [mine.id, theirs.id],
   });
-  expect((nu as any).supersedes.applied).toEqual([mine.id]);
-  expect((nu as any).supersedes.pending.sort()).toEqual([theirs.id]);
-  expect(f.get(mine.id).lifecycle).toBe("superseded");
-  expect(f.get(theirs.id).lifecycle).toBe("current");
-  const q = await f.api.review(owner, { types: ["edge"] } as any);
-  const edge = q.items.find(
-    (x: any) => x.relation === "supersedes" && x.to.id === theirs.id,
-  ) as any;
-  await f.api.decideEdge(owner, edge.id, "accept");
-  expect(f.get(theirs.id).lifecycle).toBe("superseded");
+  expect((nu as any).supersedes).toEqual({
+    applied: [mine.id, theirs.id],
+    pending: [],
+  });
+  const seen = async () =>
+    (
+      await f.api.recall(owner, { query: "listen on port", abstain: "off" })
+    ).memories
+      .map((x) => x.id)
+      .sort();
+  expect(await seen()).toEqual([nu.id]);
+  // Neither row was written to, so taking the note back is all it takes.
+  expect([f.get(mine.id).lifecycle, f.get(theirs.id).lifecycle]).toEqual([
+    "current",
+    "current",
+  ]);
+  expect(await f.api.undo(bot, { commit: nu.commit_id! })).toMatchObject({
+    restored: [mine.id, theirs.id],
+    left: [],
+  });
+  expect(await seen()).toEqual([mine.id, theirs.id]);
 });
 
 test("approving closes only what the approver names", async () => {
@@ -919,6 +962,7 @@ INSERT INTO sp_memory_sources(memory_id,source_type,source_ref,visibility_key) S
 
 test("a night records only the pairs the model read, and continues remaining pairs next night", async () => {
   const f = await boot();
+  await ask(f);
   for (let i = 0; i < 6; i++)
     await save(f, owner, `The relay ${i} serves zone ${i}`, "fact");
   Object.assign(f.deps, {
@@ -1166,7 +1210,9 @@ test("held queries never appear in logs, usage, budget or audit tables", async (
 test("principals count only approved observed rows and revokeWrites handles proposed and fact cleanup", async () => {
   const f = await boot(true);
   const obs = await save(f, bot, "Harbor berth 2 opens at dawn", "observation");
-  const prop = await save(f, bot, "Never bypass staging checks", "rule");
+  const prop = await save(f, bot, "Never bypass staging checks", "rule", {
+    status: "proposed",
+  });
   expect(f.get(prop.id).status).toBe("proposed");
   // Simulate an extracted proposed AI fact pinned to obs and a stored extracted_version.
   f.raw.run(
@@ -1606,6 +1652,7 @@ test("Astra P1-07: suspending writer during outbound check aborts R2, embed, vec
 test("Astra P1-08, P2-12, P2-13: supersedes checks selected IDs, target versions and actual changes", async () => {
   const f = await boot(true);
   const a = await save(f, bot, "Draft dock rule A v1", "observation");
+  await ask(f);
   const b = await save(f, bot, "Replacement rule B", "rule", {
     supersedes: [a.id],
   });

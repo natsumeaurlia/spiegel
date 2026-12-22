@@ -182,8 +182,11 @@ test("HTTP principals, revoke, authority filter, and export/import preserve obse
   const briefB = (await (
     await b.req("/api/brief", ownerB, "POST", {})
   ).json()) as any;
-  expect(briefB.text).not.toContain("Dock 4");
-  expect(briefB.text).toContain("manifest");
+  // What a person approved comes first and apart; the agent's rule follows under its own heading.
+  const [approved, learned] = briefB.text.split("Learned automatically");
+  expect(approved).toContain("manifest");
+  expect(approved).not.toContain("Dock 4");
+  expect(learned).toContain("auto:" + botEntry.ref);
 
   // Suspending imported writer on instance B hides the imported row.
   const susRes = await b.req(
@@ -268,7 +271,17 @@ test("HTTP principals, revoke, authority filter, and export/import preserve obse
   expect(page2.truncated).toBe(false);
   expect(page2.next_cursor).toBeNull();
 
-  // Agent creates a proposed rule; POST /api/revoke with status="proposed" matches and revokes it.
+  // Where a person approves first, the agent's rule is a proposal; POST /api/revoke with status="proposed" revokes it.
+  const mode = { scope: "space", review_mode: "approve", expected: "auto" };
+  expect((await a.req("/api/scopes/mode", agentA, "POST", mode)).status).toBe(
+    403,
+  );
+  expect((await a.req("/api/scopes/mode", ownerA, "POST", mode)).status).toBe(
+    200,
+  );
+  expect((await a.req("/api/scopes/mode", ownerA, "POST", mode)).status).toBe(
+    409,
+  );
   const propRule = (await (
     await a.req("/api/retain", agentA, "POST", {
       scope: "space",
@@ -404,6 +417,12 @@ test("R2-1 HTTP: PATCH /api/memories/:id 409 CONFLICT leaves observed row, pinne
   const auditsBefore = a.raw
     .query("SELECT action,target FROM sp_audit_log ORDER BY id")
     .all();
+  // The owner's edit of A ended what was hiding it, so C, which the same write hid, is in view again.
+  const rowsBefore = [
+    { id: memA.id, lifecycle: "current", authority: "stated" },
+    { id: memC.id, lifecycle: "current", authority: "stated" },
+    { id: memB.id, lifecycle: "superseded", authority: "observed" },
+  ];
   const patchRes = await a.req("/api/memories/" + memB.id, ownerA, "PATCH", {
     action: "approve",
     expectedVersion: 1,
@@ -415,11 +434,7 @@ test("R2-1 HTTP: PATCH /api/memories/:id 409 CONFLICT leaves observed row, pinne
     a.raw
       .query("SELECT id,lifecycle,authority FROM sp_memories ORDER BY id")
       .all(),
-  ).toEqual([
-    { id: memA.id, lifecycle: "current", authority: "stated" },
-    { id: memC.id, lifecycle: "current", authority: "stated" },
-    { id: memB.id, lifecycle: "current", authority: "observed" },
-  ]);
+  ).toEqual(rowsBefore);
   expect(
     a.raw.query("SELECT action,target FROM sp_audit_log ORDER BY id").all(),
   ).toEqual(auditsBefore);

@@ -30,6 +30,12 @@ export interface Spiegel {
     p: Principal,
     target: { id: number } | { sourceRef: string },
   ): Promise<{ removed: number; sessions?: { id: string; scope: string }[] }>;
+  /** Takes back what applied without a person. Agents may take back their own. */
+  undo(p: Principal, target: UndoTarget): Promise<UndoResult>;
+  commits(
+    p: Principal,
+    req?: CommitListRequest,
+  ): Promise<{ items: CommitView[]; next_cursor: string | null }>;
   get(p: Principal, id: number): Promise<MemoryView | null>;
   list(
     p: Principal,
@@ -99,10 +105,12 @@ export interface ScopePolicy<P extends Principal = Principal> {
   partitionOf(scopeKey: string): string;
 }
 
+/** `auto`: an agent's write applies at once and can be taken back. `approve`: a person confirms it first. */
+export type ReviewMode = "auto" | "approve";
 export interface WriteDecision {
   allowed: boolean;
   status: "proposed" | "approved";
-  /** True only when a caller's proposed status may be promoted by auto_approve_agent_writes. */
+  /** True when this writer's row may apply before a person confirms it. */
   autoApproveEligible?: boolean;
   forceScope?: string;
   ownerRef?: string | null;
@@ -403,6 +411,8 @@ export type MemoryRow = Omit<
   injection_approved_hash: string | null;
   sync_state: string;
   owner_suspended?: number;
+  /** The newer memory that hides this one. Lists and history reads fill it. */
+  covered_by?: number | null;
 };
 
 export interface MemoryView {
@@ -505,6 +515,14 @@ export interface RetainResult {
   /** Earlier memories this write closed; IDs the writer may not manage are ignored. */
   supersedes?: { applied: number[]; pending: number[] };
   superseded?: number;
+  /** Set when the write applied without a person. `undo` takes it back. */
+  commit_id?: number;
+  /** The first memory this write hides while it is in force. */
+  previous_id?: number;
+  /** Entries written together, such as the chunks of one document. */
+  run?: string;
+  /** Memories the write named and did not replace: one of them is locked, or the text came from outside. */
+  conflicts?: number[];
   privacy_state: "clean" | "redacted" | "held";
   injection_review: boolean;
   forced_scope: string | null;
@@ -674,7 +692,12 @@ export interface SkillView {
 export interface SkillsApi {
   list(
     p: Principal,
-    req?: { scope?: string[]; status?: SkillView["status"] },
+    /** `current` gives the version in use; managers otherwise get the newest one. */
+    req?: {
+      scope?: string[];
+      status?: SkillView["status"];
+      current?: boolean;
+    },
   ): Promise<SkillView[]>;
   get(p: Principal, id: number, version?: number): Promise<SkillView | null>;
   propose(
@@ -744,7 +767,60 @@ export interface RevokeWritesResult {
   kept_confirmed: number;
   closed_by_these: number;
 }
+export type UndoTarget =
+  { commit: number } | { memory: number } | { skill: number } | { run: string };
+export interface UndoResult {
+  undone: { commit: number; type: "memory" | "skill"; id: number }[];
+  /** Memories in force again. */
+  restored: number[];
+  /** Not touched: a person confirmed or replaced it since, or it is already gone. */
+  left: {
+    commit: number;
+    id: number;
+    reason: "confirmed" | "replaced" | "gone" | "undone";
+  }[];
+  /** The run is longer than one call takes. Repeat until this is false. */
+  more: boolean;
+}
+export interface CommitView {
+  id: number;
+  type: "memory" | "skill";
+  target_id: number;
+  version: number;
+  scope: string;
+  actor: string;
+  run: string | null;
+  created_at: number;
+  undone_at: number | null;
+  undone_by: string | null;
+  title: string;
+  excerpt: string;
+  kind: MemoryKind | null;
+  /** Still what it was when it applied: not taken back, confirmed or replaced since. */
+  open: boolean;
+  replaced: number[];
+  conflicts: number[];
+}
+export interface CommitListRequest {
+  scope?: string[];
+  run?: string;
+  /** Only entries that replaced something, met a lock or direct an agent. */
+  changes?: boolean;
+  limit?: number;
+  cursor?: string;
+}
+export interface ScopeModeView {
+  scope: string;
+  review_mode: ReviewMode;
+  set_by: string | null;
+  set_at: number | null;
+}
 export interface AdminApi {
+  scopeModes(p: Principal): Promise<ScopeModeView[]>;
+  setScopeMode(
+    p: Principal,
+    req: { scope: string; review_mode: ReviewMode; expected: ReviewMode },
+  ): Promise<ScopeModeView>;
   overview(p: Principal): Promise<{
     counts: Record<string, number>;
     bindings: Record<string, "ok" | "missing" | "error">;
@@ -1114,6 +1190,7 @@ export interface SpiegelRpcStub {
   recall(claim: PrincipalClaim, req: RecallRequest): Promise<RecallResult>;
   retain(claim: PrincipalClaim, input: RetainInput): Promise<RetainResult>;
   brief(claim: PrincipalClaim, req: BriefRequest): Promise<BriefResult>;
+  undo(claim: PrincipalClaim, target: UndoTarget): Promise<UndoResult>;
   protectSource(change: SourceChange): Promise<void>;
   protectPrincipal(ref: string, action: "suspend" | "resume"): Promise<void>;
   forgetSource(sourceRef: string): Promise<{ removed: number }>;
@@ -1122,6 +1199,7 @@ export interface TasklogRemote {
   recall(user: TasklogPrincipal, req: RecallRequest): Promise<RecallResult>;
   retain(user: TasklogPrincipal, input: RetainInput): Promise<RetainResult>;
   brief(user: TasklogPrincipal, req: BriefRequest): Promise<BriefResult>;
+  undo(user: TasklogPrincipal, target: UndoTarget): Promise<UndoResult>;
   protectSource(change: SourceChange): Promise<void>;
   protectPrincipal(ref: string, action: "suspend" | "resume"): Promise<void>;
   forgetSource(sourceRef: string): Promise<{ removed: number }>;
@@ -1248,6 +1326,8 @@ export interface DistillResult {
   skipped_held: number;
   candidates: DistillCandidate[];
   proposed: number;
+  /** Takes back everything this call stored. */
+  run?: string;
 }
 export interface DecisionsApi {
   decide(p: Principal, req: DecideRequest): Promise<DecideResult>;

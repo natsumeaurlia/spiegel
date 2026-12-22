@@ -96,9 +96,12 @@ test("MCP retain and append_session honor default OFF, PATCH ON without consent 
       auto_approve_agent_writes: boolean;
     };
   };
-  expect(before.settings.auto_approve_agent_writes).toBe(false);
+  expect(before.settings.auto_approve_agent_writes).toBe(true);
+  await req("/api/settings", ownerTok, "PATCH", {
+    auto_approve_agent_writes: false,
+  });
 
-  // Default OFF: MCP retain stays proposed even with owner token.
+  // OFF: MCP retain stays proposed even with owner token.
   const defRetain = await mcpCall(ownerTok, "spiegel_retain", {
     scope: "space",
     body: "Cedar buoy default stays proposed",
@@ -263,14 +266,23 @@ test("AA4: owner MCP retain strips supersedes and confirmPrivacy while keeping e
   const existingId = existing.memories[0].id;
   expect(existing.memories[0].status).toBe("approved");
 
-  // Owner MCP retain with undeclared supersedes must not supersede existingId.
+  // Owner MCP retain with supersedes hides existingId at once and leaves its row as it was.
   const supRes = await mcpCall(ownerTok, "spiegel_retain", {
     scope: "space",
-    body: "Attempted replacement via MCP hidden supersedes field",
-    supersedes: [existingId],
+    body: "Replacement via MCP with the version the agent read",
+    supersedes: [{ id: existingId, version: 1 }],
   });
-  expect(supRes.superseded).toBe(0);
+  expect(supRes).toMatchObject({ superseded: 1, previous_id: existingId });
   expect(supRes.memories[0].status).toBe("approved");
+  const inView = async () =>
+    (
+      await mcpCall(ownerTok, "spiegel_recall", { query: "baseline record" })
+    ).memories.map((m: { id: number }) => m.id);
+  expect(await inView()).not.toContain(existingId);
+  expect(
+    await mcpCall(ownerTok, "spiegel_undo", { commit: supRes.commit_id }),
+  ).toMatchObject({ restored: [existingId], left: [] });
+  expect(await inView()).toContain(existingId);
   expect(
     raw
       .query("SELECT lifecycle, superseded_by FROM sp_memories WHERE id=?")
@@ -325,8 +337,9 @@ test("F1: Free cold-start scheduled() stays <= 50 D1 calls on every tick with an
     facts: [0, 1].flatMap((chunk_index) =>
       Array.from({ length: 12 }, (_, i) => ({
         chunk_index,
-        title: `Project fact c${chunk_index}-${i}`,
-        body: `Project service component ${chunk_index}-${i} runs on Postgres cluster ${i} in region eu-central.`,
+        title: `Project fact ${"ab"[chunk_index]}${"abcdefghijkl"[i]}`,
+        body: `Project service component ${"ab"[chunk_index]}${"abcdefghijkl"[i]} runs on Postgres in region eu-central.`,
+        quote: "It updated twelve service components across the cluster.",
         kind: "fact",
         occurred_start: "2026-01-10",
         occurred_end: "",
@@ -532,6 +545,9 @@ test("HTTP PATCH /api/settings accepts dirty-only updates and rejects stale expe
     await req("/api/setup", undefined, "POST", { setup_token: "s".repeat(32) })
   ).json()) as { token: string };
 
+  await req("/api/settings", ownerTok, "PATCH", {
+    auto_approve_agent_writes: false,
+  });
   const enable = await req("/api/settings", ownerTok, "PATCH", {
     auto_approve_agent_writes: true,
     expected_auto_approve_agent_writes: false,

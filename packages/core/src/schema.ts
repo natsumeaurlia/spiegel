@@ -14,6 +14,7 @@ import {
   sessionBoundariesSchema,
   sessionReviewBoundariesSchema,
   containmentSchema,
+  zeroApprovalSchema,
 } from "./migration.ts";
 export const vocabSQL =
   "CREATE VIRTUAL TABLE IF NOT EXISTS sp_memory_fts_vocab USING fts5vocab(sp_memory_fts, 'row')";
@@ -30,6 +31,7 @@ const MIGRATIONS = [
   ["0011_session_boundaries", sessionBoundariesSchema],
   ["0012_session_review_boundaries", sessionReviewBoundariesSchema],
   ["0013_containment", containmentSchema],
+  ["0014_zero_approval", zeroApprovalSchema],
 ] as const;
 export async function ensureSchema(db: SqlDriver) {
   let names: Set<string>;

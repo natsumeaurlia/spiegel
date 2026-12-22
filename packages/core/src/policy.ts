@@ -1,4 +1,5 @@
 import type {
+  SqlFragment,
   ScopePolicy,
   PrivacyPolicy,
   Principal,
@@ -58,7 +59,7 @@ export function keysetPolicy(
           input.status !== "proposed"
             ? "approved"
             : "proposed",
-        autoApproveEligible: p.kind === "agent" && input.status !== "proposed",
+        autoApproveEligible: input.status !== "proposed",
         ownerRef: /^(user:|agent:|personal-|bot-)/.test(scope) ? p.ref : null,
       };
     },
@@ -71,6 +72,8 @@ export const boundary =
 export const quote = (s: string) => "<memory>" + fenced(s) + "</memory>";
 export type BriefEntry = Pick<MemoryView, "title" | "id" | "body"> & {
   authority?: MemoryView["authority"];
+  /** Shown beside the ID in place of "unconfirmed". */
+  note?: string;
 };
 function clipUtf16(text: string, max: number) {
   if (text.length <= max) return text;
@@ -81,12 +84,19 @@ function clipUtf16(text: string, max: number) {
   return text.slice(0, end);
 }
 export function briefLine(x: BriefEntry, mark = "m") {
-  const flat = (x.title + ": " + clipUtf16(x.body, 300)).replace(/\s+/g, " ");
+  const flat = (x.title + (x.body && ": " + clipUtf16(x.body, 300))).replace(
+    /\s+/g,
+    " ",
+  );
   const cut =
     x.body.length > 300
       ? " (cut here; read the whole record before you rely on it)"
       : "";
-  return `- [${mark}${x.id}${x.authority === "observed" ? " unconfirmed" : ""}] ${quote(flat)}${cut}\n`;
+  // A writer's name goes inside the brackets, so nothing in it may close them.
+  const note = (
+    x.note ?? (x.authority === "observed" ? "unconfirmed" : "")
+  ).replace(/[[\]<>\s]+/g, " ");
+  return `- [${mark}${x.id}${note && " " + note}] ${quote(flat)}${cut}\n`;
 }
 export function briefAppendBudget(s: {
   config: { brief: { tokens: number; shares: { append?: number } } };
@@ -172,12 +182,72 @@ export function scrub(
 /** The writer of a row no person has confirmed. A row a person approved no longer depends on who wrote it. */
 export const unconfirmedBy = (alias: string) =>
   raw(`iif(${alias}.authority='observed',${alias}.proposed_by,NULL)`);
+/** These kinds direct an agent; the others record what occurred. */
+const DIRECTS = ["rule", "denial", "decision", "exception", "preference"];
+export const directs = (kind: string) => DIRECTS.includes(kind);
+const OUTSIDE =
+  /(?:^|[^a-z])(?:web|webpage|url|html|rss|feed|e?mail|issue|pr|mr|pull|commit|comment|review|external|untrusted)s?(?:$|[^a-z])/;
+/** Text that people outside the team can write. It informs; it never directs or replaces. */
+export const fromOutside = (type?: string | null) =>
+  !!type && OUTSIDE.test(type.toLowerCase());
+/**
+ * True where a person confirms first: the owner set this scope to ask, or turned automatic approval off everywhere.
+ * The insert repeats this check inside its own transaction.
+ */
+export const asksFirst = (d: SpiegelDeps, scope: SqlFragment | string) =>
+  sql`(coalesce((SELECT json_extract(config_json,'$.autoApproveAgentWrites') FROM sp_settings WHERE id=1),${raw((d.config?.autoApproveAgentWrites ?? true) ? "1" : "0")})=0 OR EXISTS(SELECT 1 FROM sp_scope_modes q WHERE q.scope_key=${scope} AND q.review_mode='approve'))`;
+export const waits = async (d: SpiegelDeps, scope: string) =>
+  (
+    await read(
+      d.db,
+      stmt("scope.waits", sql`SELECT 1 n WHERE ${asksFirst(d, scope)}`),
+    )
+  ).length > 0;
+/** What directs an agent stays out of sight in a scope that asks first, until a person confirms it. */
+const settled = (d: SpiegelDeps, a: string) =>
+  sql`iif(${raw(a + ".authority='observed' AND " + a + ".kind IN ('" + DIRECTS.join("','") + "')")},NOT ${asksFirst(d, raw(a + ".scope_key"))},1)`;
+/**
+ * A write no person confirmed changes nothing in the memory it replaces; it hides it while it is in force. So taking
+ * the write back, stopping its writer or letting it expire brings the older memory back with no further step. The
+ * newest member of a chain that is in force is the one in view. Where a person confirms first, nothing unconfirmed
+ * hides what a person stands behind.
+ */
+const hiding = (
+  d: SpiegelDeps,
+  what: string,
+  alias: string,
+  at: number,
+  members = false,
+) =>
+  sql`SELECT ${raw(what)} FROM ${raw(members ? "sp_digest_members g CROSS JOIN " : "")}sp_covers mine CROSS JOIN sp_covers hid CROSS JOIN sp_memories top LEFT JOIN sp_principals w ON w.ref=top.proposed_by AND w.state='suspended' WHERE ${and(
+    raw(
+      members
+        ? "g.digest_id=" + alias + ".id AND mine.memory_id=g.memory_id"
+        : "mine.memory_id=" + alias + ".id",
+    ),
+    raw("hid.chain=mine.chain AND hid.memory_id>mine.memory_id"),
+    raw("top.id=hid.memory_id AND top.scope_key=" + alias + ".scope_key"),
+    raw("top.status='approved' AND top.lifecycle<>'historical'"),
+    raw("top.privacy_state IN ('clean','redacted')"),
+    sql`${at} BETWEEN coalesce(top.valid_from,top.created_at) AND min(coalesce(top.valid_until,9e15),coalesce(top.expires_at,9e15))-1`,
+    sql`(top.authority<>'observed' OR (w.ref IS NULL AND ${settled(d, "top")} AND iif(${raw(members ? "(SELECT b.authority FROM sp_memories b WHERE b.id=g.memory_id)" : alias + ".authority")}='observed',1,NOT ${asksFirst(d, raw("top.scope_key"))})))`,
+  )}`;
+export const covered = (
+  d: SpiegelDeps,
+  alias: string,
+  at: number,
+  members = false,
+) => sql`EXISTS(${hiding(d, "1", alias, at, members)})`;
+export const coveredBy = (d: SpiegelDeps, alias: string, at: number) =>
+  sql`(${hiding(d, "max(top.id)", alias, at)})`;
+/** `at` is the time a reader asks about. History reads pass null and see hidden memories too. */
 export function visible(
   d: SpiegelDeps,
   p: Principal,
   alias = "m",
   mode: "visible" | "listed" | "review" | "manage" = "visible",
   now = (d.clock ?? Date.now)(),
+  at: number | null = now,
 ) {
   check(/^[a-z]+$/.test(alias));
   if (p.kind === "link") return raw("0");
@@ -185,7 +255,8 @@ export function visible(
   const sources = sql`(SELECT (count(*)>0 OR ${m}.origin NOT IN ('source','ai')) AND coalesce(min(s.visibility_key IS NOT '!deleted' AND coalesce((${d.scope.sourceReadable(p, "s")}),0)),1) FROM sp_memory_sources s WHERE s.memory_id=${m}.id)`;
   const internalParent =
     p.kind === "agent" ? raw(" OR x.is_internal=1") : raw("");
-  const digest = sql`(${m}.origin NOT IN ('digest','dream','ai') OR (EXISTS(SELECT 1 FROM sp_digest_members d WHERE d.digest_id=${m}.id) AND NOT EXISTS(SELECT 1 FROM sp_digest_members d LEFT JOIN sp_memories x ON x.id=d.memory_id WHERE d.digest_id=${m}.id AND ((x.id IS NULL OR x.status<>'approved' OR x.lifecycle='superseded' OR x.scope_key<>${m}.scope_key OR x.version<>d.memory_version${internalParent}) OR (x.privacy_state NOT IN ('clean','redacted') OR EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=x.owner_ref AND sp.state='suspended') OR x.expires_at<=${now} OR x.valid_until<=${now} OR x.valid_from>${now})))))`;
+  // NOT IN over three values reads one more row for every candidate; IN does not.
+  const digest = sql`iif(${m}.origin IN ('digest','dream','ai'),EXISTS(SELECT 1 FROM sp_digest_members d WHERE d.digest_id=${m}.id) AND NOT EXISTS(SELECT 1 FROM sp_digest_members d LEFT JOIN sp_memories x ON x.id=d.memory_id WHERE d.digest_id=${m}.id AND ((x.id IS NULL OR x.status<>'approved' OR x.lifecycle='superseded' OR x.scope_key<>${m}.scope_key OR x.version<>d.memory_version${internalParent}) OR (x.privacy_state NOT IN ('clean','redacted') OR EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=x.owner_ref AND sp.state='suspended') OR x.expires_at<=${now} OR x.valid_until<=${now} OR x.valid_from>${now}))),1)`;
   return and(
     mode === "visible"
       ? sql`${m}.status='approved' AND ${m}.privacy_state IN ('clean','redacted')`
@@ -198,7 +269,15 @@ export function visible(
     mode === "visible"
       ? d.scope.readable(p, alias)
       : d.scope.manageable(p, alias),
-    p.kind === "agent" ? sql`${m}.is_internal=0` : raw("1"),
+    ...(p.kind === "agent" ? [sql`${m}.is_internal=0`] : []),
+    ...(mode === "visible" ? [settled(d, alias)] : []),
+    // Digests, cards and facts repeat their members, so they go with a member that is hidden.
+    ...(mode === "visible" && at !== null
+      ? [
+          sql`NOT ${covered(d, alias, at)}`,
+          sql`iif(${m}.origin IN ('digest','dream','ai'),NOT ${covered(d, alias, at, true)},1)`,
+        ]
+      : []),
     sources,
     digest,
     sql`NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=${p.ref} AND u.state='suspended')`,
@@ -245,7 +324,10 @@ export function hasMemoryInjection(m: {
     ].join("\n"),
   );
 }
-export function view(m: Row): MemoryView & { injection_warning: boolean } {
+export function view(row: Row): MemoryView & { injection_warning: boolean } {
+  const m: Row = row.covered_by
+    ? { ...row, lifecycle: "superseded", superseded_by: row.covered_by }
+    : row;
   const {
     id,
     version,

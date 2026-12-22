@@ -6,14 +6,26 @@ import type {
   Statement,
 } from "./types";
 import { sql, raw, stmt, hash, bounded, check, day, ms } from "./driver";
-import { type Row, boundary, quote, safeTerms, scrub } from "./policy";
-import { AUTO_KINDS, now, indexStatements, enqueue } from "./store";
+import {
+  type Row,
+  asksFirst,
+  boundary,
+  directs,
+  fromOutside,
+  quote,
+  safeTerms,
+  scrub,
+} from "./policy";
+import { now, indexStatements, enqueue } from "./store";
+import { saidByUser, ungrounded } from "./grounding";
 import { reserve } from "./settings";
 import { detectInstructionInjection } from "./poisoning";
 import { language, normTag } from "./text";
 type Fact = {
   title: string;
   body: string;
+  /** The passage of the record that states it, word for word. */
+  quote: string;
   kind: string;
   occurred_start: string;
   occurred_end: string;
@@ -32,7 +44,7 @@ const kinds = [
 ];
 const prompt =
   boundary +
-  "\nSplit the quoted record into self-contained atomic facts of 15 to 40 words each. Replace pronouns (he, she, I, they, it) with the concrete names the record states. Resolve relative dates against the mention date into ISO dates (YYYY-MM-DD) in occurred_start and occurred_end, or an empty string when unknown. Keep negative, retracted and contradictory statements as separate facts; never merge or drop them. Give at most 8 short lowercase tags and the canonical_name of the main subject, or an empty string.";
+  "\nSplit the quoted record into self-contained atomic facts of 15 to 40 words each. Replace pronouns (he, she, I, they, it) with the concrete names the record states. Resolve relative dates against the mention date into ISO dates (YYYY-MM-DD) in occurred_start and occurred_end, or an empty string when unknown. Keep negative, retracted and contradictory statements as separate facts; never merge or drop them. Give at most 8 short lowercase tags and the canonical_name of the main subject, or an empty string. Copy into quote, word for word, the passage that states the fact.";
 const packed =
   "\nThe records are consecutive chunks of one source, each headed by its number. Set chunk_index to the number of the chunk that states the fact and resolve its dates against that chunk's mention date.";
 const text = { type: "string" };
@@ -48,6 +60,7 @@ const schema = (max: number, chunked: boolean) => ({
           ...(chunked ? { chunk_index: { type: "integer" } } : {}),
           title: text,
           body: text,
+          quote: text,
           kind: { type: "string", enum: kinds },
           occurred_start: text,
           occurred_end: text,
@@ -58,6 +71,7 @@ const schema = (max: number, chunked: boolean) => ({
           ...(chunked ? ["chunk_index"] : []),
           "title",
           "body",
+          "quote",
           "kind",
           "occurred_start",
           "occurred_end",
@@ -135,6 +149,16 @@ export function shouldExtractFacts(
     hasContext
   );
 }
+/** A model may restate what directs an agent. It may not make that out of a note, a page or an assistant's own words. */
+function mayDirect(m: Row, source: string, passage: string) {
+  const types = (JSON.parse(m.sources_json ?? "[]") as { type: string }[]).map(
+    (x) => x.type,
+  );
+  if (types.some((x) => fromOutside(x))) return false;
+  return types.includes("session")
+    ? saidByUser(source, passage)
+    : m.authority !== "observed" || directs(m.kind);
+}
 const extractedStmt = (m: Row, markTime: number) =>
   stmt(
     "fact.extracted",
@@ -154,6 +178,8 @@ export async function extractAtomicFactsBatch(
 ): Promise<{
   created: number;
   skipped_held: number;
+  /** Facts dropped because the record does not say them word for word. */
+  ungrounded?: number;
   degraded: boolean;
   /** The background budget of the day is spent. */
   budget?: true;
@@ -163,6 +189,7 @@ export async function extractAtomicFactsBatch(
   const out: {
     created: number;
     skipped_held: number;
+    ungrounded?: number;
     degraded: boolean;
     budget?: true;
     deferred?: true;
@@ -204,7 +231,16 @@ export async function extractAtomicFactsBatch(
       ),
     );
   }
+  preStmts.push(
+    stmt(
+      "fact.waits",
+      sql`SELECT j.value scope FROM json_each(${JSON.stringify([...new Set(open.map((m) => m.scope_key))])}) j WHERE ${asksFirst(d, raw("j.value"))}`,
+    ),
+  );
   const pre = await d.db.batch(preStmts);
+  const asking = new Set(
+    (pre.at(-1)!.rows as { scope: string }[]).map((x) => x.scope),
+  );
   const done = new Set((pre[0].rows as { id: number }[]).map((x) => x.id));
   const todo = open.filter((x) => !done.has(x.id));
   if (!todo.length) return out;
@@ -213,7 +249,7 @@ export async function extractAtomicFactsBatch(
   );
   // Partition items by full audience key so different visibility sets never share a single LLM prompt.
   const visMap = new Map<number, string>();
-  if (pre[2]) {
+  if (open.length > 1) {
     for (const r of pre[2].rows as { id: number; keys: string }[])
       visMap.set(r.id, r.keys);
   }
@@ -223,7 +259,7 @@ export async function extractAtomicFactsBatch(
   }
   const terms = await safeTerms(d.privacy),
     marked: Row[] = [],
-    byAudience = new Map<string, { m: Row; text: string }[]>();
+    byAudience = new Map<string, { m: Row; source: string; text: string }[]>();
   for (const m of todo) {
     if (!shouldExtractFacts(m.body, m.title, rowContextHeader(m))) {
       marked.push(m);
@@ -251,6 +287,11 @@ export async function extractAtomicFactsBatch(
     const group = byAudience.get(audience) ?? [];
     group.push({
       m,
+      source: [
+        header && header.state !== "held" ? header.text : "",
+        target.title,
+        target.body,
+      ].join("\n"),
       text:
         "Mentioned: " +
         (m.mentioned_at == null ? "null" : day(m.mentioned_at)) +
@@ -287,8 +328,8 @@ export async function extractAtomicFactsBatch(
             input,
             {
               schema: schema(max * chunks.length, many),
-              // A 40-word fact with its title, dates, tags and keys runs to about 150 tokens, more in Japanese.
-              maxTokens: Math.min(4096, 192 * max * chunks.length),
+              // A 40-word fact with its title, passage, dates, tags and keys runs to about 200 tokens, more in Japanese.
+              maxTokens: Math.min(4096, 256 * max * chunks.length),
               temperature: 0,
               timeoutMs: 25000,
             },
@@ -305,10 +346,23 @@ export async function extractAtomicFactsBatch(
         const at = many ? f?.chunk_index : 0;
         if (!Number.isInteger(at) || at! < 0 || at! >= chunks.length) continue;
         const idx = counts[at!]++,
-          m = chunks[at!].m;
+          { m, source } = chunks[at!];
         if (idx >= max) continue;
         const body = str(f?.body, 1000);
         if (!body) continue;
+        const asks = asking.has(m.scope_key),
+          passage = str(f.quote, 400),
+          lost = ungrounded(
+            source,
+            passage,
+            str(f.title, 200) + "\n" + body,
+            str(f.occurred_start, 10) + " " + str(f.occurred_end, 10),
+          );
+        // The record itself stays, so a fact the model bent is not worth keeping. Where people decide, one looks at it.
+        if (lost && !asks) {
+          out.ungrounded = (out.ungrounded ?? 0) + 1;
+          continue;
+        }
         const tags = (Array.isArray(f.tags) ? f.tags : [])
           .map((t) => str(t, 40))
           .filter((t) => normTag(t))
@@ -331,7 +385,11 @@ export async function extractAtomicFactsBatch(
         const fields = {
           title,
           body: clean,
-          kind: (kinds.includes(f.kind) ? f.kind : "fact") as MemoryKind,
+          kind: (!kinds.includes(f.kind)
+            ? "fact"
+            : directs(f.kind) && !asks && !mayDirect(m, source, passage)
+              ? "observation"
+              : f.kind) as MemoryKind,
           canonical_name: parts[2].state === "clean" && name ? name : null,
           aliases: "[]",
           lang: language(title + "\n" + clean),
@@ -344,12 +402,12 @@ export async function extractAtomicFactsBatch(
           occurred_end:
             start !== null && end !== null && end < start ? null : end,
         };
-        // A rule read out of something no person confirmed waits for one, like a rule an agent writes itself.
+        // A model worded it, so nobody has confirmed it, whoever wrote the record it came from.
         const status =
           detectInstructionInjection(
             [title, clean, name, ...kept].join("\n"),
           ) ||
-          (m.authority === "observed" && !AUTO_KINDS.has(fields.kind))
+          (asks && (lost || directs(fields.kind)))
             ? "proposed"
             : "approved";
         const fp = await hash(
@@ -371,7 +429,7 @@ export async function extractAtomicFactsBatch(
           insertStmt: put(
             "fact.insert",
             sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,lifecycle,mentioned_at,valid_from,valid_until,expires_at,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(names.join(","))})
- SELECT ${marker},p.scope_key,p.is_internal,p.owner_ref,'ai',${status === "approved" ? m.authority : "candidate"},${status},${await hash(JSON.stringify([fields, kept]))},${fp},p.source_ref,p.source_seq,p.lifecycle,p.mentioned_at,p.valid_from,p.valid_until,p.expires_at,${m.authority === "observed" ? m.proposed_by : "system"},${status === "approved" ? m.approved_by : null},${status === "approved" ? time : null},${time},${time},${raw(names.map(() => "?").join(","), ...Object.values(fields))}
+ SELECT ${marker},p.scope_key,p.is_internal,p.owner_ref,'ai',${status === "approved" ? "observed" : "candidate"},${status},${await hash(JSON.stringify([fields, kept]))},${fp},p.source_ref,p.source_seq,p.lifecycle,p.mentioned_at,p.valid_from,p.valid_until,p.expires_at,${m.authority === "observed" ? m.proposed_by : "system"},${null},${status === "approved" ? time : null},${time},${time},${raw(names.map(() => "?").join(","), ...Object.values(fields))}
  FROM sp_memories p WHERE p.id=${m.id} AND p.version=${m.version} AND p.scope_generation=${m.scope_generation} AND p.status='approved' AND p.privacy_state IN ('clean','redacted') AND p.lifecycle='current' AND (p.valid_until IS NULL OR p.valid_until>${time}) AND (p.expires_at IS NULL OR p.expires_at>${time}) AND NOT EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref IN (p.owner_ref,iif(p.authority='observed',p.proposed_by,NULL)) AND sp.state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id`,
           ),
           rest: [
@@ -382,7 +440,7 @@ export async function extractAtomicFactsBatch(
             ),
             put(
               "fact.sources",
-              sql`INSERT OR IGNORE INTO sp_memory_sources(memory_id,source_type,source_ref,source_version,visibility_key,cited) SELECT m.id,s.source_type,s.source_ref,s.source_version,s.visibility_key,s.cited FROM sp_memories m CROSS JOIN sp_memory_sources s ON s.memory_id=${m.id} WHERE ${fresh} UNION ALL SELECT m.id,'memory','m'||${m.id},${String(m.version)},NULL,1 FROM sp_memories m WHERE ${fresh}`,
+              sql`INSERT OR IGNORE INTO sp_memory_sources(memory_id,source_type,source_ref,source_version,visibility_key,cited) SELECT m.id,s.source_type,s.source_ref,s.source_version,s.visibility_key,s.cited FROM sp_memories m CROSS JOIN sp_memory_sources s ON s.memory_id=${m.id} WHERE ${fresh} UNION ALL SELECT m.id,'memory',${"m" + m.id},${String(m.version)},NULL,1 FROM sp_memories m WHERE ${fresh}`,
             ),
             put(
               "fact.pin",
@@ -394,11 +452,19 @@ export async function extractAtomicFactsBatch(
             ),
             ...(status === "approved"
               ? [
+                  put(
+                    "commit.fact",
+                    sql`INSERT INTO sp_commits(target_type,target_id,version,scope_key,actor_ref,run,created_at) SELECT 'memory',m.id,m.version,m.scope_key,m.proposed_by,${"extract:m" + m.id + ":v" + m.version},${time} FROM sp_memories m WHERE ${fresh}`,
+                  ),
                   ...indexStatements(
                     d,
                     terms,
                     fresh,
-                    { ...fields, lifecycle: m.lifecycle },
+                    {
+                      ...fields,
+                      lifecycle: m.lifecycle,
+                      authority: "observed",
+                    },
                     kept,
                   ),
                   enqueue(fresh),

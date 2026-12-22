@@ -10,7 +10,7 @@
 | Service binding | `createTasklogRemote({ binding, host })`    | A separate Spiegel Worker, RPC       |
 | Remote MCP      | `createTasklogRemote({ url, token, host })` | A separate Spiegel Worker over HTTPS |
 
-The in-process SDK needs the Spiegel migrations in the host database. The remote modes talk to a deployed Spiegel Worker; the MCP mode requires HTTPS and sends every write as a proposal.
+The in-process SDK needs the Spiegel migrations in the host database. The remote modes talk to a deployed Spiegel Worker; the MCP mode requires HTTPS and follows the target scope's `review_mode` (`auto` by default, or `approve` when opted in).
 
 The SDK maps each principal once at its boundary: a principal with a `connector` reaches core as an `agent`, with only the `read` and `write` grants and the keys from `audienceKeys`. Core decides admin rights and the origin of a write by kind, so a member's connector can neither administer Spiegel nor write approved memories.
 
@@ -50,16 +50,16 @@ interface TasklogHost {
 
 ## Contract tests
 
-`packages/tasklog-plugin/tests/contract.test.ts` runs the shared scope contract on Miniflare D1, once in process via the SDK and once via the Spiegel Worker's `SpiegelRpc` entrypoint over a service binding. Each mode runs with an owner and with a member principal. The MCP mode is also covered by `packages/worker/tests/plugin-mcp.test.ts`, which locks the remote MCP mode contract against `/mcp` (14 tool names and fields, proposal-only writes regardless of `auto_approve_agent_writes`, ignored `supersedes`, default non-fill recall, `</memory>` termination, and `FORBIDDEN` propagation).
+`packages/tasklog-plugin/tests/contract.test.ts` runs the shared scope contract on Miniflare D1, once in process via the SDK and once via the Spiegel Worker's `SpiegelRpc` entrypoint over a service binding. Each mode runs with an owner and with a member principal. The MCP mode is also covered by `packages/worker/tests/plugin-mcp.test.ts`, which locks the remote MCP mode contract against `/mcp` (15 tool names and fields including `spiegel_undo`, version-checked `supersedes: [{ id, version }]` on `spiegel_retain`, default non-fill recall, `</memory>` termination, and `FORBIDDEN` propagation).
 
-| Check | Property                                                                                                                                         |
-| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| C1    | A principal sees memories of its own audiences and of no other.                                                                                  |
-| C2    | A memory whose source is restricted is hidden from principals outside the source.                                                                |
-| C3    | A memory with several sources needs every source to be visible.                                                                                  |
-| C4    | A card disappears when a member memory is revised.                                                                                               |
-| C5    | Writes from an agent, or from a member's connector, are proposals and neither sees internal scopes.                                              |
-| C6    | A source restriction protects memories even when the host transaction rolls back, and a failed protection call stops the host before it commits. |
-| C7    | A restricted link principal receives no memories.                                                                                                |
+| Check | Property                                                                                                                                                                |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C1    | A principal sees memories of its own audiences and of no other.                                                                                                         |
+| C2    | A memory whose source is restricted is hidden from principals outside the source.                                                                                       |
+| C3    | A memory with several sources needs every source to be visible.                                                                                                         |
+| C4    | A card disappears when a member memory is revised.                                                                                                                      |
+| C5    | Connector writes apply immediately as `observed` (undoable via `undo`) in `auto` scopes, remain hidden proposals in `approve` scopes, and neither sees internal scopes. |
+| C6    | A source restriction protects memories even when the host transaction rolls back, and a failed protection call stops the host before it commits.                        |
+| C7    | A restricted link principal receives no memories.                                                                                                                       |
 
 Two more tests check that the user status triggers invalidate external copies and that the SDK hands a connector to core as an agent. Run them with `bun test packages/tasklog-plugin`; the test builds the Worker before it starts.
