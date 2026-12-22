@@ -710,7 +710,7 @@ app.get(
       c.var.db,
       stmt(
         "tokens.list",
-        sql`SELECT id,label,scope_keys,grants,expires_at,revoked_at,created_at FROM sp_tokens WHERE label<>'dashboard' ORDER BY id DESC LIMIT 100`,
+        sql`SELECT sp_tokens.id,sp_tokens.label,sp_tokens.scope_keys,sp_tokens.grants,sp_tokens.expires_at,sp_tokens.revoked_at,sp_tokens.created_at,p.ref principal,p.state FROM sp_tokens CROSS JOIN sp_principals p ON p.id=sp_tokens.principal_id WHERE sp_tokens.label<>'dashboard' ORDER BY sp_tokens.id DESC LIMIT 100`,
       ),
     ),
   ),
@@ -763,6 +763,20 @@ app.post(
 app.delete(
   "/api/tokens/:id",
   owner((_, p, _b, c) => revoke(c.var.db, p, c.var.id)),
+);
+// Revoking a token leaves what it wrote in place. Suspending its principal also hides the records it approved itself.
+app.post(
+  "/api/principals",
+  owner(async (api, p, b) => {
+    const { ref, action } = z
+      .object({
+        ref: z.string().min(1).max(200),
+        action: z.enum(["suspend", "resume"]),
+      })
+      .parse(b);
+    const res = await api.admin.principalState(p, ref, action);
+    return { ok: true, ...res };
+  }),
 );
 app.post(
   "/api/sync",

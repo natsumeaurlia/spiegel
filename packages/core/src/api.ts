@@ -12,6 +12,7 @@ import type {
   SkillView,
   BriefRequest,
   BriefResult,
+  RecallResult,
   Spiegel,
 } from "./types";
 import {
@@ -102,7 +103,14 @@ export function skills(d: SpiegelDeps): SkillsApi {
         text.length <= 20000 && scrub(d.privacy, t, text).state === "clean",
         "PRIVACY_HOLD",
       );
-      check(!detectInstructionInjection(text), "INJECTION_REVIEW");
+      // Some hosts run these while they load a skill: !`command`, a ```! block, and what a header line grants.
+      check(
+        !detectInstructionInjection(text) &&
+          !/(^|\s)!`|^[ \t]*(?:```|~~~)!|^[ \t]*(?:allowed-tools|hooks)[ \t]*:/m.test(
+            text,
+          ),
+        "INJECTION_REVIEW",
+      );
       const pins = [];
       for (const id of i.sources ?? []) {
         const m = await store(d).get(p, id);
@@ -1102,20 +1110,48 @@ function narrowed(p: Principal, audience?: string[]): Principal {
     scopeKeys: (p.scopeKeys ?? []).filter((k) => audience.includes(k)),
   };
 }
+/** Raw scores weigh a word by how often it occurs in every scope. Only the owner reads them all, so others get places. */
+function placed<
+  T extends Pick<RecallResult, "memories" | "context"> & Partial<RecallResult>,
+>(p: Principal, r: T): T {
+  if (p.kind === "owner") return r;
+  delete r.explain;
+  for (const list of [r.memories, r.context, r.open_questions])
+    list?.forEach((m, i) => (m.score = 1 / (i + 1)));
+  return r;
+}
+/** A misspelt field must not vanish: `sourceRef` for `source` would store a record nobody can forget by its source. */
+const only = (i: unknown, fields: string) =>
+  check(
+    !!i &&
+      typeof i === "object" &&
+      !Array.isArray(i) &&
+      Object.keys(i as object).every((k) => fields.split(" ").includes(k)),
+  );
+// `internal` comes from export lines. The scope name decides it.
+const retained =
+  "scope body title contextHeader extractFacts media kind canonicalName aliases tags lifecycle occurred mentionedAt valid supersedes source chunk labels status confirmPrivacy idempotencyKey internal";
 export function createSpiegel(d: SpiegelDeps): Spiegel {
-  const s = store(d);
+  const s = store(d),
+    turns = sessions(d);
   return {
-    retain: (p, i) => s.retain(p, i),
+    async retain(p, i) {
+      only(i, retained);
+      return s.retain(p, i);
+    },
     revise: s.revise,
     decide: s.decide,
     get: s.get,
-    list: s.list,
-    forget: s.forget,
+    list: (p, r) => s.list(narrowed(p, r?.audience), r),
+    async forget(p, target) {
+      only(target, "id sourceRef");
+      return s.forget(p, target);
+    },
     revisions: s.revisions,
     tags: s.tags,
     async recall(p, r) {
       try {
-        return await recall(d, narrowed(p, r.audience), r);
+        return placed(p, await recall(d, narrowed(p, r.audience), r));
       } catch (error) {
         if (
           error instanceof Error &&
@@ -1137,10 +1173,15 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
       }
     },
     brief: (p, r) => brief(d, narrowed(p, r.audience), r),
-    reflect: (p, r) => reflect(d, narrowed(p, r.audience), r),
+    reflect: async (p, r) =>
+      placed(p, await reflect(d, narrowed(p, r.audience), r)),
     media: media(d),
-    sessions: sessions(d),
-    graph: (p, r) => graph(d, p, r),
+    sessions: {
+      ...turns,
+      list: (p, r) => turns.list(narrowed(p, r?.audience), r),
+      search: (p, r) => turns.search(narrowed(p, r?.audience), r),
+    },
+    graph: (p, r) => graph(d, narrowed(p, r?.audience), r),
     review: (p, r) => review(d, p, r),
     decideEdge: (p, id, a, o) => decideEdge(d, p, id, a, o),
     decideProposal: (p, id, a) => decideProposal(d, p, id, a),

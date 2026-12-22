@@ -118,11 +118,15 @@ export interface SessionGetResult {
   nextAfterSeq: number | null;
 }
 export interface SessionListRequest {
+  /** Same as `RecallRequest.audience`. */
+  audience?: string[];
   scope?: string[];
   limit?: number;
   cursor?: string;
 }
 export interface SessionSearchRequest {
+  /** Same as `RecallRequest.audience`. */
+  audience?: string[];
   query: string;
   scope?: string[];
   sessionId?: string;
@@ -891,7 +895,7 @@ async function flushSession(
       settingsStatement(),
       stmt(
         "session.authors",
-        sql`SELECT seq_from,ref FROM sp_session_authors WHERE session_pk=${s.id} ORDER BY seq_from`,
+        sql`SELECT seq_from,ref,kind,approves FROM sp_session_authors WHERE session_pk=${s.id} ORDER BY seq_from`,
       ),
     ]);
     const fresh = reloaded.rows[0] as
@@ -919,16 +923,28 @@ async function flushSession(
     const turns = firstBatch.turns;
     const consumedRows = firstBatch.used;
     const upto = batchUpto(rows, consumedRows, readEnd);
-    const authors = authorsRes.rows as { seq_from: number; ref: string }[];
+    type AuthorRow = {
+      seq_from: number;
+      ref: string;
+      kind: Principal["kind"];
+      approves: number;
+    };
+    const authors = authorsRes.rows as AuthorRow[];
     const authorOf = (seq: number) =>
-      authors.findLast((a) => a.seq_from <= seq)?.ref ?? null;
+      authors.findLast((a) => a.seq_from <= seq) ?? null;
     // A chunk never mixes writers, or stopping one of them would hide or keep the words of the other.
     const unitsOf = (all: FlushTurn[]) => {
-      const runs: { author: string | null; turns: FlushTurn[] }[] = [];
+      const runs: { author: AuthorRow | null; turns: FlushTurn[] }[] = [];
       for (const t of all) {
         const author = authorOf(t.seq),
           last = runs.at(-1);
-        if (last && last.author === author) last.turns.push(t);
+        if (
+          last &&
+          last.author?.ref === author?.ref &&
+          last.author?.kind === author?.kind &&
+          last.author?.approves === author?.approves
+        )
+          last.turns.push(t);
         else runs.push({ author, turns: [t] });
       }
       return runs.flatMap((r) =>
@@ -1255,8 +1271,26 @@ async function flushSession(
       const u = units[idx];
       const isLastOfBatch = idx === units.length - 1;
       const nextFlushedSeq = isLastOfBatch ? upto : u.endSeq;
+      const isSystemFlush = p.ref === "system";
+      const unitForcedByAuthor =
+        isSystemFlush &&
+        (!u.author || (!!fresh.is_internal && u.author.kind === "agent"));
+      const unitPrincipal: Principal =
+        isSystemFlush && u.author && !unitForcedByAuthor
+          ? {
+              ref: u.author.ref,
+              kind: u.author.kind,
+              grants: [
+                "read",
+                "write",
+                ...(u.author.approves ? (["write:approved"] as const) : []),
+              ],
+              scopeKeys: [fresh.scope_key],
+            }
+          : p;
       const unitForceProposed =
         opts.status === "proposed" ||
+        unitForcedByAuthor ||
         u.forceProposed ||
         (!!expectedProgress &&
           expectedProgress.turn_seq === u.startSeq &&
@@ -1271,16 +1305,20 @@ async function flushSession(
         expectedProgress && expectedProgress.turn_seq === u.startSeq
           ? sql`EXISTS(SELECT 1 FROM sp_session_progress pr WHERE pr.session_pk=${fresh.id} AND pr.turn_seq=${expectedProgress.turn_seq} AND pr.chunk_index=${expectedProgress.chunk_index})`
           : sql`NOT EXISTS(SELECT 1 FROM sp_session_progress pr WHERE pr.session_pk=${fresh.id} AND pr.turn_seq=${u.startSeq})`;
-      const extraGuard = sql`EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref} AND sx.flushed_seq=${curFlushedSeq}) AND (${ownerActiveGuard}) AND (${lg}) AND (${progressGuard})`;
+      const authorActiveGuard =
+        unitPrincipal.ref !== p.ref
+          ? sql` AND NOT EXISTS(SELECT 1 FROM sp_principals au WHERE au.ref=${unitPrincipal.ref} AND au.state='suspended')`
+          : raw("");
+      const extraGuard = sql`EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.scope_key=${fresh.scope_key} AND sx.is_internal=${fresh.is_internal} AND sx.owner_ref IS ${fresh.owner_ref} AND sx.flushed_seq=${curFlushedSeq}) AND (${ownerActiveGuard}) AND (${lg}) AND (${progressGuard})${authorActiveGuard}`;
       const retained = await memories.retain(
-        p,
+        unitPrincipal,
         unitRetainInput(u, seqStart + chunksDone, unitStatus),
         {
           forceInternal: !!fresh.is_internal,
           forceOwnerRef: fresh.owner_ref,
           requireScopeMatch: true,
           requireAutoApprove: unitStatus === undefined,
-          author: u.author,
+          author: u.author?.ref ?? null,
           actorIndependentKey: true,
           extraGuard,
           afterReceipt: (_fresh, existing) =>
@@ -1396,7 +1434,7 @@ export async function flushDueSessions(
     d.db,
     stmt(
       "session.flush_due",
-      sql`SELECT s.* FROM sp_sessions s WHERE s.document_enabled=1 AND s.flushed_seq<s.last_seq AND s.last_activity_at<=${now(d) - idle} AND NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=s.owner_ref AND u.state='suspended') ORDER BY s.last_activity_at LIMIT ${bounded(opts.limit, 20, 100)}`,
+      sql`SELECT s.* FROM sp_sessions s WHERE s.document_enabled=1 AND s.flushed_seq<s.last_seq AND s.last_activity_at<=${now(d) - idle} AND NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=s.owner_ref AND u.state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_session_authors a CROSS JOIN sp_principals u ON u.ref=a.ref WHERE a.session_pk=s.id AND u.state='suspended') ORDER BY s.last_activity_at LIMIT ${bounded(opts.limit, 20, 100)}`,
     ),
   );
   const out = { sessions: 0, chunks: 0, retained: 0, failed: 0 };
@@ -1622,9 +1660,11 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       const tRawInitial = tailFrom >= 0 ? s.slice(tailFrom) : "";
       let tLines = tRawInitial ? tRawInitial.split("\n") : [];
       const pemMarkRe = /-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----/g;
+      const pemFirstRe = /-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----/;
       const secretTriggerRe =
         /(?:[:=]|(?:\b(?:Bearer|Basic))|(?:パスワード|パスコード|暗証番号|合言葉)\s*(?:は|が))$/i;
       const stepPem = (line: string, inPem: boolean) => {
+        pemMarkRe.lastIndex = 0;
         for (const m of fold(line).matchAll(pemMarkRe))
           inPem = m[0].startsWith("-----BEGIN");
         return inPem;
@@ -1645,6 +1685,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       let pendingTrigger = false;
       if (tLines.length && tailFrom > 0) {
         let inPem = false;
+        pemMarkRe.lastIndex = 0;
         for (const m of fold(s.slice(0, tailFrom)).matchAll(pemMarkRe))
           inPem = m[0].startsWith("-----BEGIN");
         if (inPem) {
@@ -1694,8 +1735,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         let firstKind: "begin" | "end" | null = null;
         let firstLine = -1;
         for (let i = 0; i < tLines.length; i++) {
-          pemMarkRe.lastIndex = 0;
-          const m = pemMarkRe.exec(fold(tLines[i]));
+          const m = pemFirstRe.exec(fold(tLines[i]));
           if (m) {
             firstKind = m[0].startsWith("-----BEGIN") ? "begin" : "end";
             firstLine = i;
@@ -1930,10 +1970,11 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         ),
       ];
       // One row per change of writer, so a flush by the cron still knows who wrote each turn.
+      const canApprove = +can(p, "write:approved");
       ss.push(
         put(
           "session.author",
-          sql`INSERT OR IGNORE INTO sp_session_authors(session_pk,seq_from,ref) SELECT s.id,s.last_seq-${fresh.length - 1},${p.ref} FROM sp_sessions s WHERE ${turnGuard} AND ${p.ref} IS NOT (SELECT a.ref FROM sp_session_authors a WHERE a.session_pk=s.id ORDER BY a.seq_from DESC LIMIT 1)`,
+          sql`INSERT OR IGNORE INTO sp_session_authors(session_pk,seq_from,ref,kind,approves) SELECT s.id,s.last_seq-${fresh.length - 1},${p.ref},${p.kind},${canApprove} FROM sp_sessions s WHERE ${turnGuard} AND (${p.ref}||char(0)||${p.kind}||char(0)||${canApprove}) IS NOT (SELECT a.ref||char(0)||a.kind||char(0)||a.approves FROM sp_session_authors a WHERE a.session_pk=s.id ORDER BY a.seq_from DESC LIMIT 1)`,
         ),
       );
       for (const [i, m] of fresh.entries()) {

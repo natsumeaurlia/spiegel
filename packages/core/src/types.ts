@@ -29,7 +29,7 @@ export interface Spiegel {
   forget(
     p: Principal,
     target: { id: number } | { sourceRef: string },
-  ): Promise<{ removed: number }>;
+  ): Promise<{ removed: number; sessions?: { id: string; scope: string }[] }>;
   get(p: Principal, id: number): Promise<MemoryView | null>;
   list(
     p: Principal,
@@ -482,6 +482,8 @@ export interface TagView {
 }
 export interface ListRequest {
   scope?: string[];
+  /** Same as `RecallRequest.audience`. */
+  audience?: string[];
   status?: MemoryStatus;
   kind?: MemoryKind;
   lifecycle?: Lifecycle;
@@ -556,6 +558,8 @@ export interface BriefResult {
 
 export interface GraphRequest {
   scope?: string[];
+  /** Same as `RecallRequest.audience`. */
+  audience?: string[];
   relations?: string[];
   center?: number;
   include?: {

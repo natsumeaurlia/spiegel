@@ -2386,6 +2386,10 @@ test("R3-3: bare Bearer (16+ lowercase) and case-insensitive Basic redact withou
     "Basic dTpwYQ==",
     "basic am9lOng=",
     "BASIC YWJjOmQ=",
+    "Basic Yjpi",
+    "basic Yjph",
+    "BASIC Zjpw",
+    "Basic Yzpj",
     "Basic YTpi",
   ]) {
     const r = redactText(secret);
@@ -2450,6 +2454,10 @@ test("R3-3: bare Bearer (16+ lowercase) and case-insensitive Basic redact withou
     "Basic dTpwYQ==",
     "basic am9lOng=",
     "BASIC YWJjOmQ=",
+    "Basic Yjpi",
+    "basic Yjph",
+    "BASIC Zjpw",
+    "Basic Yzpj",
   ]) {
     const prevEmbed = embedded.length;
     const prevRecall = recalled.length;

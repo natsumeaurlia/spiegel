@@ -2,6 +2,8 @@ CREATE TABLE IF NOT EXISTS sp_session_authors (
   session_pk INTEGER NOT NULL REFERENCES sp_sessions(id) ON DELETE CASCADE,
   seq_from INTEGER NOT NULL,
   ref TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'agent',
+  approves INTEGER NOT NULL DEFAULT 0 CHECK (approves IN (0, 1)),
   PRIMARY KEY (session_pk, seq_from)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_sp_memories_notes

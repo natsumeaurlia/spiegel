@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 701 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 712 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,7 +41,7 @@ vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 701
+checked_shapes 712
 A15 sweep_boundaries rows_read bounded passed
 optimize available
 ```
@@ -160,11 +160,12 @@ optimize available
 | memory.edit                   |      1 |    35 |    28 | write   |
 | memory.finish                 |      1 |     4 |     2 | write   |
 | memory.forget                 |      2 |    35 |     8 | write   |
-| memory.insert                 |     12 |    61 |    47 | write   |
+| memory.forget_copies          |      2 |    37 |     8 | visible |
+| memory.insert                 |     16 |    61 |    48 | write   |
 | memory.list                   |      5 |    36 |     9 | visible |
 | memory.listed                 |      1 |    35 |     8 | visible |
 | memory.manage                 |      3 |    35 |     8 | review  |
-| memory.receipt                |      4 |    19 |    13 | write   |
+| memory.receipt                |      7 |    20 |    14 | write   |
 | memory.refs                   |      1 |     2 |     1 | system  |
 | memory.visible                |      2 |    35 |     8 | visible |
 | mentions.store                |      5 |    40 |    12 | write   |
@@ -277,7 +278,7 @@ optimize available
 | schema.0011.2                 |      1 |     1 |     0 | system  |
 | schema.0012.0                 |      1 |    16 |     0 | system  |
 | schema.0012.1                 |      1 |     1 |     0 | system  |
-| schema.0013.0                 |      1 |     1 |     0 | system  |
+| schema.0013.0                 |      1 |     2 |     0 | system  |
 | schema.0013.1                 |      1 |     4 |     0 | system  |
 | schema.0013.10                |      1 |     1 |     0 | system  |
 | schema.0013.2                 |      1 |     2 |     0 | system  |
@@ -395,7 +396,7 @@ optimize available
 | seed.r10.3.b                  |      1 |     1 |     2 | system  |
 | seed.r10.3.t                  |      1 |     1 |     5 | system  |
 | session.advance               |      3 |    25 |    10 | write   |
-| session.author                |      1 |    10 |     7 | write   |
+| session.author                |      1 |    15 |    11 | write   |
 | session.authors               |      1 |     2 |     1 | system  |
 | session.boundaries            |      1 |     8 |     3 | system  |
 | session.boundary_clear        |      2 |    16 |    10 | write   |
@@ -409,7 +410,7 @@ optimize available
 | session.create_commit         |      1 |     4 |     2 | write   |
 | session.drop                  |      2 |    16 |    15 | write   |
 | session.find                  |      2 |    13 |     4 | visible |
-| session.flush_due             |      1 |    11 |     2 | system  |
+| session.flush_due             |      1 |    13 |     2 | system  |
 | session.flushed               |      4 |    15 |    16 | write   |
 | session.index                 |      1 |    10 |     7 | write   |
 | session.issue                 |      1 |     5 |     4 | system  |
@@ -422,7 +423,7 @@ optimize available
 | session.progress_clear        |      2 |    16 |    11 | write   |
 | session.progress_review       |      1 |     3 |     1 | system  |
 | session.progress_review_set   |      1 |    16 |    13 | write   |
-| session.progress_set          |      2 |    19 |    16 | write   |
+| session.progress_set          |      4 |    20 |    17 | write   |
 | session.prune                 |      1 |     4 |     1 | system  |
 | session.reload                |      1 |     9 |     2 | system  |
 | session.remove                |      1 |     3 |     1 | write   |
@@ -483,7 +484,7 @@ optimize available
 | terms.list                    |      1 |     2 |     0 | system  |
 | terms.names                   |      1 |     3 |     1 | system  |
 | terms.private                 |      1 |     3 |     1 | system  |
-| tokens.list                   |      1 |     2 |     0 | system  |
+| tokens.list                   |      1 |     4 |     0 | system  |
 | trigrams.store                |      5 |    40 |    12 | write   |
 | usage.legs                    |      1 |     3 |     2 | system  |
 | usage.report                  |      2 |    35 |    10 | visible |

@@ -243,7 +243,11 @@ const tools = {
           : {}),
         ...(!auto || a.status === "proposed" ? { status: "proposed" } : {}),
       };
-      return ctx.retain(p, input, auto && a.status !== "proposed");
+      const saved = await ctx.retain(p, input, auto && a.status !== "proposed");
+      const ignored = Object.keys(a).filter(
+        (k) => (a as Record<string, unknown>)[k] !== undefined && !(k in input),
+      );
+      return ignored.length ? { ...saved, ignored } : saved;
     },
     "write",
   ),

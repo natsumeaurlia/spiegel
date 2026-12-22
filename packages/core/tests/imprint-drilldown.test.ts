@@ -212,7 +212,7 @@ test("related edges weigh 0.65 in the graph and reach neighbors through G2", asy
     "INSERT INTO sp_edges(src_id,dst_id,relation,state) VALUES(?,?,'related','accepted')",
     [a, b],
   );
-  const r = await api.recall(reader, {
+  const r = await api.recall(owner, {
     query: "lighthouse lamp rotation",
     explain: true,
   });
@@ -691,7 +691,7 @@ test("IMPRINT uses materialized CTE, filters absent units and respects lifecycle
   expect(maxDiff).toBeLessThanOrEqual(1e-12);
 
   // Recall excludes superseded/historical memories from legs.imprint by default.
-  const r = await api.recall(reader, {
+  const r = await api.recall(owner, {
     query: "cobalt turbine maintenance",
     explain: true,
   });

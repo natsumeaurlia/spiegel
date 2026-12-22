@@ -223,7 +223,8 @@ export async function decide(
   const estTokens = Math.ceil(
     (scrubbed.text.length + JSON.stringify(questions).length) / 3,
   );
-  if (!(await reserve(d.db, s, now(d), false, estTokens))) {
+  const share = can(p, "write") ? 1 : 0.25;
+  if (!(await reserve(d.db, s, now(d), false, estTokens, 1, share))) {
     return {
       model: model.model,
       degraded: true,
@@ -395,7 +396,8 @@ export async function auditTrajectory(
       memoryBlock.length) /
       3,
   );
-  if (!(await reserve(d.db, s, now(d), false, estTokens))) {
+  const share = can(p, "write") ? 1 : 0.25;
+  if (!(await reserve(d.db, s, now(d), false, estTokens, 1, share))) {
     return baseDegraded("budget_exhausted");
   }
 

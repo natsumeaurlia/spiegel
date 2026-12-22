@@ -178,7 +178,7 @@ export const sessionReviewBoundariesSchema = [
 ];
 // Generated from migrations/0013_containment.sql.
 export const containmentSchema = [
-  "CREATE TABLE IF NOT EXISTS sp_session_authors (\n  session_pk INTEGER NOT NULL REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  seq_from INTEGER NOT NULL,\n  ref TEXT NOT NULL,\n  PRIMARY KEY (session_pk, seq_from)\n) WITHOUT ROWID;",
+  "CREATE TABLE IF NOT EXISTS sp_session_authors (\n  session_pk INTEGER NOT NULL REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  seq_from INTEGER NOT NULL,\n  ref TEXT NOT NULL,\n  kind TEXT NOT NULL DEFAULT 'agent',\n  approves INTEGER NOT NULL DEFAULT 0 CHECK (approves IN (0, 1)),\n  PRIMARY KEY (session_pk, seq_from)\n) WITHOUT ROWID;",
   "CREATE INDEX IF NOT EXISTS idx_sp_memories_notes\n  ON sp_memories(status, updated_at DESC, id DESC)\n  WHERE lifecycle = 'current' AND (title <> '' OR source_ref IS NULL);",
   "CREATE INDEX IF NOT EXISTS idx_sp_memories_unconfirmed\n  ON sp_memories(proposed_by) WHERE authority = 'observed';",
   "CREATE TRIGGER IF NOT EXISTS sp_writer_suspending BEFORE UPDATE OF state ON sp_principals\nWHEN OLD.state = 'active' AND NEW.state <> 'active'\nBEGIN\n  UPDATE sp_memories SET sync_error = 'principal suspended'\n    WHERE authority = 'observed' AND proposed_by = NEW.ref\n      AND (vector_id IS NOT NULL OR blob_key IS NOT NULL OR external_memory_id IS NOT NULL);\nEND;",

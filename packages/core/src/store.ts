@@ -821,7 +821,12 @@ export function store(d: SpiegelDeps) {
         .rows as (RetainResult["memories"][number] & {
         first_hash: string;
       })[],
-      memories = receipt.map(({ first_hash: _, ...x }) => x),
+      memories = receipt.map(({ id, version, status, scope }) => ({
+        id,
+        version,
+        status,
+        scope,
+      })),
       created = results[1].rows.length;
     // The same key with another body would drop the new text without a word. Session chunks keep their stored text.
     check(
@@ -1174,14 +1179,21 @@ export function store(d: SpiegelDeps) {
       "id" in target
         ? sql`m.id=${target.id}`
         : sql`m.source_ref=${target.sourceRef}`;
-    const [{ changes }] = await db.batch([
+    const [copies, { changes }] = await db.batch([
+      stmt(
+        "memory.forget_copies",
+        sql`SELECT DISTINCT s.session_id id,s.scope_key scope FROM sp_memories m CROSS JOIN sp_sessions s ON s.scope_key=m.scope_key AND s.session_id=substr(m.source_ref,9) WHERE m.source_ref LIKE 'session:%' AND ${where} AND ${visible(d, p, "m", "manage")} AND EXISTS(SELECT 1 FROM sp_session_turns t WHERE t.session_pk=s.id) LIMIT 100`,
+        "visible",
+      ),
       put(
         "memory.forget",
         sql`DELETE FROM sp_memories AS m WHERE ${where} AND ${visible(d, p, "m", "manage")}`,
       ),
       audit(p.ref, "memory.forget", "id" in target ? target.id : "source"),
     ]);
-    return { removed: changes };
+    // The sessions it was learned from still hold the words, and session search still finds them.
+    const sessions = copies.rows as { id: string; scope: string }[];
+    return { removed: changes, ...(sessions.length ? { sessions } : {}) };
   }
   async function revisions(p: Principal, id: number) {
     return (

@@ -4,6 +4,17 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Phase 0 PR-3 (Audit Hardening & R5-1/R5-2)
+
+- AI budget isolation (`T0-26`): capped read-only callers in `decide` and `auditTrajectory` at 25% of `daily_calls` / `daily_tokens`.
+- Author-scoped idle flush (`T0-27`): extended `sp_session_authors` in `0013_containment.sql` with `kind` and `approves`; `flushDueSessions` skips suspended authors, runs each chunk as its recorded author principal (atomically checking suspension inside the flush batch), and forces `proposed` for legacy authorless sessions and agent writes in internal scopes.
+- Redaction hardening (`T0-28`, `R5-1`, `R5-2`): widened token prefixes (`gl(?:pat|dt|rt|cbt)-`, `[sr]k_(?:live|test)_`), added `*_PASS`/`*_PW`/`*_CREDENTIALS`/`*_KEY` and Japanese token-sentence rules, redacted all canonical printable-no-space Basic auth pairs (fixing 4-char `a:b` gaps), and reset `pemMarkRe.lastIndex` in `scrubLong()` (using a non-global regex for first-marker scans) so isolated END markers cannot skip subsequent BEGIN or END markers.
+- Score and audience containment (`T0-29`, `T0-31`): returned rank-only scores (`1 / (i + 1)`) without `explain` to non-owners from `recall`/`reflect`, and applied `audience` narrowing to `list`, `sessions.list`, `sessions.search` and `graph`.
+- Strict argument checks (`T0-32`): rejected unknown fields in core `retain` (allowing `internal` for exports) and `forget` with `INVALID_INPUT`, and returned stripped argument names as `ignored` from MCP `spiegel_retain`.
+- Forget copy notice (`T0-33`): returned `sessions: [{ id, scope }]` from `forget` when turns still remain in the source session.
+- Principal controls (`T0-34`): joined `principal` and `state` onto `GET /api/tokens` and added owner-only `POST /api/principals { ref, action }`.
+- Skill command-injection guard (`T0-35`): rejected `` !`cmd` ``, fenced ` ```! ` / `~~~!` blocks and `allowed-tools:` / `hooks:` headers in `skills.propose`.
+
 ### Wave 0 (Containment, Safety & Portability)
 
 - `/mcp` contract lock (`W0-1`): locked the 14-tool `/mcp` plugin contract, argument schema snapshot, `</memory>` suffix and `FORBIDDEN` errors.

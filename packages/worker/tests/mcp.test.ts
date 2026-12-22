@@ -668,10 +668,26 @@ test("MCP write tools whitelist published fields and strip undocumented options 
       source: { ref: "doc-1", seq: 0, extra: "drop" },
     }),
   );
-  expect(retText).toContain('"body":"whitelisted body"');
-  expect(retText).toContain('"ref":"doc-1"');
-  expect(retText).not.toMatch(
+  const { ignored, ...stored } = JSON.parse(
+    retText.slice(
+      retText.indexOf("<memory>") + 8,
+      retText.lastIndexOf("</memory>"),
+    ),
+  ) as Record<string, unknown>;
+  const retInput = JSON.stringify(stored);
+  expect(retInput).toContain('"body":"whitelisted body"');
+  expect(retInput).toContain('"ref":"doc-1"');
+  expect(retInput).not.toMatch(
     /supersedes|confirmPrivacy|extractFacts|chunk|extra|"status":"approved"/,
+  );
+  expect(ignored).toEqual(
+    expect.arrayContaining([
+      "supersedes",
+      "confirmPrivacy",
+      "extractFacts",
+      "chunk",
+      "status",
+    ]),
   );
 
   const retProposed = await text(

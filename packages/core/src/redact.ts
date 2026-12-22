@@ -159,6 +159,7 @@ function basicAuth(match: string, label: string, token: string): string {
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         const text = UTF8_FATAL.decode(bytes);
         if (text.length >= 2 && text.includes(":")) {
+          if (/^[\x21-\x7e]+$/.test(text)) return `${label}${SECRET}`;
           if (
             /^[\x20-\x7e]+$/.test(text) &&
             (token.length >= 8 ||
@@ -220,7 +221,7 @@ const RULES: readonly Rule[] = [
   ["secret", /(\b(?:Set-)?Cookie[ \t]*:[ \t]*)((?=\S)[^\r\n]+)/gi, secretLabel],
   [
     "secret",
-    /\b(?:glpat-|whsec_|npm_|hf_|dop_v1_|shpat_|xapp-|[sr]k_live_|SG\.)[\w.-]{16,}/g,
+    /\b(?:gl(?:pat|dt|rt|cbt)-|whsec_|npm_|hf_|dop_v1_|shpat_|xapp-|[sr]k_(?:live|test)_|SG\.)[\w.-]{16,}/g,
     () => SECRET,
   ],
   [
@@ -243,6 +244,12 @@ const RULES: readonly Rule[] = [
     "secret",
     /((?:api[_ -]?key|secret|token|password|passwd|pwd|access[_ -]?key|client[_ -]?secret|パスワード|パスコード|暗証番号|トークン|シークレット|APIキー|API キー)\s*[:=：]\s*)(\S+)/gi,
     (_m, label: string) => `${label}${SECRET}`,
+  ],
+  // `DB_PASS=…`, `STRIPE_KEY=…` and a token/secret written as a Japanese sentence.
+  [
+    "secret",
+    /(\b[A-Z][A-Z0-9]*_(?:PASS|PW|CREDENTIALS?|KEY(?=\s*[=:]\s*[!-~]*\d))\s*[=:]\s*|(?:トークン|シークレット|APIキー)は\s*(?=[!-~]*\d)(?=[!-~]*[A-Za-z])(?!https?:))([!-~]{8,})/g,
+    secretLabel,
   ],
   ["url", /\bhttps?:\/\/[^\s<>()"'「」、。]+/g, url],
   EMAIL,

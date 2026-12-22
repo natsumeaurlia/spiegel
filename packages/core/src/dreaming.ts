@@ -204,7 +204,12 @@ export async function review(
         if (it.type !== "memory") continue;
         const rep = replaced
           .filter((x) => x.src === it.memory.id)
-          .map(({ src: _, changed, ...x }) => ({ ...x, changed: !!changed }));
+          .map(({ id, title, body, changed }) => ({
+            id,
+            title,
+            body,
+            changed: !!changed,
+          }));
         if (rep.length) it.replaces = rep;
       }
     }

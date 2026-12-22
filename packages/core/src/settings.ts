@@ -224,11 +224,13 @@ export function reserveStatements(
   tokens: number,
   calls = 1,
   extraWhere?: SqlFragment,
+  // Callers that can only read get a part of the day, so they cannot use up what learning needs.
+  share = 1,
 ): Statement[] {
   const k = day(time);
   const x = search
     ? sql`UPDATE sp_budget SET search_calls=search_calls+${calls},search_tokens=search_tokens+${tokens} WHERE day=${k} AND search_calls+${calls}<=${s.search_daily_calls} AND search_tokens+${tokens}<=${s.search_daily_tokens}`
-    : sql`UPDATE sp_budget SET calls=calls+${calls},tokens=tokens+${tokens} WHERE day=${k} AND calls+${calls}<=${s.daily_calls} AND tokens+${tokens}<=${s.daily_tokens}`;
+    : sql`UPDATE sp_budget SET calls=calls+${calls},tokens=tokens+${tokens} WHERE day=${k} AND calls+${calls}<=${Math.floor(s.daily_calls * share)} AND tokens+${tokens}<=${Math.floor(s.daily_tokens * share)}`;
   const guard = extraWhere ? sql` AND (${extraWhere})` : raw("");
   return [
     stmt("budget.open", sql`INSERT OR IGNORE INTO sp_budget(day) VALUES(${k})`),
@@ -245,9 +247,12 @@ export async function reserve(
   search: boolean,
   tokens: number,
   calls = 1,
+  share = 1,
 ) {
   if (!s.enabled || !s.consent_at || !s.ai_enabled) return false;
-  const res = await db.batch(reserveStatements(s, time, search, tokens, calls));
+  const res = await db.batch(
+    reserveStatements(s, time, search, tokens, calls, undefined, share),
+  );
   return res[1].changes === 1;
 }
 export async function breaker(db: SqlDriver, time: number, ok: boolean) {
