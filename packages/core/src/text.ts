@@ -220,6 +220,36 @@ export function queryTerms(q: string) {
     names,
   };
 }
+/** The question without the words in `names`. A word that is only partly a name stays. */
+export function withoutNames(
+  q: string,
+  terms: Set<string>,
+  names: Set<string>,
+) {
+  const lang = language(q);
+  return q
+    .normalize("NFKC")
+    .replace(
+      /[\p{Script=Latin}\p{N}]+|[\p{Script=Han}ぁ-んァ-ヶー가-힣]+/gu,
+      (run) => {
+        if (/^[\p{Script=Latin}\p{N}]/u.test(run)) {
+          const known = bodyTokens(run, lang).filter((x) => terms.has(x));
+          return known.length && known.every((x) => names.has(x)) ? "" : run;
+        }
+        const f = fold(run);
+        if (f.length < 2) return names.has(f) ? "" : run;
+        const role = [...f].map(() => 0);
+        for (let i = 1; i < f.length; i++) {
+          const pair = f.slice(i - 1, i + 1);
+          for (const at of names.has(pair) || terms.has(pair) ? [i - 1, i] : [])
+            role[at] = names.has(pair) ? role[at] || 1 : 2;
+        }
+        return [...run].filter((_, i) => role[i] !== 1).join("");
+      },
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
 // The state changes only when the text speaks of the record itself. "We replaced X with Y" and "previously" describe
 // a current decision, while "replaced by" and "historical record" say this record is no longer the guidance.
 const historical =

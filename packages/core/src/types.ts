@@ -1346,6 +1346,8 @@ export interface SpiegelConfig {
       topSources: number;
       perSource: number;
       maxExtra: number;
+      /** How many more chunks of the leading document to read before choosing among them. 0 turns that off. */
+      within?: number;
     };
   };
   interleave?: { enabled: boolean; perLeg: number };

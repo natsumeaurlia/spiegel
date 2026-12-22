@@ -179,6 +179,26 @@ export function excerptWindows(
 export function excerpt(text: string, units: string[]) {
   return text.slice(...excerptWindows(text, units)[0]);
 }
+/** The source whose three best chunks add up highest, where the chunks have an order to read on in. */
+export function leadingSource<
+  M extends {
+    scope_key: string;
+    source_ref: string | null;
+    source_seq: number | null;
+  },
+>(ranked: { score: number; m: M }[]) {
+  const sources = new Map<string, { at: M; n: number; sum: number }>();
+  for (const { m, score } of ranked) {
+    if (!m.source_ref || m.source_seq == null) continue;
+    const key = JSON.stringify([m.scope_key, m.source_ref]),
+      x = sources.get(key) ?? { at: m, n: 0, sum: 0 };
+    if (x.n++ < 3) x.sum += score;
+    sources.set(key, x);
+  }
+  let best: { at: M; sum: number } | undefined;
+  for (const x of sources.values()) if (!best || x.sum > best.sum) best = x;
+  return best?.at;
+}
 export const idf = (n: number, df: number) =>
   Math.log((n + 1) / (Math.min(n, df) + 0.5));
 export function mmr<

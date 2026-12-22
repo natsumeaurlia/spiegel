@@ -85,6 +85,7 @@ export const defaults: SpiegelConfig = {
       topSources: 3,
       perSource: 16,
       maxExtra: 24,
+      within: 40,
     },
   },
   interleave: { enabled: true, perLeg: 2 },

@@ -36,7 +36,7 @@ import {
 import { now, scopeClause, clean } from "../store";
 import { detectInstructionInjection } from "../poisoning";
 import { tagPlan } from "../tags";
-import { normTag, queryTerms, unique } from "../text";
+import { normTag, queryTerms, unique, withoutNames } from "../text";
 import { parseTimeIntent } from "../time";
 import {
   defaults,
@@ -57,6 +57,7 @@ import {
   excerptWindows,
   safeSpan,
   interleaveTop,
+  leadingSource,
   type Legs,
   type Hit,
   type Detail,
@@ -1208,6 +1209,104 @@ export async function recall(
     counts.set(k, count + 1);
     return count < perSource;
   });
+  /**
+   * A question names its document and then asks for something in it. Every chunk near the name looks good, so the
+   * leading document is read once more for what the question asks besides the name.
+   */
+  const readOn = async () => {
+    const sought = match("body_tokens", wide, false, starts),
+      lead =
+        drill && dd.within && hasIdf && sought && hasDeadlineRoom()
+          ? leadingSource(
+              candidates.filter(
+                (x) => !drilled.has(x.id) && !view(x.m).injection_warning,
+              ),
+            )
+          : undefined;
+    // A conversation has no heading that names it.
+    if (!lead || lead.source_ref!.startsWith("session:")) return;
+    const here = sql`m.scope_key=${lead.scope_key} AND m.source_ref=${lead.source_ref}`,
+      whole = sql`NOT EXISTS (SELECT 1 FROM sp_memory_exchange e WHERE e.memory_id=${lead.id})`,
+      [opening, more] = await db.batch([
+        stmt(
+          "recall.opening",
+          sql`SELECT f.ident_tokens,f.body_tokens FROM sp_memories m CROSS JOIN sp_memory_fts f ON f.rowid=m.id WHERE ${here} AND m.source_seq BETWEEN 0 AND 1 AND ${whole} AND ${where} LIMIT 4`,
+          "visible",
+        ),
+        stmt(
+          "recall.within",
+          sql`SELECT ${columns}${hiddenBy},f.ident_tokens,f.body_tokens FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${sought} AND f.rowid BETWEEN (SELECT min(m.id) FROM sp_memories m WHERE ${here}) AND (SELECT max(m.id) FROM sp_memories m WHERE ${here}) AND ${here} AND ${whole} AND m.origin<>'ai' AND m.id NOT IN ${pool} AND ${where} ORDER BY f.rank LIMIT ${dd.within!}`,
+          "visible",
+        ),
+      ]);
+    explain.d1_round_trips++;
+    const start = new Set(
+        (opening!.rows as Tokens[]).flatMap((x) =>
+          (x.ident_tokens + " " + x.body_tokens).split(" "),
+        ),
+      ),
+      said = new Set([...terms.body, ...terms.ident]),
+      names = new Set(
+        [...said].filter((u) => start.has(u) && weight(u) >= c.gate.rareIdf),
+      ),
+      question = [q, ...also]
+        .map((x) => withoutNames(x, said, names))
+        .join("\n"),
+      words = new Map(
+        [...said].filter((u) => !names.has(u)).map((u) => [u, weight(u)]),
+      );
+    if (!names.size || !words.size) return;
+    const chunks = candidates.filter(
+      (x) =>
+        x.m.scope_key === lead.scope_key &&
+        x.m.source_ref === lead.source_ref &&
+        !view(x.m).injection_warning,
+    );
+    for (const [i, m] of (more!.rows as Row[]).entries()) {
+      if (rows.has(m.id) || view(m).injection_warning) continue;
+      rows.set(m.id, m);
+      chunks.push(
+        ...build({
+          id: m.id,
+          legs: [{ leg: "drilldown", rank: i + 1, raw: 0, norm: 0 }],
+          rrf: 0,
+          convex: 0,
+          beta: c.fusion.beta,
+          decay: 1,
+          lifecycle_factor: 1,
+          score: 0,
+          rule: null,
+          rerank_logit: null,
+          excerpt_windows: [],
+        }).map((x) => ({ ...x, rule: null })),
+      );
+    }
+    return { chunks, question, words };
+  };
+  /** The document keeps the places it won. Which of its chunks take them is up to the second reading. */
+  const reorder = (chunks: typeof candidates, logits: Map<number, number>) => {
+    const known = new Set(candidates),
+      places = chunks
+        .filter((x) => known.has(x))
+        .map(({ score, rule }) => ({ score, rule }))
+        .sort((a, b) => +!!b.rule - +!!a.rule || b.score - a.score),
+      order = chunks
+        .filter((x) => logits.has(x.id))
+        .sort((a, b) => logits.get(b.id)! - logits.get(a.id)!);
+    if (!places[0]?.rule) return;
+    for (const [i, x] of order.entries()) {
+      const place = places[i];
+      if (!known.has(x)) {
+        if (!place?.rule) continue;
+        drilled.add(x.id);
+        x.rerank_logit = logits.get(x.id)!;
+        items.push(x);
+        candidates.push(x);
+      }
+      x.score = place?.score ?? Math.min(x.score, places.at(-1)!.score);
+      if (place?.rule) x.rule ??= "R6";
+    }
+  };
   if (
     budget &&
     rerank &&
@@ -1219,8 +1318,6 @@ export async function recall(
       // Weak admissions are only trusted once the reranker agrees with them.
       candidates.some((x) => ["R3", "R4", "R5"].includes(x.rule ?? "")))
   ) {
-    const pairs: { id: number; text: string }[] = [];
-    let tokens = 0;
     const siblings = new Map(
       candidates
         .filter((x) => x.m.source_ref && x.m.source_seq != null)
@@ -1239,76 +1336,120 @@ export async function recall(
             c.rerank.max,
           )
         : balanced;
-    for (const [place, x] of sent.entries()) {
-      const adjacent = (offset: number) => {
-        const m = siblings.get(
-          JSON.stringify([
-            x.m.scope_key,
-            x.m.source_ref,
-            (x.m.source_seq ?? 0) + offset,
-          ]),
-        );
-        return m && !["dream", "digest"].includes(m.origin)
-          ? m.body
-          : undefined;
-      };
-      const context =
-        x.m.body.length < 300
-          ? frameTurn(x.m.body, adjacent(-1), adjacent(1))
-          : x.m.body;
-      const text = scrub(d.privacy, t, x.m.title + "\n" + context);
-      if (
-        text.state === "held" ||
-        x.m.origin === "digest" ||
-        x.m.origin === "dream"
-      )
-        continue;
-      // The ten best candidates show the reranker a full excerpt; the rest their best-matching passages.
-      x.excerpt_windows = excerptWindows(text.text, [...weights.keys()], {
-        chars:
-          place < 10
-            ? c.rerank.excerptChars
-            : Math.min(600, c.rerank.excerptChars),
-        windows: options.windows,
-        weights,
-      });
-      for (const span of x.excerpt_windows) {
-        const snippet = text.text.slice(...span),
-          cost = Math.ceil(snippet.length * 0.75);
-        if (pairs.length < c.rerank.max && tokens + cost <= c.rerank.tokens) {
-          tokens += cost;
-          pairs.push({ id: x.id, text: snippet });
+    /** The passages of each candidate that hold the most of `words`, as many as one rerank call takes. */
+    const passages = (
+      list: typeof candidates,
+      words: Map<string, number>,
+      chars: (place: number) => number,
+    ) => {
+      const pairs: { id: number; text: string }[] = [];
+      let tokens = 0;
+      for (const [place, x] of list.entries()) {
+        const adjacent = (offset: number) => {
+          const m = siblings.get(
+            JSON.stringify([
+              x.m.scope_key,
+              x.m.source_ref,
+              (x.m.source_seq ?? 0) + offset,
+            ]),
+          );
+          return m && !["dream", "digest"].includes(m.origin)
+            ? m.body
+            : undefined;
+        };
+        const context =
+          x.m.body.length < 300
+            ? frameTurn(x.m.body, adjacent(-1), adjacent(1))
+            : x.m.body;
+        const text = scrub(d.privacy, t, x.m.title + "\n" + context);
+        if (
+          text.state === "held" ||
+          x.m.origin === "digest" ||
+          x.m.origin === "dream"
+        )
+          continue;
+        x.excerpt_windows = excerptWindows(text.text, [...words.keys()], {
+          chars: chars(place),
+          windows: options.windows,
+          weights: words,
+        });
+        for (const span of x.excerpt_windows) {
+          const snippet = text.text.slice(...span),
+            cost = Math.ceil(snippet.length * 0.75);
+          if (pairs.length < c.rerank.max && tokens + cost <= c.rerank.tokens) {
+            tokens += cost;
+            pairs.push({ id: x.id, text: snippet });
+          }
         }
       }
-    }
+      return { pairs, tokens };
+    };
+    const reread = await readOn().catch(() => {
+      out.degraded.rerank = true;
+      return undefined;
+    });
+    const second = reread
+      ? passages(reread.chunks, reread.words, () => c.rerank.excerptChars)
+      : { pairs: [], tokens: 0 };
+    // The ten best candidates show the reranker a full excerpt; the rest their best-matching passages.
+    const { pairs, tokens } = passages(sent, weights, (place) =>
+      place < 10 ? c.rerank.excerptChars : Math.min(600, c.rerank.excerptChars),
+    );
     const allowed =
       pairs.length > 0 &&
       hasDeadlineRoom() &&
-      (await reserve(db, s, time, true, tokens + asked.length, 0));
+      (await reserve(
+        db,
+        s,
+        time,
+        true,
+        tokens +
+          asked.length +
+          (reread ? second.tokens + reread.question.length : 0),
+        0,
+      ));
     if (pairs.length && !hasDeadlineRoom()) out.degraded.rerank = true;
     if (pairs.length) explain.d1_round_trips++;
     if (pairs.length && !allowed) out.degraded.rerank = true;
     if (allowed)
       try {
-        const scores = await d.reranker!.rank(
-          asked,
-          pairs.map((x) => x.text),
-        );
-        check(
-          scores.length === pairs.length &&
-            scores.every(
-              (x) =>
-                Number.isFinite(x) &&
-                (d.reranker!.scale !== "probability" || (x >= 0 && x <= 1)),
+        const judge = async (question: string, asked: typeof pairs) => {
+          const scores = await d.reranker!.rank(
+            question,
+            asked.map((x) => x.text),
+          );
+          check(
+            scores.length === asked.length &&
+              scores.every(
+                (x) =>
+                  Number.isFinite(x) &&
+                  (d.reranker!.scale !== "probability" || (x >= 0 && x <= 1)),
+              ),
+          );
+          const best = new Map<number, number>();
+          asked.forEach(({ id }, i) =>
+            best.set(
+              id,
+              Math.max(
+                best.get(id) ?? -Infinity,
+                d.reranker!.scale === "probability"
+                  ? logit(scores[i])
+                  : scores[i],
+              ),
             ),
-        );
-        const logits =
-          d.reranker!.scale === "probability" ? scores.map(logit) : scores;
+          );
+          return best;
+        };
+        const [best, again] = await Promise.all([
+          judge(asked, pairs),
+          second.pairs.length
+            ? judge(reread!.question, second.pairs).catch(() => {
+                out.degraded.rerank = true;
+                return null;
+              })
+            : null,
+        ]);
         rerankRan = true;
-        const best = new Map<number, number>();
-        pairs.forEach(({ id }, i) =>
-          best.set(id, Math.max(best.get(id) ?? -Infinity, logits[i])),
-        );
         const sorted = [...best.values()].sort((a, b) => b - a),
           top = sorted[0],
           {
@@ -1382,6 +1523,7 @@ export async function recall(
                 Math.max(anchor - logitBand, logitNear ?? -Infinity)
             )
               x.rule = "R6";
+        if (again) reorder(reread!.chunks, again);
         if (s.rerank_failures) await breaker(db, time, true);
       } catch {
         out.degraded.rerank = true;
