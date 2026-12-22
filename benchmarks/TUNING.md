@@ -520,6 +520,7 @@ Round 5 looked at conversations between a person and an agent, at questions in J
 | `funes-memory`, questions in Japanese over English logs      | 0.250                        | not measured                       | **0.569**             |
 | the same with the English wording in `also`                  | not available                | not available                      | **0.778**             |
 | LegalBench-RAG mini recall@5 (160)                           | 0.364                        | 0.260                              | 0.408                 |
+| the same, documents stored with their file name as `title`   | not measured                 | not measured                       | 0.480                 |
 | LoCoMo in Japanese, all evidence within 1,000 / 4,000 (232)  | 0.483 / 0.716                | 0.108 / 0.603                      | 0.522 / 0.746         |
 | LoCoMo in English, the same questions                        | 0.634 / 0.871                | 0.767 / 0.927                      | 0.763 / 0.918         |
 | PrecisionMemBench text (`memories` only)                     | 59/77, ee 0.12               | not measured                       | 60/77, ee 0.12        |
@@ -534,10 +535,13 @@ What this shows:
 - **Conversations and questions in another language improved.** funes-memory gained 15 questions of 72 over the better old run, swe-chat-zh 5 of 30, and Japanese questions over English logs 23 of 72 without `also`.
 - **Japanese text stored with `chunk: "auto"` was cut far too long before**, because the limit counted characters and not tokens. Against chunks that were short from the start the gain is small: 7 to 9 questions of 232.
 - **The gain on documents is not settled.** Against the old engine with fixed chunks the difference on LegalBench is +0.044 with a 95% interval of -0.029 to +0.115 (40 questions up, 31 down). Within the new engine, reading on adds 0.044 with an interval of -0.003 to 0.092.
+- **A file name in `title` probably helps.** It was measured after the held-out run, on the 160 development questions only: +0.073 with an interval of -0.002 to +0.148. No code changed for it; the tool description and `docs/deployment.md` now ask for the title.
 - PrecisionMemBench, LoCoMo-dev and LongMemEval-dev are level: at every depth the difference is at most five questions of 760 and two of 100, up in the first ranks and down in the last.
 
 The Japanese LoCoMo questions are a translation of three development conversations. They are not in the repository because of the license of LoCoMo.
 
 Rows read in D1 for one question, mean of 12 on Miniflare: 44,467 to 9,170 with 78,789 document chunks and 20,971 to 11,983 with a conversation bank.
+
+The held-out run that followed is in `docs/benchmarks.md`. The conversation sets held their gain, on `funes-memory` at less than half its size here, and the gain on documents stayed unsettled.
 
 What still limits the score: on LegalBench the right document is the leading one for about four questions in five, and the rest cannot be found inside it. A question in Japanese over English logs without `also` depends on the embedding alone.

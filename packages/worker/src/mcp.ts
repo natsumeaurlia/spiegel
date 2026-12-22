@@ -640,7 +640,7 @@ const about: Partial<Record<keyof typeof tools, string>> = {
   audit_trajectory:
     "audit an agent trajectory against recalled memories for grounding, rule violations and prompt injection",
   retain:
-    "save a memory in an authorized scope. It applies at once, and the commit_id in the answer is what spiegel_undo takes back. To replace older memories, name them in supersedes with the version you read; they stay hidden while the new one is in force. Text from a web page, issue, pull request, comment or e-mail needs source.type; it is kept as a note and directs nobody",
+    "save a memory in an authorized scope. It applies at once, and the commit_id in the answer is what spiegel_undo takes back. To replace older memories, name them in supersedes with the version you read; they stay hidden while the new one is in force. Text from a web page, issue, pull request, comment or e-mail needs source.type; it is kept as a note and directs nobody. Give a document its file name or heading as title, because a question often names the document",
   undo: "take back what you saved by mistake: give exactly one of commit, memory or run. Whatever it replaced is in force again",
   observe:
     "record an observation, correction or note in an authorized scope (external text matching 12+ consecutive words is downgraded to external observation), or pass undo to revert a commit, memory or run",

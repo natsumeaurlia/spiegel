@@ -47,6 +47,29 @@ benchmarks/amb/calibrate.py TAG
 
 It fits the reranker's probability scale (`shift`, `temp`), `accept` and `floor` on the memory benchmarks and writes `benchmarks/calibration/bge-reranker-base.json`, named by the calibration key (the model name after its last `/`). Copy the printed values into `defaults.calibration` in `packages/core/src/settings.ts`. `margin`, `band` and `near` are chosen on the development split, not fitted.
 
+## Round 5 held-out and full results
+
+Freeze in `benchmarks/FREEZE.md` (core SHA-256 `4b6f86f2c065`), `--rerank on`, local `multilingual-e5-base` and `BAAI/bge-reranker-base` (`scale: "logit"`), no model call when storing, unlimited search budget. Every official question ran once with the full banks in the new engine and in the engine of round 4 (`461ff3c`), scored by the scorer of the benchmark. The baseline is the better of two runs of the old engine: sessions with `frame: true`, or fixed 512-token chunks.
+
+| Set                 | Metric   | Split       |   n | Round 4 engine, best run |    Round 5 | Difference, 95% interval | Up / down |
+| ------------------- | -------- | ----------- | --: | -----------------------: | ---------: | ------------------------ | --------- |
+| `funes-memory`      | found@8  | development |  72 |                   0.6528 |     0.8611 | +0.208 [+0.111, +0.319]  | 17 / 2    |
+| `funes-memory`      | found@8  | held-out    | 168 |                   0.6429 | **0.7321** | +0.089 [+0.024, +0.155]  | 24 / 9    |
+| `funes-memory`      | found@8  | all         | 240 |                   0.6458 | **0.7708** | +0.125 [+0.067, +0.183]  | 41 / 11   |
+| `swe-chat-zh`       | found@8  | development |  30 |                   0.7333 |     0.9000 | +0.167 [+0.033, +0.300]  | 5 / 0     |
+| `swe-chat-zh`       | found@8  | held-out    |  70 |                   0.7143 | **0.9000** | +0.186 [+0.071, +0.300]  | 17 / 4    |
+| `swe-chat-zh`       | found@8  | all         | 100 |                   0.7200 | **0.9000** | +0.180 [+0.090, +0.280]  | 22 / 4    |
+| `swe-chat-pt`       | found@8  | held-out    |  36 |                   0.7500 | **0.8611** | +0.111 [+0.028, +0.222]  | 4 / 0     |
+| LegalBench-RAG mini | recall@5 | development | 405 |                   0.3674 |     0.4006 | +0.033 [-0.018, +0.083]  | 97 / 92   |
+| LegalBench-RAG mini | recall@5 | held-out    | 371 |                   0.4062 |     0.4512 | +0.045 [-0.005, +0.095]  | 93 / 83   |
+| LegalBench-RAG mini | recall@5 | all         | 776 |                   0.3860 |     0.4248 | +0.039 [+0.004, +0.074]  | 190 / 175 |
+
+- The three conversation sets improved on questions never used in development. On `funes-memory` the gain is less than half of the development gain, so the development score was too optimistic there.
+- The held-out interval of LegalBench-RAG reaches below zero, so by the rule set before the run the gain on documents is not established.
+- With fixed chunks the old engine scored 0.508, 0.580 and 0.694 on all questions of the three conversation sets.
+- A recall sent about 19,000 tokens to the reranker on `swe-chat-pt` and 37,000 on LegalBench-RAG, as the engine estimates them. At 283 neurons per million tokens that is 5 and 11 neurons, so the 10,000 free neurons of a day hold about 1,900 and 940 such recalls. The default search budget of 10,000,000 tokens stops earlier, at about 530 and 270.
+- LongMemEval S, LoCoMo and the question answering suites did not run again. The development runs of LoCoMo and LongMemEval are level with the old engine (`benchmarks/TUNING.md`, round 5).
+
 ## Frozen v2 held-out and full results
 
 Freeze commit `3cbc2a3`, core SHA-256 `ec9554734fd6`, `--rerank on`, local `multilingual-e5-base` (768d) + `BAAI/bge-reranker-base` (`scale: "logit"`), `dedupe="none"`, `fill=true`, unlimited search budget. Zero leaks and zero degraded queries across every suite.
@@ -158,12 +181,12 @@ All 18 completed runs below used Spiegel v2 (`ed0d14a` / freeze `3cbc2a3`, core 
 | BEAM 10M                  | QA         |   42.2% |     64.1% |       70.5% |  40.9% | 48.6% |
 | DolphinBench              | acc        |       - |     69.5% |       83.0% |  68.5% | 70.7% |
 | PrecisionMemBench         | exact / 77 |   76.6% |     85.7% |       27.3% |      - | 11.7% |
-| recall-eval: funes-memory | found@8    |   53.3% |     80.0% |           - |      - |     - |
-| recall-eval: swe-chat-zh  | found@8    |   73.0% |     89.0% |           - |      - |     - |
-| recall-eval: swe-chat-pt  | found@8    |   77.8% |     97.2% |           - |      - |     - |
+| recall-eval: funes-memory | found@8    |   77.1% |     80.0% |           - |      - |     - |
+| recall-eval: swe-chat-zh  | found@8    |   90.0% |     89.0% |           - |      - |     - |
+| recall-eval: swe-chat-pt  | found@8    |   86.1% |     97.2% |           - |      - |     - |
 | ATM-Bench (retrieval)     | R@10       |   73.0% |     93.1% |           - |      - |     - |
 | ATM-Bench (QA)            | QA         |   70.8% |         - |       76.8% |      - | 43.5% |
-| LegalBench-RAG mini       | R@5        |   32.5% |     95.0% |           - |      - |     - |
+| LegalBench-RAG mini       | R@5        |   42.5% |     87.2% |           - |      - |     - |
 | ViDoRe V3 (PDF)           | NDCG@10    |   32.8% |     68.0% |           - |      - |     - |
 | ViDoRe V3 (text)          | NDCG@10    |   31.2% |     66.2% |           - |      - |     - |
 | SupportBench              | QA         |   81.6% |     85.1% |           - |      - |     - |
@@ -174,10 +197,10 @@ All 18 completed runs below used Spiegel v2 (`ed0d14a` / freeze `3cbc2a3`, core 
   - `SupportBench` (93/114, trap rate 6.1%, conflict 100.0%) used `gemini-3.1-pro-preview` (answer) and `gemini-3.1-flash-lite` (judge) with `pypdfium2` text extraction for the two manuals.
   - Retrieval-only `R@10` (`memories + context`) on `LongMemEval S` is `97.7%` all (`97.6%` held-out) and on `LoCoMo` is `92.7%` all (`91.8%` held-out).
   - `PrecisionMemBench` (all 77 queries used in dev tuning): `76.6%` (`59/77`, `ee 0.12`) text-only, `71.4%` (`55/77`, `ee 0.00`) `structured` zero-LLM, `100.0%` (`77/77`, `ee 0.04`) `structured_fields`.
-  - `recall-eval` reports frozen v2 full-bank `--frame` scores (`53.3%`, `73.0%`, `77.8%`; default without `--frame`: `52.5%`, `71.0%`, `77.8%`; AMB default chunker without `--frame`: `53.8%`, `63.0%`, `80.6%`).
+  - `recall-eval` and `LegalBench-RAG` report round 5 (all questions). Frozen v2 had `32.5%` on LegalBench-RAG and these full-bank `--frame` scores on recall-eval (`53.3%`, `73.0%`, `77.8%`; default without `--frame`: `52.5%`, `71.0%`, `77.8%`; AMB default chunker without `--frame`: `53.8%`, `63.0%`, `80.6%`).
   - `ATM-Bench` uses the benchmark's processed text records and emails (no raw image/video encoder); `ViDoRe V3 (PDF)` uses `pypdfium2` text-layer extraction (no VLM page rendering, 8-split mean over 14,514 queries; `ViDoRe V3 (text)` is 8-split mean over OCR markdown).
   - `DolphinBench` (requires Hermes and `CLAUDE_CODE_OAUTH_TOKEN`) and full `SDE-Bench` (61 tasks; partial OpenCode `gemini-3-flash-preview` run completed 6/6 solved and 4/6 first-try before hitting the Gemini project monthly spend cap) are not included in the table.
-- **Hindsight**: AMB runs (`https://benchmarks.hindsight.ai`, Gemini 3.1 Pro on QA suites). PrecisionMemBench 0.10.0 `85.7%` uses an extraction LLM and `tag_groups`; the PMB paper baseline without `tag_groups` is `11.7%`. DolphinBench `69.5%` is the shared 600-test comparison table (AMB Hermes plugin run is `71.3%`). LegalBench-RAG `95.0%` is with filenames (`87.2%` without). SDE-Bench is `80.3%` Claude Code (`62.8%` Codex, `93.4%` OpenCode).
+- **Hindsight**: AMB runs (`https://benchmarks.hindsight.ai`, Gemini 3.1 Pro on QA suites). PrecisionMemBench 0.10.0 `85.7%` uses an extraction LLM and `tag_groups`; the PMB paper baseline without `tag_groups` is `11.7%`. DolphinBench `69.5%` is the shared 600-test comparison table (AMB Hermes plugin run is `71.3%`). LegalBench-RAG `87.2%` is without file names, as Spiegel ran it (`95.0%` with them), and reranks with a dedicated model that judges each passage. SDE-Bench is `80.3%` Claude Code (`62.8%` Codex, `93.4%` OpenCode).
 - **Supermemory**: `https://supermemory.ai/research` (Claude Sonnet 5.5 on LoCoMo and BEAM; BEAM uses an audited rubric). PrecisionMemBench `27.3%` is from `arXiv:2605.11325v4` (Tables 1 and 3).
 - **Honcho**: `https://honcho.dev/evals/` (Claude Haiku 4.5 + `gemini-2.5-flash-lite`; LongMemEval S is `92.6%` with Gemini 3 Pro). DolphinBench `68.5%` is from the published 600-test comparison.
 - **Mem0**: `https://mem0.ai/research` and `https://github.com/mem0ai/mem0` (April 2026 managed platform with proprietary optimizations not in the OSS SDK; earlier paper LoCoMo `66.9%` / `68.4%` graph, LongMemEval `67.6%`). PrecisionMemBench `11.7%` is from `arXiv:2605.11325v4` (Tables 1 and 3). ATM-Bench `43.5%` is from ATM-Bench paper Table 3.

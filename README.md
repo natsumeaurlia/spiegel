@@ -4,11 +4,12 @@
 
 Spiegel is a memory engine for AI agents and people that runs entirely on Cloudflare: D1 for storage and full-text search, Workers AI for embeddings, reranking and generation, optional Vectorize, R2 and Agent Memory copies, and an MCP server for agent clients.
 
-It aims to return the memories that matter and nothing else. Recall combines identifier, body, tag, temporal, dense and graph evidence through a scale-invariant chance gate, verifies weak matches with a cross-encoder when reranking is enabled, and returns an empty result when nothing is supported. On the PrecisionMemBench scale ladder (35 to 25,008 documents, `--rerank on`), empty-gold error stays between 0.04 and 0.12 (0.00 in structured mode); remaining retrieval gaps are `multi-hop` recall, raw-text structured extraction and large-bank session recall (`docs/benchmarks.md`).
+It aims to return the memories that matter and nothing else. Recall combines identifier, body, tag, temporal, dense and graph evidence through a scale-invariant chance gate, verifies weak matches with a cross-encoder when reranking is enabled, and returns an empty result when nothing is supported. On the PrecisionMemBench scale ladder (35 to 25,008 documents, `--rerank on`), empty-gold error stays between 0.04 and 0.12 (0.00 in structured mode); remaining retrieval gaps are passages inside long documents, `multi-hop` recall and raw-text structured extraction (`docs/benchmarks.md`).
 
 ## Features
 
 - Hybrid recall with rank fusion, personalized PageRank over entities and a scale-invariant evidence gate (`fill` context tier and `frame` neighbor framing opt-in).
+- Conversations recalled by exchange: a hit comes with the request it served and the reply that closed it (`frame: "exchange"`, the default over MCP), and `also` searches the same question in another language or in other terms.
 - Memory kinds for rules, denials, decisions, exceptions, facts, preferences, observations and handoffs, with revisions, validity intervals and supersession.
 - Briefings for the start of an agent session, separating person-approved rules from learned automatic rules (`sp_commits` / `undo`) with a stable prefix for prompt caching.
 - Nightly consolidation that updates grounded profile/timeline cards immediately in `auto` scopes (or proposes links, summaries and cards in opt-in `approve` scopes).
@@ -31,18 +32,20 @@ It aims to return the memories that matter and nothing else. Recall combines ide
 | BEAM 10M                  | QA         |   42.2% |     64.1% |       70.5% |  40.9% | 48.6% |
 | DolphinBench              | acc        |       - |     69.5% |       83.0% |  68.5% | 70.7% |
 | PrecisionMemBench         | exact / 77 |   76.6% |     85.7% |       27.3% |      - | 11.7% |
-| recall-eval: funes-memory | found@8    |   53.3% |     80.0% |           - |      - |     - |
-| recall-eval: swe-chat-zh  | found@8    |   73.0% |     89.0% |           - |      - |     - |
-| recall-eval: swe-chat-pt  | found@8    |   77.8% |     97.2% |           - |      - |     - |
+| recall-eval: funes-memory | found@8    |   77.1% |     80.0% |           - |      - |     - |
+| recall-eval: swe-chat-zh  | found@8    |   90.0% |     89.0% |           - |      - |     - |
+| recall-eval: swe-chat-pt  | found@8    |   86.1% |     97.2% |           - |      - |     - |
 | ATM-Bench (retrieval)     | R@10       |   73.0% |     93.1% |           - |      - |     - |
 | ATM-Bench (QA)            | QA         |   70.8% |         - |       76.8% |      - | 43.5% |
-| LegalBench-RAG mini       | R@5        |   32.5% |     95.0% |           - |      - |     - |
+| LegalBench-RAG mini       | R@5        |   42.5% |     87.2% |           - |      - |     - |
 | ViDoRe V3 (PDF)           | NDCG@10    |   32.8% |     68.0% |           - |      - |     - |
 | ViDoRe V3 (text)          | NDCG@10    |   31.2% |     66.2% |           - |      - |     - |
 | SupportBench              | QA         |   81.6% |     85.1% |           - |      - |     - |
 | SDE-Bench (Claude)        | 1st-try    |       - |     80.3% |           - |      - |     - |
 
-Spiegel values are frozen v2 (`ed0d14a` / freeze `3cbc2a3`, core hash `ec9554734fd6`, zero write-time LLM, local `multilingual-e5-base` and `bge-reranker-base`, `--rerank on`, ~5.2k to 7.3k average context tokens on QA suites, zero empty contexts). QA suites (`LongMemEval S` 435/500, `LoCoMo` 1,393/1,540, `PersonaMem 32K` 456/589 MCQ without judge, `LifeBench EN` 1,401/2,003, `BEAM 100K` 0.5974 / `500K` 0.5538 / `1M` 0.5362 / `10M` 0.4216, and `ATM-Bench QA` 717/1,013) used `gemini-3.8-flash` (answer) and `gemini-3.1-flash-lite` (judge). `SupportBench` (93/114, trap rate 6.1%, conflict 100.0%) used `gemini-3.1-pro-preview` (answer) and `gemini-3.1-flash-lite` (judge) with `pypdfium2` text extraction. Retrieval-only `R@10` (`memories + context`) is `97.7%` all (`97.6%` held-out) on `LongMemEval S` and `92.7%` all (`91.8%` held-out) on `LoCoMo`. `PrecisionMemBench` has no held-out split (`59/77` = `76.6%` text, `ee 0.12`; `55/77` = `71.4%` `structured` zero-LLM, `ee 0.00`; `77/77` = `100.0%` `structured_fields`, `ee 0.04`). `recall-eval` reports frozen v2 full-bank `--frame` scores (default without `--frame`: `52.5%`, `71.0%`, `77.8%`; AMB default chunker without `--frame`: `53.8%`, `63.0%`, `80.6%`). `ATM-Bench` uses the benchmark's processed text records and emails; `ViDoRe V3 (PDF)` uses `pypdfium2` text-layer extraction (8-split mean over 14,514 queries; `ViDoRe V3 (text)` is OCR markdown). `DolphinBench` (requires Hermes and `CLAUDE_CODE_OAUTH_TOKEN`) and full `SDE-Bench` (61 tasks; partial OpenCode `gemini-3-flash-preview` run completed 6/6 solved and 4/6 first-try before hitting the Gemini project monthly spend cap) are not included in the table. Other columns are published AMB / vendor figures from different models and setups. See `docs/benchmarks.md` and `benchmarks/FREEZE.md` for full splits, methodology and sources.
+The recall-eval and LegalBench-RAG values of Spiegel are round 5 (core hash `4b6f86f2c065`): all official questions, run once after the freeze, conversations stored through the session API. On the questions never used in development the scores are 73.2% (168), 90.0% (70), 86.1% (36) and 45.1% (371). LegalBench-RAG is without file names for both systems; Hindsight reaches 95.0% with them.
+
+The other Spiegel values are frozen v2 (`ed0d14a` / freeze `3cbc2a3`, core hash `ec9554734fd6`, zero write-time LLM, local `multilingual-e5-base` and `bge-reranker-base`, `--rerank on`, ~5.2k to 7.3k average context tokens on QA suites, zero empty contexts). QA suites (`LongMemEval S` 435/500, `LoCoMo` 1,393/1,540, `PersonaMem 32K` 456/589 MCQ without judge, `LifeBench EN` 1,401/2,003, `BEAM 100K` 0.5974 / `500K` 0.5538 / `1M` 0.5362 / `10M` 0.4216, and `ATM-Bench QA` 717/1,013) used `gemini-3.8-flash` (answer) and `gemini-3.1-flash-lite` (judge). `SupportBench` (93/114, trap rate 6.1%, conflict 100.0%) used `gemini-3.1-pro-preview` (answer) and `gemini-3.1-flash-lite` (judge) with `pypdfium2` text extraction. Retrieval-only `R@10` (`memories + context`) is `97.7%` all (`97.6%` held-out) on `LongMemEval S` and `92.7%` all (`91.8%` held-out) on `LoCoMo`. `PrecisionMemBench` has no held-out split (`59/77` = `76.6%` text, `ee 0.12`; `55/77` = `71.4%` `structured` zero-LLM, `ee 0.00`; `77/77` = `100.0%` `structured_fields`, `ee 0.04`). `recall-eval` reports frozen v2 full-bank `--frame` scores (default without `--frame`: `52.5%`, `71.0%`, `77.8%`; AMB default chunker without `--frame`: `53.8%`, `63.0%`, `80.6%`). `ATM-Bench` uses the benchmark's processed text records and emails; `ViDoRe V3 (PDF)` uses `pypdfium2` text-layer extraction (8-split mean over 14,514 queries; `ViDoRe V3 (text)` is OCR markdown). `DolphinBench` (requires Hermes and `CLAUDE_CODE_OAUTH_TOKEN`) and full `SDE-Bench` (61 tasks; partial OpenCode `gemini-3-flash-preview` run completed 6/6 solved and 4/6 first-try before hitting the Gemini project monthly spend cap) are not included in the table. Other columns are published AMB / vendor figures from different models and setups. See `docs/benchmarks.md` and `benchmarks/FREEZE.md` for full splits, methodology and sources.
 
 ## Quick start
 
@@ -66,7 +69,7 @@ SETUP_TOKEN=$(openssl rand -hex 32) bun run dev
 - `docs/deployment.md`: deploy, first login, tokens, local development
 - `docs/security.md`: credentials, visibility, privacy redaction, known limits
 - `docs/tasklog-integration.md`: Tasklog plugin modes and host interface
-- `docs/benchmarks.md`: frozen v2 held-out and development results, methodology and comparison
+- `docs/benchmarks.md`: held-out and development results, methodology and comparison
 - `benchmarks/FREEZE.md`: pre-held-out freeze manifest and SHA-256 hashes
 - `docs/sql-limits.md`: generated report of every D1 statement against the platform limits
 - `benchmarks/TUNING.md`: tuning history with accepted and rejected changes
