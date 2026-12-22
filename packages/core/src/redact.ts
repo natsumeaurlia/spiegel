@@ -140,6 +140,52 @@ function folderName(
   );
 }
 const secretLabel: Rule[2] = (_m, label: string) => `${label}${SECRET}`;
+const BASIC_B64 =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4})$/;
+const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
+const hasControl = (s: string) => {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return true;
+  }
+  return false;
+};
+function basicAuth(match: string, label: string, token: string): string {
+  if (BASIC_B64.test(token)) {
+    try {
+      const bin = atob(token);
+      if (btoa(bin) === token) {
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const text = UTF8_FATAL.decode(bytes);
+        if (text.length >= 2 && text.includes(":")) {
+          if (
+            /^[\x20-\x7e]+$/.test(text) &&
+            (token.length >= 8 ||
+              token.includes("=") ||
+              /(?:[0-9+/]|.[A-Z])/.test(token))
+          )
+            return `${label}${SECRET}`;
+          if (
+            token.length >= 8 &&
+            !hasControl(text) &&
+            /[A-Z0-9+/=]/.test(token)
+          )
+            return `${label}${SECRET}`;
+        }
+      }
+    } catch {
+      /* Non-UTF8 payload falls through to opaque-token heuristic. */
+    }
+  }
+  if (
+    token.length >= 8 &&
+    (!token.includes("=") || token.length % 4 === 0) &&
+    /(?:[0-9+/=]|.[A-Z])/.test(token)
+  )
+    return `${label}${SECRET}`;
+  return match;
+}
 const RULES: readonly Rule[] = [
   [
     "secret",
@@ -158,8 +204,8 @@ const RULES: readonly Rule[] = [
   ],
   [
     "secret",
-    /\b([Bb][Aa][Ss][Ii][Cc][ \t]+)(?=[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=-]))(?=[^\s]*(?:[0-9+/=]|.[A-Z]))[A-Za-z0-9+/]{8,}={0,2}/g,
-    secretLabel,
+    /\b([Bb][Aa][Ss][Ii][Cc][ \t]+)([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=-])/g,
+    basicAuth,
   ],
   [
     "secret",

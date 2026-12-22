@@ -699,6 +699,8 @@ export interface PrincipalSummary {
 }
 export interface PrincipalListRequest {
   cursor?: string;
+  /** Raw principal ref to seek after without base64 decoding. Mutually exclusive with `cursor`. */
+  after?: string;
   limit?: number;
 }
 export interface PrincipalListResult {

@@ -714,9 +714,11 @@ app.get("/api/principals", async (c) => {
   admin(c);
   const { api, p } = c.var;
   const cursor = c.req.query("cursor");
+  const after = c.req.query("after");
   const lim = number(c.req.query("limit"));
   const res = await api.admin.principals(p, {
     ...(cursor !== undefined ? { cursor } : {}),
+    ...(after !== undefined ? { after } : {}),
     ...(lim !== undefined ? { limit: lim } : {}),
   });
   return c.json(res, 200, {

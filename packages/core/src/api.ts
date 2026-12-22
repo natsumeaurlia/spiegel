@@ -773,8 +773,14 @@ function admin(d: SpiegelDeps): AdminApi {
     },
     async principals(p, req = {}) {
       requireOwnerAdmin(p);
-      const cursor =
-        req.cursor !== undefined ? decodePrincipalCursor(req.cursor) : "";
+      check(!(req.cursor !== undefined && req.after !== undefined));
+      let cursor = "";
+      if (req.after !== undefined) {
+        check(validPrincipalRef(req.after, true));
+        cursor = req.after;
+      } else if (req.cursor !== undefined) {
+        cursor = decodePrincipalCursor(req.cursor);
+      }
       const pageLimit = bounded(req.limit, 200, 500);
       const refRows = await read<{ ref: string }>(
         db,

@@ -1622,61 +1622,94 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       const tRawInitial = tailFrom >= 0 ? s.slice(tailFrom) : "";
       let tLines = tRawInitial ? tRawInitial.split("\n") : [];
       const pemMarkRe = /-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----/g;
+      const secretTriggerRe =
+        /(?:[:=]|(?:\b(?:Bearer|Basic))|(?:パスワード|パスコード|暗証番号|合言葉)\s*(?:は|が))$/i;
+      const stepPem = (line: string, inPem: boolean) => {
+        for (const m of fold(line).matchAll(pemMarkRe))
+          inPem = m[0].startsWith("-----BEGIN");
+        return inPem;
+      };
       const dropUntilPemClosed = (startIdx: number, initialInPem: boolean) => {
         let inPem = initialInPem;
         for (let i = startIdx; i < tLines.length; i++) {
-          for (const m of fold(tLines[i]).matchAll(pemMarkRe))
-            inPem = m[0].startsWith("-----BEGIN");
+          inPem = stepPem(tLines[i], inPem);
           if (!inPem) {
+            const lastFold = fold(tLines[i]).trim();
             tLines = tLines.slice(i + 1);
-            return;
+            return lastFold;
           }
         }
         tLines = [];
+        return "";
       };
+      let pendingTrigger = false;
       if (tLines.length && tailFrom > 0) {
-        const beforeFold = fold(s.slice(0, tailFrom));
-        const lastMatchIndex = (re: RegExp) => {
-          let last = -1;
-          for (const m of beforeFold.matchAll(re)) last = m.index ?? last;
-          return last;
-        };
-        const lastBegin = lastMatchIndex(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g);
-        const lastEnd = lastMatchIndex(/-----END [A-Z ]*PRIVATE KEY-----/g);
-        if (lastBegin > lastEnd) dropUntilPemClosed(0, true);
-      }
-      if (tLines.length && tailFrom > 0) {
-        // Walk backwards across blank/whitespace/invisible lines so `password:\n\nvalue` split across the cut cannot leak.
-        let lineEnd = tailFrom;
-        let prevFold = "";
-        while (lineEnd > 0) {
-          const prevNl = s.lastIndexOf("\n", lineEnd - 1);
-          const folded = fold(s.slice(prevNl + 1, lineEnd)).trim();
-          if (folded.length > 0) {
-            prevFold = folded.slice(-256);
-            break;
+        let inPem = false;
+        for (const m of fold(s.slice(0, tailFrom)).matchAll(pemMarkRe))
+          inPem = m[0].startsWith("-----BEGIN");
+        if (inPem) {
+          const closedFold = dropUntilPemClosed(0, true);
+          pendingTrigger =
+            closedFold.length > 0 &&
+            secretTriggerRe.test(closedFold.slice(-256));
+        } else {
+          // Walk backwards across blank/whitespace/invisible lines so `password:\n\nvalue` split across the cut cannot leak.
+          let lineEnd = tailFrom;
+          let prevFold = "";
+          while (lineEnd > 0) {
+            const prevNl = s.lastIndexOf("\n", lineEnd - 1);
+            const folded = fold(s.slice(prevNl + 1, lineEnd)).trim();
+            if (folded.length > 0) {
+              prevFold = folded.slice(-256);
+              break;
+            }
+            lineEnd = prevNl;
           }
-          lineEnd = prevNl;
+          pendingTrigger = secretTriggerRe.test(prevFold);
         }
-        if (
-          /(?:[:=]|(?:\b(?:Bearer|Basic))|(?:パスワード|パスコード|暗証番号|合言葉)\s*(?:は|が))$/i.test(
-            prevFold,
-          )
-        ) {
+      }
+      while (tLines.length) {
+        if (pendingTrigger) {
+          pendingTrigger = false;
           let k = 0;
           while (k < tLines.length && fold(tLines[k]).trim() === "") k++;
-          tLines = k < tLines.length ? tLines.slice(k + 1) : [];
+          if (k >= tLines.length) {
+            tLines = [];
+            break;
+          }
+          const line = tLines[k];
+          const lineFold = fold(line).trim();
+          const openedPem = stepPem(line, false);
+          tLines = tLines.slice(k + 1);
+          if (openedPem) {
+            const closedFold = dropUntilPemClosed(0, true);
+            pendingTrigger =
+              closedFold.length > 0 &&
+              secretTriggerRe.test(closedFold.slice(-256));
+          } else {
+            pendingTrigger = secretTriggerRe.test(lineFold.slice(-256));
+          }
+          continue;
         }
-      }
-      if (tLines.length) {
-        const endIdx = tLines.findIndex((line) =>
-          /-----END [A-Z ]*PRIVATE KEY-----/.test(fold(line)),
-        );
-        const beginIdx = tLines.findIndex((line) =>
-          /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(fold(line)),
-        );
-        if (endIdx >= 0 && (beginIdx < 0 || beginIdx > endIdx))
-          dropUntilPemClosed(endIdx, false);
+        let firstKind: "begin" | "end" | null = null;
+        let firstLine = -1;
+        for (let i = 0; i < tLines.length; i++) {
+          pemMarkRe.lastIndex = 0;
+          const m = pemMarkRe.exec(fold(tLines[i]));
+          if (m) {
+            firstKind = m[0].startsWith("-----BEGIN") ? "begin" : "end";
+            firstLine = i;
+            break;
+          }
+        }
+        if (firstKind === "end") {
+          const closedFold = dropUntilPemClosed(firstLine, false);
+          pendingTrigger =
+            closedFold.length > 0 &&
+            secretTriggerRe.test(closedFold.slice(-256));
+          continue;
+        }
+        break;
       }
       const tRaw = tLines.join("\n");
       const h = hRaw ? scrubbed(hRaw) : { text: "", state: "clean" as const };

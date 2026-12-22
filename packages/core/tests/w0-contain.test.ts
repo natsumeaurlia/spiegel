@@ -2389,6 +2389,10 @@ test("R3-3: bare Bearer (16+ lowercase) and case-insensitive Basic redact withou
     "basic dXNlcjpwYXNz",
     "BASIC dXNlcjpwYXNz",
     "Basic dXNlcjpwYXNz",
+    "Basic dTpwYQ==",
+    "basic am9lOng=",
+    "BASIC YWJjOmQ=",
+    "Basic YTpi",
   ]) {
     const r = redactText(secret);
     expect(r.state).toBe("redacted");
@@ -2399,6 +2403,9 @@ test("R3-3: bare Bearer (16+ lowercase) and case-insensitive Basic redact withou
     "Basic config" + "uration",
     "Basic infor" + "mation",
     "basic authen" + "tication",
+    "Basic HTML",
+    "Basic JSON",
+    "Basic OAuth",
   ]) {
     const r = redactText(prose);
     expect(r.state).toBe("clean");
@@ -2432,7 +2439,7 @@ test("R3-3: bare Bearer (16+ lowercase) and case-insensitive Basic redact withou
     agentMemory: {
       async put() {},
       async delete() {},
-      async recall(q: string) {
+      async search(q: string) {
         recalled.push(q);
         return [];
       },
@@ -2446,11 +2453,18 @@ test("R3-3: bare Bearer (16+ lowercase) and case-insensitive Basic redact withou
     "Bearer purplerosecanary",
     "basic dXNlcjpwYXNz",
     "BASIC dXNlcjpwYXNz",
+    "Basic dTpwYQ==",
+    "basic am9lOng=",
+    "BASIC YWJjOmQ=",
   ]) {
+    const prevEmbed = embedded.length;
+    const prevRecall = recalled.length;
     await api.recall(owner, {
       query: "amber orchid " + token,
       scope: ["space"],
     });
+    expect(embedded.length).toBe(prevEmbed + 1);
+    expect(recalled.length).toBe(prevRecall + 1);
     const rawVal = token.split(" ")[1];
     expect(embedded.join("\n")).not.toContain(rawVal);
     expect(recalled.join("\n")).not.toContain(rawVal);
@@ -2525,4 +2539,96 @@ test("R3-5: supplementary-plane additions overflowing brief append advance epoch
       added.id,
     );
   }
+});
+
+test("R4-1 and R4-2: scrubLong handles PEM opened by trigger drop, chained triggers, and same-line END/BEGIN", async () => {
+  const f = await boot(false);
+  const pre = "ordinary note\n".repeat(1800);
+  const begin = "-----BEGIN PRIVATE KEY-----";
+  const end = "-----END PRIVATE KEY-----";
+  const val = "orchidcanary\n";
+  const tail = (x: string) => x.padEnd(18_000, "X");
+  const cases = [
+    ["a1", pre + "Signing key:\n" + tail(begin + "\n" + val + "Cookie: sid=")],
+    [
+      "a2",
+      pre +
+        "Signing key:\n" +
+        tail("\u3000\n" + begin + "\n" + val + "Cookie: sid="),
+    ],
+    [
+      "a3",
+      pre + "Signing key:\n" + begin + "\n" + val + "opaque\n".repeat(2300),
+    ],
+    ["a4", pre + "note:\n" + tail("password:\n" + val + "safe")],
+    ["b1", pre + tail(val + end + " " + begin + "\ntrailing")],
+    [
+      "b2",
+      pre + tail(val + end + " " + begin + "\nsecret2\n" + end + "\nsafe"),
+    ],
+  ] as const;
+  for (const [label, payload] of cases) {
+    for (const route of ["content", "args", "output"] as const) {
+      const sid = `r412-${label}-${route}`;
+      const msg: any = { id: "m1", role: "user" };
+      if (route === "content") msg.content = payload;
+      else if (route === "args")
+        msg.toolCalls = [{ name: "read", arguments: payload }];
+      else {
+        msg.role = "tool";
+        msg.toolOutput = payload;
+      }
+      const res = await f.api.sessions.append(owner, {
+        scope: "space",
+        sessionId: sid,
+        messages: [msg],
+      });
+      expect(res.truncated).toBe(true);
+      for (const probe of ["orchidcanary", "secret2"]) {
+        const hits = await f.api.sessions.search(owner, {
+          query: probe,
+          sessionId: sid,
+        });
+        expect(hits.hits.length).toBe(0);
+        const got = await f.api.sessions.get(owner, sid);
+        expect(got).not.toBeNull();
+        expect(JSON.stringify(got!.turns)).not.toContain(probe);
+      }
+    }
+  }
+});
+
+test("R4-4: core admin.principals after seeks raw b64:-prefixed refs without decoding", async () => {
+  const f = await boot(false);
+  const refs = ["b64:!!!", "b64:YWJj", "b64:bot", "bot name"];
+  for (const ref of refs)
+    await f.api.admin.importMemory(
+      owner,
+      { scope: "space", kind: "observation", body: "Ref check " + ref },
+      { authority: "observed", proposedBy: ref },
+    );
+  expect(
+    (
+      await f.api.admin.principals(owner, { after: "b64:!!!", limit: 1 })
+    ).items.map((x) => x.ref),
+  ).toEqual(["b64:YWJj"]);
+  expect(
+    (
+      await f.api.admin.principals(owner, { after: "b64:YWJj", limit: 1 })
+    ).items.map((x) => x.ref),
+  ).toEqual(["b64:bot"]);
+  expect(
+    (
+      await f.api.admin.principals(owner, { after: "b64:bot", limit: 1 })
+    ).items.map((x) => x.ref),
+  ).toEqual(["bot name"]);
+  await expect(
+    f.api.admin.principals(owner, { cursor: "z", after: "z" }),
+  ).rejects.toThrow("INVALID_INPUT");
+  await expect(
+    f.api.admin.principals(owner, { cursor: "b64:bot" }),
+  ).rejects.toThrow("INVALID_INPUT");
+  await expect(
+    f.api.admin.principals(owner, { cursor: "b64:!!!" }),
+  ).rejects.toThrow("INVALID_INPUT");
 });

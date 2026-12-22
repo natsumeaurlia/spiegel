@@ -476,3 +476,62 @@ test("R3-4: GET /api/principals paginates Japanese refs via X-Next-Cursor header
     400,
   );
 });
+
+test("R4-4: GET /api/principals after seeks raw b64:-prefixed refs and rejects cursor+after", async () => {
+  const a = makeInstance();
+  const ownerA = (
+    (await (
+      await a.req("/api/setup", undefined, "POST", {
+        setup_token: "s".repeat(32),
+      })
+    ).json()) as any
+  ).token as string;
+  const refs = ["b64:!!!", "b64:YWJj", "b64:bot", "bot name"];
+  const imp = await a.req(
+    "/api/import",
+    ownerA,
+    "POST",
+    refs.map((ref) => ({
+      scope: "space",
+      kind: "observation",
+      body: "Imported note for " + ref,
+      authority: "observed",
+      proposedBy: ref,
+    })),
+  );
+  expect(imp.status).toBe(200);
+
+  const p1 = (await (
+    await a.req("/api/principals?after=b64%3AYWJj&limit=1", ownerA)
+  ).json()) as any;
+  expect(p1.items.map((x: any) => x.ref)).toEqual(["b64:bot"]);
+  const p0 = (await (
+    await a.req("/api/principals?after=b64%3A!!!&limit=1", ownerA)
+  ).json()) as any;
+  expect(p0.items.map((x: any) => x.ref)).toEqual(["b64:YWJj"]);
+  expect((await a.req("/api/principals?cursor=b64%3A!!!", ownerA)).status).toBe(
+    400,
+  );
+  expect((await a.req("/api/principals?cursor=b64%3Abot", ownerA)).status).toBe(
+    400,
+  );
+  expect((await a.req("/api/principals?cursor=z&after=z", ownerA)).status).toBe(
+    400,
+  );
+
+  const walked: string[] = [];
+  let res = await a.req("/api/principals?after=b64%3A!!!&limit=1", ownerA);
+  while (true) {
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as any;
+    walked.push(...body.items.map((x: any) => x.ref));
+    if (!body.truncated) break;
+    const hdr = res.headers.get("X-Next-Cursor");
+    expect(hdr).toBe(body.next_cursor);
+    res = await a.req(
+      "/api/principals?limit=1&cursor=" + encodeURIComponent(hdr!),
+      ownerA,
+    );
+  }
+  expect(walked).toEqual(["b64:YWJj", "b64:bot", "bot name", "owner"]);
+});
