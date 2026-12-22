@@ -1,5 +1,6 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 import { parseArgs } from "node:util";
+import { text } from "node:stream/consumers";
 import { stat, readFile, open } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -305,7 +306,7 @@ export async function main(args: string[]) {
       const body =
         rest[0] && rest[0] !== "-"
           ? await readFile(rest[0], "utf8")
-          : await Bun.stdin.text();
+          : await text(process.stdin);
       return show(
         await retain(
           {
@@ -469,7 +470,7 @@ export async function main(args: string[]) {
 }
 if (import.meta.main)
   try {
-    await main(Bun.argv.slice(2));
+    await main(process.argv.slice(2));
   } catch (e) {
     console.error(
       e instanceof Error ? e.message : "Unable to complete command",

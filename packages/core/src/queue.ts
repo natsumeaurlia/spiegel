@@ -12,11 +12,13 @@ import { sql, stmt, raw, read, write, day, bounded, check } from "./driver";
 import { columns, type Row, safeTerms, scrub } from "./policy";
 import { now, indexStatements } from "./store";
 import {
-  settings,
+  settingsStatement,
+  unpack,
   reserve,
   reserveStatements,
   timed,
   defaults,
+  type SettingsRow,
 } from "./settings";
 import { extractLabels } from "./text";
 import { settleAccepting, nightly } from "./dreaming";
@@ -459,8 +461,22 @@ export function jobs(d: SpiegelDeps): JobsApi {
         "queue",
         60000,
         async () => {
-          const s = await settings(qd),
+          const time = now(qd),
+            [found, due] = await qd.db.batch([
+              settingsStatement(),
+              stmt(
+                "night.due",
+                sql`SELECT 1 n FROM sp_consolidation_state WHERE id=1 AND last_night_day IS NOT ${day(time)} AND coalesce(health_json->>'$.nightly',(SELECT min(created_at) FROM sp_scopes WHERE approved_count>=2))<${time - 86400000}`,
+              ),
+            ]),
+            s = unpack(found.rows[0] as SettingsRow, qd),
             rt = { ...defaults.runtime!, ...s.config.runtime },
+            // One nightly scope takes about 22 D1 calls, which a busy Free queue never leaves over.
+            // Once a day has passed without it, every other run skips the queue, so both keep moving.
+            night =
+              !!rt.nightlyInCron &&
+              due.rows.length > 0 &&
+              Math.floor(time / 300000) % 2 === 0,
             configuredD1 = rt.d1Budget ?? (rt.preset === "free" ? 44 : 400),
             maxD1 = Math.max(
               12,
@@ -469,7 +485,6 @@ export function jobs(d: SpiegelDeps): JobsApi {
                 : configuredD1,
             ),
             remaining = () => maxD1 - used,
-            time = now(qd),
             end = time + Math.min(opts.budgetMs ?? 20000, 20000),
             limit = bounded(opts.limit, rt.queueLimit, 100);
           /** Worst-case D1 calls for one sync/ingest item (staging, reserve, commit, cancel, kNN, vector.skip/parent, reindex). */
@@ -523,7 +538,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
             () => sweep(qd, time, rt.sweepLimit),
             () => purge(qd, s, limit),
             () =>
-              remaining() > 8
+              !night && remaining() > 8
                 ? flushDueSessions(qd, {
                     limit: rt.preset === "free" ? 1 : 20,
                     maxChunks: rt.preset === "free" ? 2 : 16,
@@ -540,7 +555,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
             }
           }
           const deletes =
-            remaining() > 4
+            !night && remaining() > 4
               ? await read<Removal>(
                   qd.db,
                   stmt(
@@ -566,7 +581,7 @@ export function jobs(d: SpiegelDeps): JobsApi {
             }
           }
           const pending =
-            remaining() > 8
+            !night && remaining() > 8
               ? await read<Pending>(
                   qd.db,
                   stmt(

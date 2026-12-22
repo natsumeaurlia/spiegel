@@ -11,6 +11,9 @@ export async function deploy(
   dryRun: boolean,
   show: (v: unknown) => void,
 ) {
+  // Only this command builds from a checkout with Bun; the others run on Node.
+  if (typeof Bun === "undefined")
+    throw Error("Run deploy with Bun, from a checkout");
   if (
     !/^[a-z][a-z0-9-]{1,46}$/.test(name) ||
     options.some(

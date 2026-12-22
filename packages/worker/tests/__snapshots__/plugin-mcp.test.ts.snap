@@ -51,7 +51,7 @@ exports[`tool names and fields of /mcp stay as published 1`] = `
     "ids,event",
   ],
   "retain": [
-    "scope,body,title,kind,tags,canonicalName,aliases,source",
+    "scope,body,title,kind,tags,canonicalName,aliases,source,mentionedAt,occurred,valid,idempotencyKey",
     "scope,body",
   ],
   "search_sessions": [

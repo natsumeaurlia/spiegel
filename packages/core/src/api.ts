@@ -158,17 +158,22 @@ export function skills(d: SpiegelDeps): SkillsApi {
       check((await db.batch(ss))[0].changes, "CONFLICT");
       return (await get(p, id, version))!;
     },
-    async report(p, id, version, outcome) {
+    async report(p, id, version, outcome, note = "") {
+      check(typeof note === "string" && note.length <= 2000);
       check(
         ["success", "failure", "partial"].includes(outcome) &&
           (await get(p, id, version))?.version?.version === version,
         "FORBIDDEN",
       );
+      const kept = note
+        ? scrub(d.privacy, await safeTerms(d.privacy), note)
+        : { state: "clean", text: "" };
+      check(kept.state !== "held", "PRIVACY_HOLD");
       await write(
         db,
         stmt(
           "skill.feedback",
-          sql`INSERT INTO sp_skill_feedback(skill_id,version,outcome) VALUES(${id},${version},${outcome})`,
+          sql`INSERT INTO sp_skill_feedback(skill_id,version,outcome,note) VALUES(${id},${version},${outcome},${kept.text})`,
         ),
       );
     },
@@ -206,6 +211,11 @@ export async function brief(
       "visible",
     );
   const settled = sql`coalesce(m.approved_at,0)<=${s.brief_epoch_at}`;
+  // A person stands behind these: neither an agent's own approval nor a sentence a model wrote.
+  // Older versions left human-approved rows as `candidate`, so exclude `observed` rather than requiring `stated`.
+  const reviewed = raw(
+    "(m.authority<>'observed' AND m.origin NOT IN ('ai','digest','dream') AND NOT (m.origin='agent' AND m.approved_by IS m.proposed_by))",
+  );
   const [
     rule,
     denial,
@@ -220,12 +230,12 @@ export async function brief(
     await d.db.batch([
       // The settled lists and the additions are read apart, so an addition never pushes a settled entry out.
       ...STATED.map((k) =>
-        newest(sql`m.kind=${k} AND m.authority<>'observed' AND ${settled}`),
+        newest(sql`m.kind=${k} AND ${reviewed} AND ${settled}`),
       ),
       newest(
-        sql`m.kind IN ('rule','denial','decision','preference') AND m.authority<>'observed' AND m.approved_at>${s.brief_epoch_at}`,
+        sql`m.kind IN ('rule','denial','decision','preference') AND ${reviewed} AND m.approved_at>${s.brief_epoch_at}`,
       ),
-      newest(sql`m.kind='exception' AND m.authority<>'observed'`),
+      newest(sql`m.kind='exception' AND ${reviewed}`),
       newest(raw("m.kind='card'")),
       stmt(
         "brief.open",
@@ -240,8 +250,18 @@ export async function brief(
       ),
     ])
   ).map((x) => (x.rows as Row[]).map(view));
-  let text = boundary + "\n",
-    spare = 0;
+  const hasReviewed =
+    rule.length +
+      denial.length +
+      decision.length +
+      preference.length +
+      added.length >
+    0;
+  let text = hasReviewed
+      ? "A person approved the rules, denials and decisions below. Follow them unless the user says otherwise.\n"
+      : "",
+    spare = 0,
+    omitted = 0;
   /** Fills one list from its own share plus what earlier lists left over, and notes overflow without a count. */
   function append(name: string, m: BriefEntry[], stable = false, mark = "m") {
     const begin = text.length,
@@ -267,17 +287,21 @@ export async function brief(
         chars: text.length - begin,
         ids: picked.map((x) => x.id),
       });
+    return m.length - picked.length;
   }
-  append("rule", rule, true);
-  append("denial", denial, true);
-  append("decision", decision, true);
-  append("preference", preference, true);
-  append("append", added, true);
+  omitted += append("rule", rule, true);
+  omitted += append("denial", denial, true);
+  omitted += append("decision", decision, true);
+  omitted += append("preference", preference, true);
+  omitted += append("append", added, true);
   const cache = {
     stable_chars: text.length,
     stable_hash: await hash(text),
     epoch: s.brief_epoch,
   };
+  if (omitted)
+    text += `(${omitted} more are not shown. Search before you act on something they may cover.)\n`;
+  text += boundary + "\n";
   append("exception", exception);
   append("open", open);
   append(
@@ -317,9 +341,9 @@ export async function brief(
         .filter((x) => x.version?.state === "approved")
         .map((x) => ({ ...x, body: x.version!.description })),
       false,
-      "k",
+      "s",
     );
-  return { text, segments, cache };
+  return { text, segments, cache, omitted };
 }
 export async function graph(
   d: SpiegelDeps,

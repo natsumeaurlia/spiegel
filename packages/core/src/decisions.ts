@@ -188,6 +188,18 @@ export async function decide(
   const terms = await safeTerms(d.privacy);
   const scrubbed = scrub(d.privacy, terms, text);
   check(scrubbed.state !== "held", "PRIVACY_HOLD");
+  // Questions leave with the record, so they get the same check. A redacted option or key could not be matched again.
+  const questions = req.questions.map((q) => {
+    const r = scrub(d.privacy, terms, q.instructions);
+    check(
+      r.state !== "held" &&
+        [q.key, ...(q.type === "choice" ? q.options : [])].every(
+          (x) => scrub(d.privacy, terms, x).state === "clean",
+        ),
+      "PRIVACY_HOLD",
+    );
+    return { ...q, instructions: r.text };
+  });
 
   const model = pickDecider(d);
   const s = await settings(d);
@@ -205,10 +217,12 @@ export async function decide(
       answers: {},
     };
   }
-  const instructions = req.questions
+  const instructions = questions
     .map((q) => `- ${q.key} (${q.type}): ${q.instructions}`)
     .join("\n");
-  const estTokens = Math.ceil((scrubbed.text.length + instructions.length) / 3);
+  const estTokens = Math.ceil(
+    (scrubbed.text.length + JSON.stringify(questions).length) / 3,
+  );
   if (!(await reserve(d.db, s, now(d), false, estTokens))) {
     return {
       model: model.model,

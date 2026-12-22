@@ -38,6 +38,7 @@ import {
   setup,
   initialized,
   verifyToken,
+  addScope,
   issue,
   revoke,
   session as signIn,
@@ -614,7 +615,9 @@ app.post(
 );
 app.post(
   "/api/skills/:id/report",
-  done((api, p, b, c) => api.skills.report(p, c.var.id, b.version, b.outcome)),
+  done((api, p, b, c) =>
+    api.skills.report(p, c.var.id, b.version, b.outcome, b.note),
+  ),
 );
 app.post(
   "/api/usage",
@@ -744,6 +747,14 @@ app.post(
 app.post(
   "/api/revoke",
   owner((api, p, b) => api.admin.revokeWrites(p, b)),
+);
+app.get(
+  "/api/scopes",
+  owner(async (_, p) => ({ scopes: p.scopeKeys })),
+);
+app.post(
+  "/api/scopes",
+  owner((_, p, b, c) => addScope(c.var.db, p, b.scope)),
 );
 app.post(
   "/api/tokens",

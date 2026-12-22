@@ -804,7 +804,10 @@ test("held turns, internal sessions, links, suspended principals and injected te
   });
 
   const before = (await memories()).length;
-  expect(await api.remove(owner, "private.chat")).toEqual({ removed: 1 });
+  expect(await api.remove(owner, "private.chat")).toEqual({
+    removed: 1,
+    memories: 1,
+  });
   expect(await api.get(owner, "private.chat")).toBeNull();
   expect(
     (
@@ -830,6 +833,7 @@ test("a session id shared by two scopes needs a scope to resolve", async () => {
   ).toBe("user:three");
   expect(await api.remove(owner, "same", { scope: ["space"] })).toEqual({
     removed: 1,
+    memories: 0,
   });
   expect((await api.get(owner, "same"))!.session.scope).toBe("user:three");
 });
@@ -1301,7 +1305,10 @@ test("P1 X2: recreating a deleted session with the same ID uses a distinct idemp
     droppedTurns: 1,
     flushedSeq: 1,
   });
-  expect(await api.remove(owner, "reuse")).toEqual({ removed: 1 });
+  expect(await api.remove(owner, "reuse")).toEqual({
+    removed: 1,
+    memories: 1,
+  });
 
   await api.append(owner, {
     scope: "space",

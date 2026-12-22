@@ -150,11 +150,16 @@ export function createTasklogRemote(opts: Options): TasklogRemote {
     });
     check(r.ok, "FORBIDDEN");
     const data = (await r.json()) as {
-      result?: { content: { text: string }[] };
+      result?: { content: { text: string }[]; isError?: boolean };
     };
-    const text = data.result?.content[0]?.text.match(
-      /<memory>([\s\S]*)<\/memory>$/,
-    )?.[1];
+    check(!data.result?.isError, "FORBIDDEN");
+    const raw = data.result?.content[0]?.text ?? "";
+    if (name === "brief") {
+      const idx = raw.lastIndexOf('{"segments":');
+      check(idx >= 0, "FORBIDDEN");
+      return { text: raw.slice(0, idx), ...JSON.parse(raw.slice(idx)) } as T;
+    }
+    const text = raw.match(/<memory>([\s\S]*)<\/memory>$/)?.[1];
     check(text, "FORBIDDEN");
     return JSON.parse(
       text

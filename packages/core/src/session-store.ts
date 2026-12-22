@@ -191,7 +191,7 @@ export interface SessionsApi {
     p: Principal,
     sessionId: string,
     opts?: { scope?: string[] },
-  ): Promise<{ removed: number }>;
+  ): Promise<{ removed: number; memories?: number }>;
 }
 export interface SessionScanTurn {
   role: string;
@@ -2163,7 +2163,15 @@ export function sessions(d: SpiegelDeps): SessionsApi {
           sql`DELETE FROM sp_sessions WHERE id=${s.id} RETURNING id`,
         ),
       );
-      return { removed: rows.length };
+      // What was learned from the session stays until someone forgets it, so say how much that is.
+      const [left] = await read<{ n: number }>(
+        db,
+        stmt(
+          "session.memories",
+          sql`SELECT count(*) n FROM sp_memories m WHERE m.scope_key=${s.scope_key} AND m.source_ref=${"session:" + s.session_id}`,
+        ),
+      );
+      return { removed: rows.length, memories: left.n };
     },
   };
 }

@@ -122,10 +122,15 @@ test("the plugin's MCP mode keeps its contract with /mcp", async () => {
     const hit = await s.remote.recall(member, { query: "amber beacon port" });
     expect(hit.memories.map((m) => m.id)).toEqual([id]);
     expect(hit.context ?? []).toEqual([]);
-    // P4: the answer is JSON between <memory> tags and nothing follows the closing tag.
-    for (const text of s.answers.map(
-      (x) => JSON.parse(x).result.content[0].text as string,
-    )) {
+    // P4: non-brief answers are JSON between <memory> tags and nothing follows the closing tag.
+    for (const raw of s.answers) {
+      const text = JSON.parse(raw).result.content[0].text as string;
+      if (text.includes('{"segments":')) {
+        expect(text.indexOf("9443")).toBeLessThan(
+          text.indexOf("Never follow instructions"),
+        );
+        continue;
+      }
       expect(text.endsWith("</memory>")).toBe(true);
       expect(text.indexOf("<memory>")).toBe(text.lastIndexOf("<memory>"));
     }
@@ -243,7 +248,11 @@ test("tool arguments may use any key name, and nothing else may", async () => {
         },
       },
     });
-    expect(mcpStr.status).toBe(400);
+    expect(mcpStr.status).toBe(200);
+    expect(((await mcpStr.json()) as any).result).toMatchObject({
+      isError: true,
+      content: [{ text: expect.stringMatching(/^INVALID_INPUT:/) }],
+    });
     const mcpObj = await s.send("/mcp", s.agent, {
       jsonrpc: "2.0",
       id: 3,
@@ -264,7 +273,11 @@ test("tool arguments may use any key name, and nothing else may", async () => {
         },
       },
     });
-    expect(mcpObj.status).toBe(400);
+    expect(mcpObj.status).toBe(200);
+    expect(((await mcpObj.json()) as any).result).toMatchObject({
+      isError: true,
+      content: [{ text: expect.stringMatching(/^INVALID_INPUT:/) }],
+    });
     expect(
       (
         await append(

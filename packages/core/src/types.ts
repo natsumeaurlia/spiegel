@@ -550,6 +550,8 @@ export interface BriefResult {
   text: string;
   segments: { name: string; stable: boolean; chars: number; ids: number[] }[];
   cache: { stable_chars: number; stable_hash: string; epoch: number };
+  /** Reviewed rules that did not fit. */
+  omitted: number;
 }
 
 export interface GraphRequest {

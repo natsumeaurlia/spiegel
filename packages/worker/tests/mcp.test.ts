@@ -54,14 +54,19 @@ test("MCP omits null options only at the top level and requires IDs", async () =
     expect(text).not.toMatch(/"(focus|tags|tokens|scope|version)":null/);
     if (name === "retain") expect(text).toContain('"visibilityKey":null');
   }
-  for (const name of ["get_memory", "get_skill"])
-    await expect(call(name, { id: null })).rejects.toThrow("INVALID_INPUT");
-  await expect(call("recall", { query: null })).rejects.toThrow(
-    "INVALID_INPUT",
-  );
-  await expect(
-    call("brief", [] as unknown as Record<string, unknown>),
-  ).rejects.toThrow("INVALID_INPUT");
+  for (const name of ["get_memory", "get_skill"]) {
+    const err = await (await call(name, { id: null })).json();
+    expect(err.result.isError).toBe(true);
+    expect(err.result.content[0].text).toMatch(/^INVALID_INPUT:/);
+  }
+  const badRecall = await (await call("recall", { query: null })).json();
+  expect(badRecall.result.isError).toBe(true);
+  expect(badRecall.result.content[0].text).toMatch(/^INVALID_INPUT:/);
+  const badBrief = await (
+    await call("brief", [] as unknown as Record<string, unknown>)
+  ).json();
+  expect(badBrief.result.isError).toBe(true);
+  expect(badBrief.result.content[0].text).toMatch(/^INVALID_INPUT:/);
 });
 test("MCP schemas omit unconstrained object flags and implementation limits", async () => {
   const { result } = await (
@@ -119,20 +124,22 @@ test("MCP accepts boolean or counted fill, strict integer IDs and omits null opt
     if (fill === null) expect(text).not.toContain('"fill"');
     else expect(text).toContain(`"fill":${JSON.stringify(fill)}`);
   }
-  for (const fill of [0, 51, 1.5, "5"])
-    await expect(call("recall", { query: "q", fill })).rejects.toThrow(
-      "INVALID_INPUT",
-    );
+  for (const fill of [0, 51, 1.5, "5"]) {
+    const err = await (await call("recall", { query: "q", fill })).json();
+    expect(err.result.isError).toBe(true);
+    expect(err.result.content[0].text).toMatch(/^INVALID_INPUT:/);
+  }
   for (const good of [1, "4"]) {
     const res = await call("get_memory", { id: good });
     expect((await res.json()).result.content[0].text).toContain(
       String(Number(good)),
     );
   }
-  for (const bad of [true, [1], " 1 ", "1e0", "01", 0, -1, 1.5, null])
-    await expect(call("get_memory", { id: bad })).rejects.toThrow(
-      "INVALID_INPUT",
-    );
+  for (const bad of [true, [1], " 1 ", "1e0", "01", 0, -1, 1.5, null]) {
+    const err = await (await call("get_memory", { id: bad })).json();
+    expect(err.result.isError).toBe(true);
+    expect(err.result.content[0].text).toMatch(/^INVALID_INPUT:/);
+  }
   const okRetain = await call("retain", {
     scope: "s",
     body: "note",
@@ -141,13 +148,15 @@ test("MCP accepts boolean or counted fill, strict integer IDs and omits null opt
   expect((await okRetain.json()).result.content[0].text).toContain(
     '"version":"r7"',
   );
-  await expect(
-    call("retain", {
+  const badVer = await (
+    await call("retain", {
       scope: "s",
       body: "note",
       source: { ref: "s", version: 1 },
-    }),
-  ).rejects.toThrow("INVALID_INPUT");
+    })
+  ).json();
+  expect(badVer.result.isError).toBe(true);
+  expect(badVer.result.content[0].text).toMatch(/^INVALID_INPUT:/);
 });
 test("MCP accepts frame and frameTokens and omits null options", async () => {
   const res = await call("recall", {
@@ -166,12 +175,16 @@ test("MCP accepts frame and frameTokens and omits null options", async () => {
   const omittedText = (await omitted.json()).result.content[0].text;
   expect(omittedText).not.toContain('"frame"');
   expect(omittedText).not.toContain('"frameTokens"');
-  await expect(
-    call("recall", { query: "q", frameTokens: 4001 }),
-  ).rejects.toThrow("INVALID_INPUT");
-  await expect(call("recall", { query: "q", frameTokens: 0 })).rejects.toThrow(
-    "INVALID_INPUT",
-  );
+  const ftHigh = await (
+    await call("recall", { query: "q", frameTokens: 4001 })
+  ).json();
+  expect(ftHigh.result.isError).toBe(true);
+  expect(ftHigh.result.content[0].text).toMatch(/^INVALID_INPUT:/);
+  const ftZero = await (
+    await call("recall", { query: "q", frameTokens: 0 })
+  ).json();
+  expect(ftZero.result.isError).toBe(true);
+  expect(ftZero.result.content[0].text).toMatch(/^INVALID_INPUT:/);
 });
 test("MCP exposes audit_trajectory and distill with strict schemas", async () => {
   const { result } = await (
@@ -354,7 +367,7 @@ test("every tool accepts exactly what tools/list publishes, at every depth", asy
           continue;
         const args = place(s, path, value) as Record<string, unknown>;
         const ok = await call(tool.name.slice(8), args).then(
-          () => true,
+          async (r) => !(await r.json()).result?.isError,
           () => false,
         );
         expect([tool.name, path, value, ok]).toEqual([
@@ -417,13 +430,16 @@ test("session tools pass their arguments on and need the matching grant", async 
     { messages: [{ role: "user", content: "no id" }] },
     { session: { chunking: "words" } },
     { session: { retentionDays: -1 } },
-  ])
-    await expect(call("append_session", { ...append, ...bad })).rejects.toThrow(
-      "INVALID_INPUT",
-    );
-  await expect(call("list_sessions", { limit: 101 })).rejects.toThrow(
-    "INVALID_INPUT",
-  );
+  ]) {
+    const err = await (
+      await call("append_session", { ...append, ...bad })
+    ).json();
+    expect(err.result.isError).toBe(true);
+    expect(err.result.content[0].text).toMatch(/^INVALID_INPUT:/);
+  }
+  const badLim = await (await call("list_sessions", { limit: 101 })).json();
+  expect(badLim.result.isError).toBe(true);
+  expect(badLim.result.content[0].text).toMatch(/^INVALID_INPUT:/);
   const reader: Principal = {
     kind: "agent",
     ref: "agent",
@@ -445,9 +461,9 @@ test("session tools pass their arguments on and need the matching grant", async 
     ]),
   );
   expect(names).not.toContain("spiegel_append_session");
-  await expect(call("append_session", append, reader)).rejects.toThrow(
-    "FORBIDDEN",
-  );
+  const denied = await (await call("append_session", append, reader)).json();
+  expect(denied.result.isError).toBe(true);
+  expect(denied.result.content[0].text).toMatch(/^FORBIDDEN:/);
   expect(await text(call("list_sessions", { limit: 100 }, reader))).toContain(
     '"limit":100',
   );
@@ -477,10 +493,11 @@ test("MCP reflect passes its options on and rejects out-of-range budgets", async
     { maxTokens: 499 },
     { limit: 51 },
     { query: 1 },
-  ])
-    await expect(call("reflect", { query: "q", ...bad })).rejects.toThrow(
-      "INVALID_INPUT",
-    );
+  ]) {
+    const err = await (await call("reflect", { query: "q", ...bad })).json();
+    expect(err.result.isError).toBe(true);
+    expect(err.result.content[0].text).toMatch(/^INVALID_INPUT:/);
+  }
   const reader = await mcp(
     api,
     { kind: "agent", ref: "agent", scopeKeys: ["s"], grants: ["read"] },
@@ -537,9 +554,9 @@ test("MCP published schemas match real SQLite-backed core boundaries", async () 
     });
   const emptyAppend = { scope: "s", sessionId: "chat.1", messages: [] };
   expect(fits(appendSchema, emptyAppend)).toBe(false);
-  await expect(invoke("spiegel_append_session", emptyAppend)).rejects.toThrow(
-    "INVALID_INPUT",
-  );
+  expect(
+    (await (await invoke("spiegel_append_session", emptyAppend)).json()).result,
+  ).toMatchObject({ isError: true });
   const overAppend = {
     scope: "s",
     sessionId: "chat.1",
@@ -550,15 +567,15 @@ test("MCP published schemas match real SQLite-backed core boundaries", async () 
     })),
   };
   expect(fits(appendSchema, overAppend)).toBe(false);
-  await expect(invoke("spiegel_append_session", overAppend)).rejects.toThrow(
-    "INVALID_INPUT",
-  );
+  expect(
+    (await (await invoke("spiegel_append_session", overAppend)).json()).result,
+  ).toMatchObject({ isError: true });
   for (const badQuery of ["", " ", "\t\n", "x".repeat(1025)]) {
     const args = { query: badQuery };
     expect(fits(searchSchema, args)).toBe(false);
-    await expect(invoke("spiegel_search_sessions", args)).rejects.toThrow(
-      "INVALID_INPUT",
-    );
+    expect(
+      (await (await invoke("spiegel_search_sessions", args)).json()).result,
+    ).toMatchObject({ isError: true });
   }
   const okAppend = {
     scope: "s",
@@ -582,9 +599,10 @@ test("MCP published schemas match real SQLite-backed core boundaries", async () 
       '"abstained":"no_candidates"',
     );
     expect(fits(toolSchema, { query: "x".repeat(1025) })).toBe(false);
-    await expect(invoke(toolName, { query: "x".repeat(1025) })).rejects.toThrow(
-      "INVALID_INPUT",
-    );
+    expect(
+      (await (await invoke(toolName, { query: "x".repeat(1025) })).json())
+        .result,
+    ).toMatchObject({ isError: true });
   }
   const acceptedQueries = [
     "a".repeat(1024),
@@ -615,9 +633,11 @@ test("MCP published schemas match real SQLite-backed core boundaries", async () 
     }
     for (const query of rejectedQueries) {
       expect(fits(toolSchema, { query })).toBe(false);
-      await expect(invoke(toolName, { query })).rejects.toThrow(
-        "INVALID_INPUT",
-      );
+      expect(
+        (await (await invoke(toolName, { query })).json()).result,
+      ).toMatchObject({
+        isError: true,
+      });
     }
   }
 });

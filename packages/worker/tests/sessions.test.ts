@@ -271,7 +271,7 @@ test("each route checks its grant, an unknown or hidden session is a 404 and sea
   ).toMatchObject({ sessionId: "chat:2", flushedSeq: 3 });
   expect(await call("sessions/chat%3A2", { token, method: "DELETE" })).toEqual([
     200,
-    { removed: 1 },
+    { removed: 1, memories: 1 },
   ]);
 });
 
@@ -374,7 +374,7 @@ test("a search-only session stores no memory, a flush keeps tool calls but never
   // Deleting removes the session, its turns and its index rows; learned memories stay.
   expect(await call("sessions/learn.1", { token, method: "DELETE" })).toEqual([
     200,
-    { removed: 1 },
+    { removed: 1, memories: 1 },
   ]);
   expect((await call("sessions/learn.1", { token }))[0]).toBe(404);
   expect(
@@ -419,7 +419,7 @@ test("a search-only session stores no memory, a flush keeps tool calls but never
   ).toBe(200);
   expect(
     await call("sessions/agent.own", { token: agent.token, method: "DELETE" }),
-  ).toEqual([200, { removed: 1 }]);
+  ).toEqual([200, { removed: 1, memories: 0 }]);
 });
 
 test("agents never reach internal sessions, a shared ID needs a scope and every session route keeps the 256 KB limit", async () => {
@@ -496,7 +496,7 @@ test("agents never reach internal sessions, a shared ID needs a scope and every 
   ).toBe("user:owner");
   expect(
     await call("sessions/same?scope=space", { token, method: "DELETE" }),
-  ).toEqual([200, { removed: 1 }]);
+  ).toEqual([200, { removed: 1, memories: 0 }]);
   expect(
     (await call("sessions/same/flush", { token, json: { force: true } }))[1],
   ).toMatchObject({ scope: "user:owner", retained: 1 });

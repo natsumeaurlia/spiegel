@@ -264,8 +264,11 @@ try {
       if (/^SCAN sp_private_terms\b/.test(detail)) return true;
       // Small auth token table (admin listing, revocation, session cap/prune).
       if (/^SCAN sp_tokens\b/.test(detail)) return true;
-      // Intentional full-scope count in nightly health aggregate.
-      if (name === "health.count" && /^SCAN sp_scopes\b/.test(detail))
+      // Intentional full-scope count in nightly health aggregate and owner-added project scope lookup on auth.
+      if (
+        (name === "health.count" || name === "auth.verify") &&
+        /^SCAN sp_scopes\b/.test(detail)
+      )
         return true;
       // Covering/lookup index scans on bounded tag vocab and daily usage rollup tables.
       if (

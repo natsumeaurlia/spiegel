@@ -81,7 +81,12 @@ function clipUtf16(text: string, max: number) {
   return text.slice(0, end);
 }
 export function briefLine(x: BriefEntry, mark = "m") {
-  return `- [${mark}${x.id}${x.authority === "observed" ? " unconfirmed" : ""}] ${quote(x.title + ": " + clipUtf16(x.body, 300))}\n`;
+  const flat = (x.title + ": " + clipUtf16(x.body, 300)).replace(/\s+/g, " ");
+  const cut =
+    x.body.length > 300
+      ? " (cut here; read the whole record before you rely on it)"
+      : "";
+  return `- [${mark}${x.id}${x.authority === "observed" ? " unconfirmed" : ""}] ${quote(flat)}${cut}\n`;
 }
 export function briefAppendBudget(s: {
   config: { brief: { tokens: number; shares: { append?: number } } };

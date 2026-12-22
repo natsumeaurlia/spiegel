@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 698 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 701 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 63 and the largest parameter count was 59. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -41,7 +41,7 @@ vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
 budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 698
+checked_shapes 701
 A15 sweep_boundaries rows_read bounded passed
 optimize available
 ```
@@ -52,7 +52,7 @@ optimize available
 | ----------------------------- | -----: | ----: | ----: | ------- |
 | admin.backfill                |      1 |    36 |     9 | visible |
 | admin.overview                |      1 |    34 |     7 | review  |
-| admin.settings                |     21 |     5 |    14 | system  |
+| admin.settings                |     22 |     5 |    14 | system  |
 | admin.settings.clear_rev      |      1 |     4 |     1 | write   |
 | admin.state                   |      1 |     2 |     0 | system  |
 | agent.create                  |      1 |     1 |     1 | system  |
@@ -74,7 +74,7 @@ optimize available
 | auth.ready                    |      1 |     3 |     0 | system  |
 | auth.revoke                   |      1 |     2 |     1 | system  |
 | auth.setup                    |      1 |     2 |     1 | system  |
-| auth.verify                   |      1 |     8 |     2 | system  |
+| auth.verify                   |      1 |    10 |     2 | system  |
 | blob.done                     |      1 |     2 |     1 | system  |
 | blob.stage                    |      2 |    46 |    12 | system  |
 | blob.written                  |      1 |     8 |     3 | system  |
@@ -172,6 +172,7 @@ optimize available
 | night.cursor                  |      1 |     2 |     0 | system  |
 | night.dismissed               |      1 |     2 |     1 | system  |
 | night.done                    |      1 |     2 |     4 | system  |
+| night.due                     |      1 |     8 |     2 | system  |
 | night.edges                   |      1 |     4 |     1 | system  |
 | night.members                 |      1 |    39 |    10 | system  |
 | night.pairs                   |      1 |     3 |     1 | system  |
@@ -415,6 +416,7 @@ optimize available
 | session.lease_check           |      1 |    22 |    13 | system  |
 | session.list                  |      3 |    13 |     6 | visible |
 | session.max_seq               |      1 |    12 |     3 | system  |
+| session.memories              |      1 |     4 |     2 | system  |
 | session.open                  |      3 |    13 |     5 | visible |
 | session.progress              |      1 |     2 |     1 | system  |
 | session.progress_clear        |      2 |    16 |    11 | write   |
@@ -446,7 +448,7 @@ optimize available
 | skill.append                  |      1 |     9 |     6 | system  |
 | skill.create                  |      1 |     1 |     4 | system  |
 | skill.decide                  |      1 |     4 |     4 | system  |
-| skill.feedback                |      1 |     1 |     3 | system  |
+| skill.feedback                |      1 |     1 |     4 | system  |
 | skill.pin                     |      1 |     8 |     3 | system  |
 | skill.supersede               |      1 |    10 |     4 | system  |
 | skills.list                   |      5 |    63 |    12 | visible |

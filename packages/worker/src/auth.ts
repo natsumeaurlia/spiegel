@@ -158,12 +158,13 @@ export async function verifyToken(
       scope_keys: string;
       grants: string;
       token_hash: string;
+      added: string;
       id: number;
     }>(
       db,
       stmt(
         "auth.verify",
-        sql`SELECT p.ref,p.kind,t.id,t.scope_keys,t.grants,t.token_hash FROM sp_tokens t CROSS JOIN sp_principals p ON p.id=t.principal_id WHERE t.token_hash=${digest} AND p.state='active' AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR (typeof(t.expires_at)='integer' AND t.expires_at>${Date.now()})) LIMIT 1`,
+        sql`SELECT p.ref,p.kind,t.id,t.scope_keys,t.grants,t.token_hash,iif(p.kind='owner',(SELECT json_group_array(sp_scopes.scope_key) FROM sp_scopes WHERE sp_scopes.owner_ref=p.ref AND sp_scopes.kind IN ('project','project_internal')),'[]') added FROM sp_tokens t CROSS JOIN sp_principals p ON p.id=t.principal_id WHERE t.token_hash=${digest} AND p.state='active' AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR (typeof(t.expires_at)='integer' AND t.expires_at>${Date.now()})) LIMIT 1`,
       ),
     )
   )[0];
@@ -179,9 +180,27 @@ export async function verifyToken(
     tokenId: r.id,
     ref: r.ref,
     kind: r.kind,
-    scopeKeys: JSON.parse(r.scope_keys),
+    scopeKeys: [...JSON.parse(r.scope_keys), ...JSON.parse(r.added)],
     grants: JSON.parse(r.grants),
   };
+}
+/** Only scopes the owner adds here join the owner's keys. Scopes a host app writes to stay with that app. */
+export async function addScope(db: SqlDriver, p: Principal, scope: unknown) {
+  check(
+    typeof scope === "string" &&
+      /^(?!(space|user:.*|agent:.*|personal-.*|bot-.*)$)[\w.:-]{1,64}$/.test(
+        scope,
+      ),
+  );
+  const [made] = await db.batch([
+    stmt(
+      "scope.add",
+      sql`INSERT INTO sp_scopes(scope_key,kind,is_internal,owner_ref) VALUES(${scope},${internal(scope) ? "project_internal" : "project"},${+internal(scope)},${p.ref}) ON CONFLICT(scope_key) DO UPDATE SET owner_ref=excluded.owner_ref WHERE owner_ref=excluded.owner_ref RETURNING scope_key`,
+    ),
+    audit(p.ref, "scope.add", scope),
+  ]);
+  check(made.rows.length, "CONFLICT");
+  return { scope };
 }
 const used = new Map<string, { window: number; count: number }>();
 /**
