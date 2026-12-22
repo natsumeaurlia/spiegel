@@ -31,6 +31,8 @@ import {
   type Row,
   boundary,
   quote,
+  briefLine,
+  briefAppendBudget,
 } from "./policy";
 import { store, now, scopeClause, clean, closeSuperseded } from "./store";
 import { settings, reserve } from "./settings";
@@ -570,21 +572,37 @@ export const nightly = (async (
     approved: number;
     night_cycle_days: number;
   } | null = null;
+  let appendOverflow = false;
+  let appendEpochAt = s.brief_epoch_at;
   if (!outOfTime()) {
-    counts = (
-      await read<{
-        stale: number;
-        conflicted: number;
-        approved: number;
-        night_cycle_days: number;
-      }>(
-        db,
-        stmt(
-          "health.count",
-          sql`SELECT (SELECT (count(*)+${limit}-1)/${limit} FROM sp_scopes WHERE approved_count>=2) night_cycle_days,count(*) approved,coalesce(sum(EXISTS(SELECT 1 FROM sp_memory_sources a CROSS JOIN sp_memory_sources b ON b.source_type=a.source_type AND b.source_ref=a.source_ref WHERE a.memory_id=m.id AND b.created_at>a.created_at AND b.source_version IS NOT a.source_version)),0) stale,coalesce(sum(EXISTS(SELECT 1 FROM sp_edges e WHERE (e.src_id=m.id OR e.dst_id=m.id) AND e.state='accepted' AND e.relation='contradicts')),0) conflicted FROM sp_memories m WHERE status='approved'`,
-        ),
-      )
-    )[0];
+    const [countRes, appendRes] = await db.batch([
+      stmt(
+        "health.count",
+        sql`SELECT (SELECT (count(*)+${limit}-1)/${limit} FROM sp_scopes WHERE approved_count>=2) night_cycle_days,count(*) approved,coalesce(sum(EXISTS(SELECT 1 FROM sp_memory_sources a CROSS JOIN sp_memory_sources b ON b.source_type=a.source_type AND b.source_ref=a.source_ref WHERE a.memory_id=m.id AND b.created_at>a.created_at AND b.source_version IS NOT a.source_version)),0) stale,coalesce(sum(EXISTS(SELECT 1 FROM sp_edges e WHERE (e.src_id=m.id OR e.dst_id=m.id) AND e.state='accepted' AND e.relation='contradicts')),0) conflicted FROM sp_memories m WHERE status='approved'`,
+      ),
+      stmt(
+        "night.append_check",
+        sql`SELECT m.id,m.title,m.body,(SELECT brief_epoch_at FROM sp_settings WHERE id=1) epoch_at FROM sp_memories m WHERE m.status='approved' AND m.lifecycle='current' AND m.authority<>'observed' AND m.kind IN ('rule','decision','denial','preference') AND m.approved_at>(SELECT brief_epoch_at FROM sp_settings WHERE id=1) LIMIT 20`,
+      ),
+    ]);
+    counts = countRes.rows[0] as {
+      stale: number;
+      conflicted: number;
+      approved: number;
+      night_cycle_days: number;
+    };
+    const appendRows = appendRes.rows as {
+      id: number;
+      title: string;
+      body: string;
+      epoch_at: number;
+    }[];
+    if (appendRows.length) {
+      appendEpochAt = appendRows[0].epoch_at;
+      appendOverflow =
+        appendRows.reduce((sum, r) => sum + briefLine(r, "m").length, 0) >
+        briefAppendBudget(s);
+    }
   }
   if (finishedAllScopes || lastScope !== state.night_cursor) {
     const report = JSON.stringify({
@@ -606,7 +624,7 @@ export const nightly = (async (
       stmt(
         "brief.epoch",
         // The second half settles the additions before they outgrow their own share, which would push the first of them out.
-        sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND ((SELECT count(*) FROM sp_memories WHERE status='approved' AND kind IN ('rule','decision','denial','preference') AND (approved_at>brief_epoch_at OR (lifecycle='superseded' AND updated_at>brief_epoch_at)))>=20 OR (SELECT total(length(replace(replace(replace(title||substr(body,1,300),'&','&amp;'),'<','&lt;'),'>','&gt;'))+length(CAST(id AS TEXT))+26) FROM sp_memories WHERE status='approved' AND lifecycle='current' AND authority<>'observed' AND kind IN ('rule','decision','denial','preference') AND approved_at>brief_epoch_at)>${s.config.brief.tokens * 3 * (s.config.brief.shares.append ?? 0)})`,
+        sql`UPDATE sp_settings SET brief_epoch=brief_epoch+1,brief_epoch_at=${time} WHERE id=1 AND ((SELECT count(*) FROM sp_memories WHERE status='approved' AND kind IN ('rule','decision','denial','preference') AND (approved_at>brief_epoch_at OR (lifecycle='superseded' AND updated_at>brief_epoch_at)))>=20 OR (${+appendOverflow}=1 AND brief_epoch_at=${appendEpochAt}))`,
       ),
     ]);
   }

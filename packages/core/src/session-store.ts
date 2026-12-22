@@ -28,7 +28,7 @@ import {
 } from "./text";
 import { now, store } from "./store";
 import { settingsStatement, unpack, type SettingsRow } from "./settings";
-import { redactSourceRef } from "./redact";
+import { fold, redactSourceRef } from "./redact";
 
 export interface SessionConfigInput {
   document?: boolean;
@@ -1619,53 +1619,66 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         const firstNl = s.indexOf("\n", tStart);
         if (firstNl >= 0 && firstNl + 1 < s.length) tailFrom = firstNl + 1;
       } else tailFrom = tStart;
-      let tRaw = tailFrom >= 0 ? s.slice(tailFrom) : "";
-      if (tRaw && tailFrom > 0) {
-        const before = s.slice(0, tailFrom);
+      const tRawInitial = tailFrom >= 0 ? s.slice(tailFrom) : "";
+      let tLines = tRawInitial ? tRawInitial.split("\n") : [];
+      const pemMarkRe = /-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY-----/g;
+      const dropUntilPemClosed = (startIdx: number, initialInPem: boolean) => {
+        let inPem = initialInPem;
+        for (let i = startIdx; i < tLines.length; i++) {
+          for (const m of fold(tLines[i]).matchAll(pemMarkRe))
+            inPem = m[0].startsWith("-----BEGIN");
+          if (!inPem) {
+            tLines = tLines.slice(i + 1);
+            return;
+          }
+        }
+        tLines = [];
+      };
+      if (tLines.length && tailFrom > 0) {
+        const beforeFold = fold(s.slice(0, tailFrom));
         const lastMatchIndex = (re: RegExp) => {
           let last = -1;
-          for (const m of before.matchAll(re)) last = m.index ?? last;
+          for (const m of beforeFold.matchAll(re)) last = m.index ?? last;
           return last;
         };
         const lastBegin = lastMatchIndex(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g);
         const lastEnd = lastMatchIndex(/-----END [A-Z ]*PRIVATE KEY-----/g);
-        if (lastBegin > lastEnd) {
-          const endKey = /-----END [A-Z ]*PRIVATE KEY-----/.exec(tRaw);
-          if (endKey) {
-            const afterEnd = tRaw.indexOf(
-              "\n",
-              endKey.index + endKey[0].length,
-            );
-            tRaw = afterEnd >= 0 ? tRaw.slice(afterEnd + 1) : "";
-          } else {
-            tRaw = "";
-          }
-        }
+        if (lastBegin > lastEnd) dropUntilPemClosed(0, true);
       }
-      if (tRaw && tailFrom > 0) {
-        // Walk backwards across blank lines so `password:\n\nvalue` split across the cut cannot leak.
-        let scanEnd = tailFrom;
-        while (scanEnd > 0 && /\s/.test(s[scanEnd - 1])) scanEnd--;
-        const prevNl = scanEnd > 0 ? s.lastIndexOf("\n", scanEnd - 1) : -1;
-        const prevLine = s.slice(Math.max(prevNl + 1, scanEnd - 256), scanEnd);
+      if (tLines.length && tailFrom > 0) {
+        // Walk backwards across blank/whitespace/invisible lines so `password:\n\nvalue` split across the cut cannot leak.
+        let lineEnd = tailFrom;
+        let prevFold = "";
+        while (lineEnd > 0) {
+          const prevNl = s.lastIndexOf("\n", lineEnd - 1);
+          const folded = fold(s.slice(prevNl + 1, lineEnd)).trim();
+          if (folded.length > 0) {
+            prevFold = folded.slice(-256);
+            break;
+          }
+          lineEnd = prevNl;
+        }
         if (
-          /(?:[:=：]|(?:\b(?:Bearer|Basic))|(?:パスワード|パスコード|暗証番号|合言葉)\s*(?:は|が))\s*$/i.test(
-            prevLine,
+          /(?:[:=]|(?:\b(?:Bearer|Basic))|(?:パスワード|パスコード|暗証番号|合言葉)\s*(?:は|が))$/i.test(
+            prevFold,
           )
         ) {
-          tRaw = tRaw.replace(/^(?:[ \t]*\r?\n)+/, "");
-          const nextNl = tRaw.indexOf("\n");
-          tRaw = nextNl >= 0 ? tRaw.slice(nextNl + 1) : "";
+          let k = 0;
+          while (k < tLines.length && fold(tLines[k]).trim() === "") k++;
+          tLines = k < tLines.length ? tLines.slice(k + 1) : [];
         }
       }
-      if (tRaw) {
-        const endKey = /-----END [A-Z ]*PRIVATE KEY-----/.exec(tRaw);
-        const beginKey = /-----BEGIN [A-Z ]*PRIVATE KEY-----/.exec(tRaw);
-        if (endKey && (!beginKey || beginKey.index > endKey.index)) {
-          const afterEnd = tRaw.indexOf("\n", endKey.index + endKey[0].length);
-          tRaw = afterEnd >= 0 ? tRaw.slice(afterEnd + 1) : "";
-        }
+      if (tLines.length) {
+        const endIdx = tLines.findIndex((line) =>
+          /-----END [A-Z ]*PRIVATE KEY-----/.test(fold(line)),
+        );
+        const beginIdx = tLines.findIndex((line) =>
+          /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(fold(line)),
+        );
+        if (endIdx >= 0 && (beginIdx < 0 || beginIdx > endIdx))
+          dropUntilPemClosed(endIdx, false);
       }
+      const tRaw = tLines.join("\n");
       const h = hRaw ? scrubbed(hRaw) : { text: "", state: "clean" as const };
       const t = tRaw ? scrubbed(tRaw) : { text: "", state: "clean" as const };
       if (h.state === "held" || t.state === "held")

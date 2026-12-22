@@ -9,7 +9,8 @@ import { flushDueSessions } from "../src/session-store";
 import { nightly } from "../src/dreaming";
 import { extractAtomicFacts } from "../src/extract";
 import { syncCopies } from "../src/queue";
-import { settings } from "../src/settings";
+import { settings, freePreset } from "../src/settings";
+import { redactText } from "../src/redact";
 import { store } from "../src/store";
 import { identifiers, namesOf, extractLabels } from "../src/text";
 import { registry } from "../src/driver";
@@ -2237,4 +2238,291 @@ test("R2-8: HTML-escaped additions (&, <, >) overflowing brief append advance ep
   ).toBe(1);
   const after = await f.api.brief(owner, {});
   expect(after.segments.find((s) => s.name === "rule")?.ids).toContain(esc.id);
+});
+
+test("R3-1: aborting retry sync after delete failure keeps prior delete reservation until drained", async () => {
+  for (const abortKind of ["suspend", "withdraw"] as const) {
+    const f = await boot(true);
+    const ext = new Set<string>();
+    let failNextUpsert = true;
+    let failNextDelete = true;
+    let hookOnEmbed = false;
+    await f.api.admin.updateSettings(owner, {
+      enabled: true,
+      ai_enabled: true,
+      vector_enabled: true,
+      consent_at: f.now(),
+    } as any);
+    const deps = {
+      ...f.deps,
+      config: freePreset(),
+      embedder: {
+        async embed() {
+          if (hookOnEmbed) {
+            hookOnEmbed = false;
+            if (abortKind === "suspend")
+              await f.api.admin.principalState(owner, bot.ref, "suspend");
+            else
+              await f.api.admin.updateSettings(owner, {
+                consent_at: null,
+              } as any);
+          }
+          return [new Float32Array([1, 0, 0, 0])];
+        },
+      },
+      vectors: {
+        async upsert(items: { id: string }[]) {
+          for (const it of items) ext.add(it.id);
+          if (failNextUpsert) {
+            failNextUpsert = false;
+            throw Error("LOST_RESPONSE");
+          }
+        },
+        async delete(ids: string[]) {
+          if (failNextDelete) {
+            failNextDelete = false;
+            throw Error("DELETE_DOWN");
+          }
+          for (const id of ids) ext.delete(id);
+        },
+        async query() {
+          return [];
+        },
+      },
+    };
+    const api = createSpiegel(deps as any);
+    const saved = await save(
+      f,
+      bot,
+      "Harbor berth 12 holds timber crates",
+      "fact",
+    );
+    expect(f.get(saved.id).authority).toBe("observed");
+    await api.jobs.queue();
+    expect(ext.size).toBe(1);
+    expect(
+      (
+        f.raw
+          .query("SELECT vector_id v FROM sp_memories WHERE id=?")
+          .get(saved.id) as any
+      ).v,
+    ).toBeNull();
+    expect(
+      (f.raw.query("SELECT count(*) n FROM sp_external_deletes").get() as any)
+        .n,
+    ).toBe(1);
+
+    f.tick(11 * 60_000);
+    hookOnEmbed = true;
+    await api.jobs.queue();
+    expect(hookOnEmbed).toBe(false);
+    expect(
+      (f.raw.query("SELECT count(*) n FROM sp_external_deletes").get() as any)
+        .n,
+    ).toBe(1);
+    expect(ext.size).toBe(1);
+
+    f.tick(11 * 60_000);
+    await api.jobs.queue();
+    expect(ext.size).toBe(0);
+    expect(
+      (f.raw.query("SELECT count(*) n FROM sp_external_deletes").get() as any)
+        .n,
+    ).toBe(0);
+  }
+});
+
+test("R3-2: scrubLong normalizes Unicode blank lines and invisible chars in PEM labels for each path", async () => {
+  const f = await boot(false);
+  const a =
+    "prefix ".repeat(4000) +
+    "password:\n" +
+    "\u3000\norchidcanary\nCookie: sid=".padEnd(18_000, "X");
+  const b =
+    "-----BEGIN\u200b PRIVATE KEY-----\n" +
+    "opaque\n".repeat(4000) +
+    "orchidcanary\ntrailing";
+  const c =
+    "prefix ".repeat(4000) +
+    "password:\n\u200b\n" +
+    "orchidcanary\ntrailing".padEnd(18_000, "Y");
+  const cases = [
+    ["a", a],
+    ["b", b],
+    ["c", c],
+  ] as const;
+  const routes = ["content", "args", "output"] as const;
+  for (const [label, payload] of cases) {
+    for (const route of routes) {
+      const sid = `r32-${label}-${route}`;
+      const msg: any = { id: "m1", role: "user" };
+      if (route === "content") msg.content = payload;
+      else if (route === "args")
+        msg.toolCalls = [{ name: "read", arguments: payload }];
+      else {
+        msg.role = "tool";
+        msg.toolOutput = payload;
+      }
+      const res = await f.api.sessions.append(owner, {
+        scope: "space",
+        sessionId: sid,
+        messages: [msg],
+      });
+      expect(res.truncated).toBe(true);
+      const hits = await f.api.sessions.search(owner, {
+        query: "orchidcanary",
+        sessionId: sid,
+      });
+      expect(hits.hits.length).toBe(0);
+      const got = await f.api.sessions.get(owner, sid);
+      expect(got).not.toBeNull();
+      expect(JSON.stringify(got!.turns)).not.toContain("orchidcanary");
+    }
+  }
+});
+
+test("R3-3: bare Bearer (16+ lowercase) and case-insensitive Basic redact without affecting prose", async () => {
+  for (const secret of [
+    "Bearer purplerosecanary",
+    "Bearer zxqftgjkpbcxmvar",
+    "bearer purplerosecanary",
+    "basic dXNlcjpwYXNz",
+    "BASIC dXNlcjpwYXNz",
+    "Basic dXNlcjpwYXNz",
+  ]) {
+    const r = redactText(secret);
+    expect(r.state).toBe("redacted");
+    expect(r.text).not.toContain(secret.split(" ")[1]);
+  }
+  for (const prose of [
+    "Basic settings",
+    "Basic config" + "uration",
+    "Basic infor" + "mation",
+    "basic authen" + "tication",
+  ]) {
+    const r = redactText(prose);
+    expect(r.state).toBe("clean");
+    expect(r.text).toBe(prose);
+  }
+  const f = await boot(false);
+  const embedded: string[] = [];
+  const recalled: string[] = [];
+  await f.api.admin.updateSettings(owner, {
+    enabled: true,
+    ai_enabled: true,
+    vector_enabled: true,
+    agent_memory_enabled: true,
+    consent_at: f.now(),
+  } as any);
+  const api = createSpiegel({
+    ...f.deps,
+    embedder: {
+      async embed(texts: string[]) {
+        embedded.push(...texts);
+        return texts.map(() => new Float32Array([1, 0, 0, 0]));
+      },
+    },
+    vectors: {
+      async upsert() {},
+      async delete() {},
+      async query() {
+        return [];
+      },
+    },
+    agentMemory: {
+      async put() {},
+      async delete() {},
+      async recall(q: string) {
+        recalled.push(q);
+        return [];
+      },
+    },
+  } as any);
+  const m = await save(f, owner, "Harbor beacon calibration note");
+  f.raw.run("UPDATE sp_memories SET vector_id='sp-m1-v1-g0' WHERE id=?", [
+    m.id,
+  ]);
+  for (const token of [
+    "Bearer purplerosecanary",
+    "basic dXNlcjpwYXNz",
+    "BASIC dXNlcjpwYXNz",
+  ]) {
+    await api.recall(owner, {
+      query: "amber orchid " + token,
+      scope: ["space"],
+    });
+    const rawVal = token.split(" ")[1];
+    expect(embedded.join("\n")).not.toContain(rawVal);
+    expect(recalled.join("\n")).not.toContain(rawVal);
+  }
+});
+
+test("R3-4: core admin.principals encodes non-ASCII, space and b64:-prefixed cursors as ASCII", async () => {
+  const f = await boot(false);
+  const refs = ["作者あ", "作者い", "作者う", "b64:bot", "bot name"];
+  for (const ref of refs)
+    await f.api.admin.importMemory(
+      owner,
+      { scope: "space", kind: "observation", body: "Ref check " + ref },
+      { authority: "observed", proposedBy: ref },
+    );
+  const seen: string[] = [];
+  let cursor: string | undefined = "b";
+  while (true) {
+    const page = await f.api.admin.principals(owner, { cursor, limit: 1 });
+    for (const it of page.items) seen.push(it.ref);
+    if (!page.truncated) {
+      expect(page.next_cursor).toBeNull();
+      break;
+    }
+    expect(page.next_cursor).toMatch(/^[\x21-\x7e]+$/);
+    cursor = page.next_cursor!;
+  }
+  expect(seen).toEqual([...refs].sort());
+  const fromRawUtf8 = await f.api.admin.principals(owner, {
+    cursor: "作者あ",
+    limit: 1,
+  });
+  expect(fromRawUtf8.items.map((x) => x.ref)).toEqual(["作者い"]);
+  await expect(
+    f.api.admin.principals(owner, { cursor: "b64:!!!" }),
+  ).rejects.toThrow("INVALID_INPUT");
+  await expect(
+    f.api.admin.principals(owner, { cursor: "b64:" }),
+  ).rejects.toThrow("INVALID_INPUT");
+});
+
+test("R3-5: supplementary-plane additions overflowing brief append advance epoch via shared briefLine", async () => {
+  for (const body of [
+    "🌱".repeat(150),
+    "𠮷".repeat(150),
+    "a" + "🌱".repeat(150),
+  ]) {
+    const f = await boot(false);
+    const addSet = async (kind: string, n: number, pad: number) => {
+      for (let i = 0; i < n; i++)
+        await save(f, owner, `${kind} letter ${i} ` + "w".repeat(pad), kind);
+    };
+    await addSet("rule", 4, 230);
+    await addSet("denial", 3, 160);
+    await addSet("decision", 3, 224);
+    await addSet("preference", 1, 278);
+    f.raw.run("UPDATE sp_settings SET brief_epoch_at=? WHERE id=1", [f.now()]);
+    f.tick(1000);
+    const added = await save(f, owner, body, "rule", {
+      title: "x".repeat(220),
+    });
+    const before = await f.api.brief(owner, {});
+    expect(before.text).toContain("- more append: use recall");
+    expect(before.text).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    f.tick(86400_000);
+    await nightly(f.deps as any);
+    expect(
+      (f.raw.query("SELECT brief_epoch e FROM sp_settings").get() as any).e,
+    ).toBe(1);
+    const after = await f.api.brief(owner, {});
+    expect(after.segments.find((s) => s.name === "rule")?.ids).toContain(
+      added.id,
+    );
+  }
 });

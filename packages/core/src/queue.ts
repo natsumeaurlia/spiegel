@@ -130,6 +130,7 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
     }
     const intent = sql`target=${kind} AND ref=${ref}`;
     const stageTime = now(d);
+    const runAfter = stageTime + 300000;
     const live = copyLive(kind, stageTime);
     const staging = [
       stmt(
@@ -138,35 +139,42 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
       ),
       stmt(
         "delete.stage",
-        sql`INSERT OR IGNORE INTO sp_external_deletes(target,ref,part,run_after) SELECT ${kind},${ref},${part},${stageTime + 300000} WHERE EXISTS(SELECT 1 FROM sp_memories WHERE ${live})`,
+        sql`INSERT OR IGNORE INTO sp_external_deletes(target,ref,part,run_after) SELECT ${kind},${ref},${part},${runAfter} WHERE EXISTS(SELECT 1 FROM sp_memories WHERE ${live}) RETURNING id`,
       ),
     ];
     if (kind === "blob")
       staging.push(
         stmt(
           "blob.stage",
-          sql`INSERT OR IGNORE INTO sp_blob_intents(blob_key,memory_id,memory_version) SELECT ${ref},${m.id},${m.version} WHERE EXISTS(SELECT 1 FROM sp_memories WHERE ${live})`,
+          sql`INSERT OR IGNORE INTO sp_blob_intents(blob_key,memory_id,memory_version) SELECT ${ref},${m.id},${m.version} WHERE EXISTS(SELECT 1 FROM sp_memories WHERE ${live}) RETURNING blob_key`,
         ),
       );
     const staged = await d.db.batch(staging);
     if (!staged[0].rows.length) return;
+    const stagedDeleteId = (staged[1].rows[0] as { id: number } | undefined)
+      ?.id;
+    const stagedBlobKey = (
+      staged[2]?.rows[0] as { blob_key: string } | undefined
+    )?.blob_key;
     try {
       const proceed = await operation();
       if (proceed === false) {
-        await d.db.batch([
-          stmt(
-            "copy.unstage",
-            sql`DELETE FROM sp_external_deletes WHERE ${intent}`,
-          ),
-          ...(kind === "blob"
-            ? [
-                stmt(
-                  "blob.unstage",
-                  sql`DELETE FROM sp_blob_intents WHERE blob_key=${ref}`,
-                ),
-              ]
-            : []),
-        ]);
+        const unstage: ReturnType<typeof stmt>[] = [];
+        if (stagedDeleteId !== undefined)
+          unstage.push(
+            stmt(
+              "copy.unstage",
+              sql`DELETE FROM sp_external_deletes WHERE id=${stagedDeleteId} AND state='pending' AND attempts=0 AND run_after=${runAfter}`,
+            ),
+          );
+        if (stagedBlobKey !== undefined)
+          unstage.push(
+            stmt(
+              "blob.unstage",
+              sql`DELETE FROM sp_blob_intents WHERE blob_key=${stagedBlobKey} AND state='intended'`,
+            ),
+          );
+        if (unstage.length) await d.db.batch(unstage);
         return;
       }
       const col = raw(field);

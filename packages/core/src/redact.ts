@@ -153,12 +153,12 @@ const RULES: readonly Rule[] = [
   ],
   [
     "secret",
-    /\b([Bb][Ee][Aa][Rr][Ee][Rr][ \t]+)(?=[A-Za-z0-9._~+/=-]{8,})(?:(?=[^\s]*[\d._~+/=-])[A-Za-z0-9._~+/=-]{8,}|(?=[^\s]*[A-Z])(?=[^\s]*[a-z])[A-Za-z0-9._~+/=-]{16,}|[A-Za-z0-9._~+/=-]{20,})/g,
+    /\b([Bb][Ee][Aa][Rr][Ee][Rr][ \t]+)(?:[A-Za-z0-9._~+/=-]{16,}|(?=[A-Za-z0-9._~+/=-]*[\d_~+/=-]|[A-Za-z0-9._~+/=-]*\.[A-Za-z0-9._~+/=-])[A-Za-z0-9._~+/=-]{8,})/g,
     secretLabel,
   ],
   [
     "secret",
-    /\b(Basic[ \t]+)(?=[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=-]))(?=[^\s]*(?:[0-9+/=]|.[A-Z]))[A-Za-z0-9+/]{8,}={0,2}/g,
+    /\b([Bb][Aa][Ss][Ii][Cc][ \t]+)(?=[A-Za-z0-9+/]{8,}={0,2}(?![A-Za-z0-9+/=-]))(?=[^\s]*(?:[0-9+/=]|.[A-Z]))[A-Za-z0-9+/]{8,}={0,2}/g,
     secretLabel,
   ],
   [
@@ -448,7 +448,7 @@ const INVISIBLE = /\p{Default_Ignorable_Code_Point}/gu;
 const DASH =
   /(?<=\d[ \t]{0,3})[\u2010-\u2015\u2212\u30fc\uff70](?=[ \t]{0,3}\d)/g;
 /** The copy the rules run on, so full-width forms, dashes and invisible marks do not break up digits or addresses. */
-const fold = (text: string) =>
+export const fold = (text: string) =>
   text
     .normalize("NFKC")
     .replace(INVISIBLE, "")

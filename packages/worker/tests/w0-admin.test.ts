@@ -424,3 +424,55 @@ test("R2-1 HTTP: PATCH /api/memories/:id 409 CONFLICT leaves observed row, pinne
     a.raw.query("SELECT action,target FROM sp_audit_log ORDER BY id").all(),
   ).toEqual(auditsBefore);
 });
+
+test("R3-4: GET /api/principals paginates Japanese refs via X-Next-Cursor header alone", async () => {
+  const a = makeInstance();
+  const ownerA = (
+    (await (
+      await a.req("/api/setup", undefined, "POST", {
+        setup_token: "s".repeat(32),
+      })
+    ).json()) as any
+  ).token as string;
+  const refs = ["作者あ", "作者い", "作者う"];
+  const imp = await a.req(
+    "/api/import",
+    ownerA,
+    "POST",
+    refs.map((ref) => ({
+      scope: "space",
+      kind: "observation",
+      body: "Imported note for " + ref,
+      authority: "observed",
+      proposedBy: ref,
+    })),
+  );
+  expect(imp.status).toBe(200);
+
+  const collected: string[] = [];
+  let cursor: string | null = "z";
+  while (true) {
+    const qs = new URLSearchParams({ limit: "1" });
+    if (cursor !== null) qs.set("cursor", cursor);
+    const res = await a.req("/api/principals?" + qs.toString(), ownerA);
+    expect(res.status).toBe(200);
+    const hdr = res.headers.get("X-Next-Cursor");
+    const trunc = res.headers.get("X-Truncated");
+    const body = (await res.json()) as any;
+    collected.push(...body.items.map((x: any) => x.ref));
+    if (!body.truncated) {
+      expect(body.next_cursor).toBeNull();
+      expect(hdr).toBeNull();
+      expect(trunc).toBeNull();
+      break;
+    }
+    expect(hdr).toBe(body.next_cursor);
+    expect(hdr).toMatch(/^[\x21-\x7e]+$/);
+    expect(trunc).toBe("1");
+    cursor = hdr;
+  }
+  expect(collected).toEqual(refs);
+  expect((await a.req("/api/principals?cursor=b64:!!!", ownerA)).status).toBe(
+    400,
+  );
+});

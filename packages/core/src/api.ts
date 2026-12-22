@@ -12,7 +12,6 @@ import type {
   SkillView,
   BriefRequest,
   BriefResult,
-  MemoryView,
   Spiegel,
 } from "./types";
 import {
@@ -45,7 +44,8 @@ import {
   keys,
   can,
   boundary,
-  quote,
+  briefLine,
+  type BriefEntry,
   type Row,
   safeTerms,
   scrub,
@@ -242,25 +242,21 @@ export async function brief(
   ).map((x) => (x.rows as Row[]).map(view));
   let text = boundary + "\n",
     spare = 0;
-  type Entry = Pick<MemoryView, "title" | "id" | "body"> & {
-    authority?: MemoryView["authority"];
-  };
-  const line = (x: Entry, mark: string) =>
-    `- [${mark}${x.id}${x.authority === "observed" ? " unconfirmed" : ""}] ${quote(x.title + ": " + x.body.slice(0, 300))}\n`;
   /** Fills one list from its own share plus what earlier lists left over, and notes overflow without a count. */
-  function append(name: string, m: Entry[], stable = false, mark = "m") {
+  function append(name: string, m: BriefEntry[], stable = false, mark = "m") {
     const begin = text.length,
       room = Math.min(share(name) + spare, max - text.length),
-      picked: Entry[] = [];
+      picked: BriefEntry[] = [];
     let used = 0;
     for (const x of m) {
-      const n = line(x, mark).length;
+      const n = briefLine(x, mark).length;
       if (used + n > room) continue;
       used += n;
       picked.push(x);
     }
     // Entries come out in ID order, so appending an entry leaves prior rows untouched.
-    for (const x of picked.sort((a, b) => a.id - b.id)) text += line(x, mark);
+    for (const x of picked.sort((a, b) => a.id - b.id))
+      text += briefLine(x, mark);
     // A fixed line, so the text stays the same while entries nobody sees come and go.
     if (picked.length < m.length) text += `- more ${name}: use recall\n`;
     spare = Math.max(0, room - used);
@@ -477,6 +473,41 @@ export function validPrincipalRef(
     const c = ch.charCodeAt(0);
     return c >= 0x20 && !(c >= 0x7f && c <= 0x9f);
   });
+}
+function encodePrincipalCursor(ref: string): string {
+  if (/^[\x21-\x7e]+$/.test(ref) && !ref.startsWith("b64:")) return ref;
+  const bytes = new TextEncoder().encode(ref);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return (
+    "b64:" +
+    btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+  );
+}
+function decodePrincipalCursor(cursor: string): string {
+  if (!cursor.startsWith("b64:")) {
+    check(validPrincipalRef(cursor, true));
+    return cursor;
+  }
+  const body = cursor.slice(4);
+  check(
+    body.length > 0 &&
+      body.length <= 512 &&
+      /^[A-Za-z0-9_-]+$/.test(body) &&
+      body.length % 4 !== 1,
+  );
+  let decoded: string;
+  try {
+    const pad = body.length % 4 ? "=".repeat(4 - (body.length % 4)) : "";
+    const bin = atob(body.replace(/-/g, "+").replace(/_/g, "/") + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    check(false);
+  }
+  check(validPrincipalRef(decoded, true));
+  return decoded;
 }
 function admin(d: SpiegelDeps): AdminApi {
   const db = d.db,
@@ -742,8 +773,8 @@ function admin(d: SpiegelDeps): AdminApi {
     },
     async principals(p, req = {}) {
       requireOwnerAdmin(p);
-      if (req.cursor !== undefined) check(validPrincipalRef(req.cursor, true));
-      const cursor = req.cursor ?? "";
+      const cursor =
+        req.cursor !== undefined ? decodePrincipalCursor(req.cursor) : "";
       const pageLimit = bounded(req.limit, 200, 500);
       const refRows = await read<{ ref: string }>(
         db,
@@ -754,7 +785,9 @@ function admin(d: SpiegelDeps): AdminApi {
       );
       const truncated = refRows.length > pageLimit;
       const pageRefs = refRows.slice(0, pageLimit).map((r) => r.ref);
-      const next_cursor = truncated ? pageRefs.at(-1)! : null;
+      const next_cursor = truncated
+        ? encodePrincipalCursor(pageRefs.at(-1)!)
+        : null;
       if (!pageRefs.length)
         return { items: [], next_cursor: null, truncated: false };
       const [listed, unconfirmed, proposed, tokens] = await db.batch([
