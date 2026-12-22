@@ -57,6 +57,7 @@ import {
 } from "./policy";
 import { detectInstructionInjection, runnable } from "./poisoning";
 import { jobs, reindex } from "./queue";
+import { unique } from "./text";
 import { review, decideEdge, decideProposal } from "./dreaming";
 import { decisions } from "./decisions";
 import { settings, isCellMode } from "./settings";
@@ -1466,6 +1467,21 @@ function admin(d: SpiegelDeps): AdminApi {
   };
 }
 /** A host that shares one token among its users passes the user's keys, so source visibility follows that user. */
+/** What stands beside a hit, without the texts whose memory may not be shown. */
+function kept<T extends { ids: Partial<Record<string, number>> }>(
+  part: T,
+  keep: (id: number) => boolean,
+): T | undefined {
+  const out = Object.fromEntries(
+      Object.entries(part).filter(
+        ([k]) => k === "ids" || keep(part.ids[k] ?? 0),
+      ),
+    ) as T,
+    ids = Object.fromEntries(
+      Object.entries(part.ids).filter(([, id]) => keep(id!)),
+    );
+  return Object.keys(ids).length ? { ...out, ids } : undefined;
+}
 function narrowed(p: Principal, audience?: string[]): Principal {
   if (audience === undefined) return p;
   check(
@@ -1567,11 +1583,20 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
               asOf,
             },
           );
-          const allIds = [
-            ...res.memories,
-            ...(res.context ?? []),
-            ...res.open_questions,
-          ].map((m) => m.id);
+          const rows = [
+              ...res.memories,
+              ...(res.context ?? []),
+              ...res.open_questions,
+            ],
+            allIds = unique([
+              ...rows.map((m) => m.id),
+              // What is shown beside a hit answers to the same gate as the hit.
+              ...rows.flatMap((m) => [
+                ...Object.values(m.frame?.ids ?? {}),
+                ...Object.values(m.exchange?.ids ?? {}),
+                ...m.supporting.map((x) => x.id),
+              ]),
+            ]);
           const mapped = d.cell.mappedMemoryIds
             ? await d.cell.mappedMemoryIds(allIds)
             : new Set(allIds);
@@ -1602,6 +1627,13 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
             if (res.context)
               res.context = res.context.filter((m) => keep(m.id));
             res.open_questions = res.open_questions.filter((m) => keep(m.id));
+            for (const m of rows) {
+              m.supporting = m.supporting.filter((x) => keep(x.id));
+              if (m.frame) m.frame = kept(m.frame, keep);
+              if (m.exchange) m.exchange = kept(m.exchange, keep);
+              if (!m.frame) delete m.frame;
+              if (!m.exchange) delete m.exchange;
+            }
             if (!res.memories.length) {
               res.grounded = false;
               res.match_confidence = "none";

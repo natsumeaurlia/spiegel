@@ -685,7 +685,7 @@ function Recall({ scope }: Props) {
                     focus: v.focus,
                     rerank: v.rerank || undefined,
                     fill: !!v.fill || undefined,
-                    frame: !!v.frame || undefined,
+                    frame: v.exchange ? "exchange" : !!v.frame || undefined,
                     explain: true,
                   }),
             );
@@ -728,6 +728,9 @@ function Recall({ scope }: Props) {
             </label>
             <label>
               <input type="checkbox" name="frame" /> Adjacent frames
+            </label>
+            <label>
+              <input type="checkbox" name="exchange" /> Whole exchange
             </label>
             <label>
               <input type="checkbox" name="reflect" /> Reflect (2-step)
@@ -843,6 +846,7 @@ function Answer({ r }: { r: RecallResult }) {
             {(m.frame?.before || m.frame?.after) && (
               <Info title="Adjacent frame" v={m.frame} />
             )}
+            {m.exchange && <Info title="Exchange" v={m.exchange} />}
             <Info title="Fusion, reranking and excerpts" v={y} />
           </article>
         );
@@ -859,6 +863,7 @@ function Answer({ r }: { r: RecallResult }) {
               {(m.frame?.before || m.frame?.after) && (
                 <Info title="Adjacent frame" v={m.frame} />
               )}
+              {m.exchange && <Info title="Exchange" v={m.exchange} />}
             </article>
           ))}
         </>

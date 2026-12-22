@@ -79,6 +79,8 @@ export async function main(args: string[]) {
       rerank: string,
       fill: flag,
       frame: flag,
+      exchange: flag,
+      also: repeat,
       "frame-tokens": string,
       explain: flag,
       topic: string,
@@ -435,7 +437,8 @@ export async function main(args: string[]) {
           timeZone: v.tz,
           rerank: v.rerank,
           fill: v.fill || undefined,
-          frame: v.frame || undefined,
+          frame: v.exchange ? "exchange" : v.frame || undefined,
+          also: v.also?.map(scrubQuery),
           frameTokens: v["frame-tokens"]
             ? Number(v["frame-tokens"])
             : undefined,

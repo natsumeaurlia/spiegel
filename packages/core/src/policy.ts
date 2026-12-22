@@ -308,6 +308,14 @@ export const columns =
  (SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json,
  (SELECT json_group_array(json_object('type',source_type,'ref',source_ref,'version',source_version,'cited',json(iif(cited,'true','false')))) FROM sp_memory_sources s WHERE s.memory_id=m.id) sources_json,
  ((m.owner_ref IS NOT NULL AND EXISTS(SELECT 1 FROM sp_principals p WHERE p.ref=m.owner_ref AND p.state='suspended')) OR (m.authority='observed' AND m.proposed_by IS NOT NULL AND EXISTS(SELECT 1 FROM sp_principals p WHERE p.ref=m.proposed_by AND p.state='suspended'))) owner_suspended`);
+/** The type of the source a memory was cut from. */
+export const sourceTypeOf = (alias: string) =>
+  raw(
+    `(SELECT ${alias}s.source_type FROM sp_memory_sources ${alias}s WHERE ${alias}s.memory_id=${alias}.id AND ${alias}s.source_ref=${alias}.source_ref ORDER BY ${alias}s.cited DESC,${alias}s.source_type LIMIT 1)`,
+  );
+/** Rules count only while they hold, and a memory with a scheduled successor ends when that one starts. */
+export const holdsAt = (time: number) =>
+  sql`(m.valid_from IS NULL OR m.valid_from<=${time} OR m.kind NOT IN ('rule','denial','decision','exception')) AND (m.valid_until IS NULL OR m.valid_until>${time} OR (m.superseded_by IS NULL AND m.kind NOT IN ('rule','denial','decision','exception')))`;
 export function hasMemoryInjection(m: {
   title?: string | null;
   body?: string | null;

@@ -193,6 +193,7 @@ test("a chunk keeps its writer when the cron flushes it", async () => {
     messages: [
       { id: "c", role: "user", content: "The cobalt gate is in Kyoto" },
     ],
+    turnEnd: true,
   });
   expect(
     f.raw.query("SELECT seq_from,ref FROM sp_session_authors").all(),
@@ -955,7 +956,12 @@ INSERT INTO sp_memory_sources(memory_id,source_type,source_ref,visibility_key) S
     limit: 1,
     frame: true,
   });
-  expect(r.memories[0].frame).toEqual({ before: text(34), after: text(36) });
+  const { id } = r.memories[0];
+  expect(r.memories[0].frame).toEqual({
+    before: text(34),
+    after: text(36),
+    ids: { before: id - 1, after: id + 1 },
+  });
   expect(drilled.length).toBeGreaterThan(0);
   expect(drilled).not.toContain("ai");
 });

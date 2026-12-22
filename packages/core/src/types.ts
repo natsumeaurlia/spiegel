@@ -112,7 +112,12 @@ export interface Spiegel {
     p: Principal,
     req?: CommitListRequest,
   ): Promise<{ items: CommitView[]; next_cursor: string | null }>;
-  get(p: Principal, id: number): Promise<MemoryView | null>;
+  /** `around` also returns up to that many chunks on each side from the same conversation or document. */
+  get(
+    p: Principal,
+    id: number,
+    options?: { around?: number },
+  ): Promise<(MemoryView & { around?: NearbyChunk[] }) | null>;
   list(
     p: Principal,
     req: ListRequest,
@@ -355,6 +360,11 @@ export interface RetainInput {
 
 export interface RecallRequest {
   query: string;
+  /**
+   * Up to three other wordings of the same question, searched together with it. Use them for the language or the terms
+   * the records were written in: a question in Japanese finds little in English logs by its words.
+   */
+  also?: string[];
   referenceTime?: TimeInput;
   timeZone?: string;
   scope?: string[];
@@ -368,9 +378,15 @@ export interface RecallRequest {
   dedupe?: "source" | "none";
   /** Include non-admitted candidates in a separate `context` tier (up to `limit` or this count). */
   fill?: boolean | number;
-  /** Attach adjacent chunks from the same source as `frame: { before, after }` on top hits. */
-  frame?: boolean;
-  /** Approximate token budget for attached frames (default 1200, max 4000). */
+  /**
+   * `true` attaches adjacent chunks from the same source as `frame: { before, after }` on top hits. `"exchange"` returns one
+   * hit per exchange of a conversation, with the request it served, the reply that closed it and the next request.
+   */
+  frame?: boolean | "exchange";
+  /**
+   * Approximate token budget for what is attached beside the hits, max 4000. Neighbouring chunks get 1200 by default;
+   * with `frame: "exchange"` only `maxTokens` bounds the texts unless this is set.
+   */
   frameTokens?: number;
   /** Approximate token budget for emitted memories + context (optional; preserves whole bodies when spanPreserve is true). */
   maxTokens?: number;
@@ -666,6 +682,13 @@ export type MemoryRow = Omit<
   covered_by?: number | null;
 };
 
+/** A chunk stored just before or after another one from the same source. */
+export interface NearbyChunk {
+  id: number;
+  title: string;
+  body: string;
+  source_seq: number;
+}
 export interface MemoryView {
   id: number;
   version: number;
@@ -720,7 +743,19 @@ export interface RecalledMemory extends MemoryView {
     authority?: Authority;
     proposed_by?: string | null;
   }[];
-  frame?: { before?: string; after?: string };
+  /** `ids` names the memory each text comes from, here and in `exchange`. */
+  frame?: {
+    before?: string;
+    after?: string;
+    ids: { before?: number; after?: number };
+  };
+  /** The request this hit served, the reply that closed it and the next request, each cut to a few hundred characters. */
+  exchange?: {
+    prompt?: string;
+    answer?: string;
+    next?: string;
+    ids: { prompt?: number; answer?: number; next?: number };
+  };
   injection_warning: boolean;
 }
 

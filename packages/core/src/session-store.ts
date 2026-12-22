@@ -27,6 +27,12 @@ import {
   unique,
 } from "./text";
 import { now, store } from "./store";
+import {
+  exchangeAfter,
+  opensExchange,
+  splitExchanges,
+  type ExchangePart,
+} from "./sessions";
 import { settingsStatement, unpack, type SettingsRow } from "./settings";
 import { fold, redactSourceRef } from "./redact";
 
@@ -565,8 +571,13 @@ function messageOf(m: SessionMessageInput) {
 function matchExpr(q: string) {
   const t = queryTerms(q),
     parts: string[] = [];
-  for (const w of unique([...t.ident, ...t.body]).slice(0, 24)) {
-    const next = '"' + w.replaceAll('"', '""') + '"';
+  for (const [w, open] of [
+    ...unique([...t.ident, ...t.body])
+      .slice(0, 24)
+      .map((x) => [x, ""] as const),
+    ...t.starts.slice(0, 8).map((x) => [x, "*"] as const),
+  ]) {
+    const next = '"' + w.replaceAll('"', '""') + '"' + open;
     if (parts.join(" OR ").length + next.length + 4 < 512) parts.push(next);
   }
   return parts.join(" OR ");
@@ -574,7 +585,10 @@ function matchExpr(q: string) {
 
 interface FlushTurn extends SessionScanTurn {
   seq: number;
+  /** What was said, without the label and the tool lines. */
+  said: string;
   forceProposed: boolean;
+  unseen?: boolean;
 }
 interface FlushUnit {
   text: string;
@@ -584,6 +598,8 @@ interface FlushUnit {
   chunkIdx: number;
   isPartialTurn: boolean;
   forceProposed: boolean;
+  exchange?: number;
+  part?: ExchangePart;
 }
 
 function sliceLongTurn(t: FlushTurn, max: number): FlushUnit[] {
@@ -605,6 +621,30 @@ function sliceLongTurn(t: FlushTurn, max: number): FlushUnit[] {
     isPartialTurn: idx < parts.length - 1,
     forceProposed: t.forceProposed,
   }));
+}
+
+/** One unit per short exchange; a longer one keeps its request, its work and its last reply apart. */
+function exchangeUnits(
+  turns: FlushTurn[],
+  open: number | null,
+  unfinished: boolean,
+): FlushUnit[] {
+  return splitExchanges(turns, { open, unfinished }).map((u) => {
+    const own = turns.filter(
+      (t) => !t.unseen && t.seq >= u.startSeq && t.seq <= u.endSeq,
+    );
+    return {
+      text: u.text,
+      start: own[0].createdAt,
+      startSeq: u.startSeq,
+      endSeq: u.endSeq,
+      chunkIdx: u.piece,
+      isPartialTurn: u.partial,
+      forceProposed: own.some((t) => t.forceProposed),
+      exchange: u.exchange,
+      part: u.part,
+    };
+  });
 }
 
 function buildFlushUnits(
@@ -732,30 +772,57 @@ function buildFlushUnits(
 
 const FLUSH_LEASE_MS = 30000;
 
-function sliceFlushBatch(
-  rows: (TurnRow & { force_proposed: number })[],
-  maxSeq?: number,
-) {
+type FlushRow = TurnRow & { force_proposed: number; readable: number };
+/** Unflushed rows. One that may not be read, held for privacy or expired, comes without its text. */
+const flushRows = (time: number) => {
+  const readable = sql`(${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}))`;
+  return sql`t.seq,t.role,iif(${readable},t.content,'') content,iif(${readable},t.tool_calls_json,'[]') tool_calls_json,t.turn_end,t.created_at,${readable} readable,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed`;
+};
+
+const unseenAt = (seq: number): FlushTurn => ({
+  seq,
+  role: "user",
+  text: "",
+  said: "",
+  createdAt: 0,
+  forceProposed: false,
+  unseen: true,
+});
+/**
+ * The turns of one batch. A request that cannot be read leaves a mark, and so does a gap where turns were deleted: a reply
+ * after it answers the missing request, not the one before it.
+ */
+function sliceFlushBatch(rows: FlushRow[], maxSeq: number, after: number) {
   const turns: FlushTurn[] = [];
   let size = 0,
-    used = 0;
+    used = 0,
+    last = after;
   for (const r of rows) {
     if (used >= FLUSH_TURNS) break;
-    if (maxSeq !== undefined && r.seq > maxSeq) break;
+    if (r.seq > maxSeq) break;
     const text = render(r);
-    if (turns.length && size + text.length > FLUSH_CHARS) break;
+    if (size && size + text.length > FLUSH_CHARS) break;
+    if (r.seq > last + 1) turns.push(unseenAt(r.seq - 1));
+    last = r.seq;
     used++;
+    if (!r.readable && r.role === "user") turns.push(unseenAt(r.seq));
     size += text.length;
     if (text)
       turns.push({
         seq: r.seq,
         role: r.role,
         text,
+        said: r.content,
         createdAt: r.created_at,
         forceProposed: !!r.force_proposed,
       });
   }
-  return { turns, used };
+  const upto = batchUpto(rows, used, maxSeq);
+  if (upto > last) turns.push(unseenAt(upto));
+  // The client says when an exchange is over. Until then its reply may still come, in another flush.
+  const request = turns.findLast(opensExchange)?.seq ?? 0,
+    ended = rows.slice(0, used).some((r) => !!r.turn_end && r.seq >= request);
+  return { turns, used, upto, ended };
 }
 
 function batchUpto(
@@ -875,6 +942,7 @@ async function flushSession(
       maxSeqRes,
       settingsRes,
       authorsRes,
+      openRes,
     ] = await fd.db.batch([
       stmt(
         "session.reload",
@@ -894,7 +962,7 @@ async function flushSession(
       ),
       stmt(
         "session.unflushed",
-        sql`SELECT seq,role,content,tool_calls_json,created_at,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND t.seq<=coalesce((SELECT min(b.upto_seq) FROM sp_session_boundaries b WHERE b.session_pk=${s.id} AND b.upto_seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND b.upto_seq<=(SELECT last_seq FROM sp_sessions WHERE id=${s.id})),(SELECT last_seq FROM sp_sessions WHERE id=${s.id})) AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
+        sql`SELECT ${flushRows(time)} FROM sp_session_turns t WHERE t.session_pk=${s.id} AND t.seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND t.seq<=coalesce((SELECT min(b.upto_seq) FROM sp_session_boundaries b WHERE b.session_pk=${s.id} AND b.upto_seq>(SELECT flushed_seq FROM sp_sessions WHERE id=${s.id}) AND b.upto_seq<=(SELECT last_seq FROM sp_sessions WHERE id=${s.id})),(SELECT last_seq FROM sp_sessions WHERE id=${s.id})) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
       ),
       stmt(
         "session.max_seq",
@@ -904,6 +972,11 @@ async function flushSession(
       stmt(
         "session.authors",
         sql`SELECT seq_from,ref,kind,approves FROM sp_session_authors WHERE session_pk=${s.id} ORDER BY seq_from`,
+      ),
+      // The exchange an earlier flush left open goes on in this one.
+      stmt(
+        "session.open_exchange",
+        sql`SELECT open,by_exchange FROM sp_session_exchange WHERE session_pk=${s.id} LIMIT 1`,
       ),
     ]);
     const fresh = reloaded.rows[0] as
@@ -920,17 +993,22 @@ async function flushSession(
     result.flushedSeq = fresh.flushed_seq;
     const progress = progressRes.rows[0] as
       { turn_seq: number; chunk_index: number } | undefined;
-    const rows = turnsRes.rows as (TurnRow & { force_proposed: number })[];
+    const place = openRes.rows[0] as
+        { open: number | null; by_exchange: number } | undefined,
+      openExchange = place?.open ?? null;
+    const rows = turnsRes.rows as FlushRow[];
     // Held turns and tool results are passed over too, or the session would stay due forever.
     const boundaryList = (boundariesRes.rows as { upto_seq: number }[])
       .map((r) => r.upto_seq)
       .filter((seq) => seq > fresh.flushed_seq && seq <= fresh.last_seq);
     const activeWindow = boundaryList[0];
     const readEnd = activeWindow ?? fresh.last_seq;
-    const firstBatch = sliceFlushBatch(rows, readEnd);
-    const turns = firstBatch.turns;
-    const consumedRows = firstBatch.used;
-    const upto = batchUpto(rows, consumedRows, readEnd);
+    const {
+      turns,
+      used: consumedRows,
+      upto,
+      ended,
+    } = sliceFlushBatch(rows, readEnd, fresh.flushed_seq);
     type AuthorRow = {
       seq_from: number;
       ref: string;
@@ -941,7 +1019,7 @@ async function flushSession(
     const authorOf = (seq: number) =>
       authors.findLast((a) => a.seq_from <= seq) ?? null;
     // A chunk never mixes writers, or stopping one of them would hide or keep the words of the other.
-    const unitsOf = (all: FlushTurn[]) => {
+    const unitsOf = (all: FlushTurn[], ended: boolean) => {
       const runs: { author: AuthorRow | null; turns: FlushTurn[] }[] = [];
       for (const t of all) {
         const author = authorOf(t.seq),
@@ -955,16 +1033,33 @@ async function flushSession(
           last.turns.push(t);
         else runs.push({ author, turns: [t] });
       }
-      return runs.flatMap((r) =>
-        buildFlushUnits(r.turns, fresh.chunking).map((u) => ({
-          ...u,
-          author: r.author,
-        })),
-      );
+      let open = openExchange;
+      return runs.flatMap((r, k) => {
+        const units = byExchange
+          ? exchangeUnits(r.turns, open, !(ended && k === runs.length - 1))
+          : buildFlushUnits(
+              r.turns.filter((t) => !t.unseen),
+              fresh.chunking,
+            );
+        open = exchangeAfter(r.turns, open);
+        return units.map((u) => ({ ...u, author: r.author }));
+      });
     };
-    const allUnits = unitsOf(turns);
     const activeProgress =
       progress && progress.turn_seq > fresh.flushed_seq ? progress : undefined;
+    // A turn half stored before exchanges were recorded keeps the cuts it was started with, or a piece would be lost.
+    const byExchange =
+      fresh.chunking === "fixed" && !(activeProgress && !place?.by_exchange);
+    const allUnits = unitsOf(turns, ended);
+    /** Records where the exchange stands once the turns up to `seq` are stored, when `done` holds. */
+    const setOpen = (seq: number, done: SqlFragment) =>
+      put(
+        "session.open_exchange_set",
+        sql`INSERT INTO sp_session_exchange(session_pk,open,by_exchange) SELECT ${fresh.id},${exchangeAfter(
+          turns.filter((t) => t.seq <= seq),
+          openExchange,
+        )},${+byExchange} WHERE ${done} ON CONFLICT(session_pk) DO UPDATE SET open=excluded.open,by_exchange=excluded.by_exchange`,
+      );
     const units = activeProgress
       ? allUnits.filter(
           (u) =>
@@ -1157,11 +1252,11 @@ async function flushSession(
             // Reserve 3 calls: this page read + review_mark_flush batch + finally lock_release.
             if (d1Budget !== undefined && d1Budget - d1Calls < 3)
               check(false, "CONFLICT");
-            const pageRows = await read<TurnRow & { force_proposed: number }>(
+            const pageRows = await read<FlushRow>(
               fd.db,
               stmt(
                 "session.unflushed_page",
-                sql`SELECT seq,role,content,tool_calls_json,created_at,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${scanAfter} AND t.seq<=${fresh.last_seq} AND ${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}) ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
+                sql`SELECT ${flushRows(time)} FROM sp_session_turns t WHERE t.session_pk=${fresh.id} AND t.seq>${scanAfter} AND t.seq<=${fresh.last_seq} ORDER BY t.seq LIMIT ${FLUSH_TURNS}`,
               ),
             );
             if (!pageRows.length) {
@@ -1180,9 +1275,9 @@ async function flushSession(
               avail++;
           }
           const page = pendingRows.slice(0, Math.min(avail, FLUSH_TURNS));
-          const batch = sliceFlushBatch(page, ceiling);
+          const batch = sliceFlushBatch(page, ceiling, simSeq);
           pendingRows = pendingRows.slice(batch.used);
-          const batchUnits = unitsOf(batch.turns);
+          const batchUnits = unitsOf(batch.turns, batch.ended);
           if (batchUnits.length > 0) {
             const batchSeqStart = allocateSeqRange(
               simMaxSeq,
@@ -1204,7 +1299,7 @@ async function flushSession(
             }
             simMaxSeq = batchSeqStart + batchUnits.length - 1;
           }
-          simSeq = batchUpto(page, batch.used, ceiling);
+          simSeq = batch.upto;
           simBatch++;
         }
       }
@@ -1260,6 +1355,10 @@ async function flushSession(
         put(
           "session.boundary_clear",
           sql`DELETE FROM sp_session_boundaries WHERE session_pk=${fresh.id} AND upto_seq<=(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id}) AND (${active})`,
+        ),
+        setOpen(
+          upto,
+          sql`EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq=${upto}) AND (${active})`,
         ),
       ];
       const res = await fd.db.batch(batchStmts);
@@ -1331,6 +1430,18 @@ async function flushSession(
           run: "flush:" + fresh.id + ":" + nextBatch,
           author: u.author?.ref ?? null,
           actorIndependentKey: true,
+          ...(u.exchange !== undefined && u.part
+            ? {
+                exchange: {
+                  // The row's own ID: a session that is removed and made again under its name is another conversation.
+                  thread: "session:" + fresh.id,
+                  exchange: u.exchange,
+                  turn: u.startSeq,
+                  piece: u.chunkIdx,
+                  part: u.part,
+                },
+              }
+            : {}),
           extraGuard,
           afterReceipt: (_fresh, existing) =>
             u.isPartialTurn
@@ -1351,6 +1462,10 @@ async function flushSession(
                         ),
                       ]
                     : []),
+                  setOpen(
+                    curFlushedSeq,
+                    sql`EXISTS(SELECT 1 FROM sp_session_progress pr WHERE pr.session_pk=${fresh.id} AND pr.turn_seq=${u.startSeq} AND pr.chunk_index=${u.chunkIdx + 1}) AND (${active})`,
+                  ),
                 ]
               : [
                   put(
@@ -1382,6 +1497,10 @@ async function flushSession(
                         "session.boundary_clear",
                         sql`DELETE FROM sp_session_boundaries WHERE session_pk=${fresh.id} AND upto_seq<=(SELECT flushed_seq FROM sp_sessions WHERE id=${fresh.id}) AND (${active})`,
                       ),
+                  setOpen(
+                    nextFlushedSeq,
+                    sql`EXISTS(SELECT 1 FROM sp_sessions sx WHERE sx.id=${fresh.id} AND sx.flushed_seq=${nextFlushedSeq}) AND (${active})`,
+                  ),
                 ],
           onAfterResults: (afterRes) => {
             if (!u.isPartialTurn) {

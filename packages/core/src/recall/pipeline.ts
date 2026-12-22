@@ -1,4 +1,11 @@
-import { balancedPool, frameTurn } from "../sessions";
+import {
+  balancedPool,
+  clipWeight,
+  frameTurn,
+  requestIn,
+  weigh,
+  type ExchangePart,
+} from "../sessions";
 import { expand } from "./graph";
 import type {
   SpiegelDeps,
@@ -21,6 +28,9 @@ import {
   columns,
   safeTerms,
   scrub,
+  hasMemoryInjection,
+  holdsAt,
+  sourceTypeOf,
   type Row,
 } from "../policy";
 import { now, scopeClause, clean } from "../store";
@@ -115,18 +125,37 @@ export interface SearchOptions {
   /** Set by the retry when a hard time window left nothing: the window then only ranks. */
   soft?: boolean;
 }
-function match(column: string, terms: string[], strict = false) {
+/** `starts` are matched by prefix, after the whole terms. */
+function match(
+  column: string,
+  terms: string[],
+  strict = false,
+  starts: string[] = [],
+) {
   const parts: string[] = [];
-  for (const w of terms.slice(0, strict ? 8 : 24)) {
+  for (const [w, open] of [
+    ...terms.slice(0, strict ? 8 : 40).map((x) => [x, false] as const),
+    ...starts.slice(0, 8).map((x) => [x, true] as const),
+  ]) {
     const next =
       '"' +
       w.replaceAll('"', '""') +
       '"' +
-      (strict && /^[a-z]{4,}$/.test(w) ? "*" : "");
-    if (next.length + parts.join(" OR ").length < 512) parts.push(next);
+      (open || (strict && /^[a-z]{4,}$/.test(w)) ? "*" : "");
+    if (next.length + parts.join(" OR ").length < 1024) parts.push(next);
   }
   return parts.length ? column + " : (" + parts.join(" OR ") + ")" : "";
 }
+/** What a reader pays for a text: about a token for four Latin characters or for one Japanese or Chinese character. */
+const readerCost = (s: string) =>
+  (s.length + ((weigh(s) - s.length) / 0.72) * 3) / 4;
+const readerTokens = (s: string) => Math.ceil(readerCost(s));
+type Exchange = {
+  thread: string;
+  key: string;
+} & Partial<Record<"prompt" | "answer" | "next", { id: number; text: string }>>;
+/** How much of a request or reply is shown beside a hit. */
+const EXCHANGE_CLIP = 600;
 export async function recall(
   d: SpiegelDeps,
   p: Principal,
@@ -144,9 +173,15 @@ export async function recall(
       (req.fill === undefined ||
         typeof req.fill === "boolean" ||
         (Number.isInteger(req.fill) && req.fill >= 1 && req.fill <= 50)) &&
-      (req.frame === undefined || typeof req.frame === "boolean") &&
+      (req.frame === undefined ||
+        typeof req.frame === "boolean" ||
+        req.frame === "exchange") &&
       (req.maxTokens === undefined ||
-        (Number.isInteger(req.maxTokens) && req.maxTokens > 0)),
+        (Number.isInteger(req.maxTokens) && req.maxTokens > 0)) &&
+      (req.also === undefined ||
+        (Array.isArray(req.also) &&
+          req.also.length <= 3 &&
+          req.also.every((x) => typeof x === "string" && x.length <= 1024))),
   );
   const cap =
     req.maxTokens === undefined
@@ -178,8 +213,23 @@ export async function recall(
   const hasDeadlineRoom = (reserveMs = 50) =>
     deadlineMs === undefined ||
     globalThis.performance.now() - start < deadlineMs - reserveMs;
-  const terms = queryTerms(intent.cleanedQuery),
-    names = terms.names.filter((n) => n && n.length <= 110);
+  // Other wordings of the question search beside it. One that looks private is left out.
+  const also = (req.also ?? [])
+      .map((x) => scrub(d.privacy, t, x))
+      .filter((x) => x.state !== "held" && x.text.trim())
+      .map((x) => x.text),
+    wordings = [
+      intent.cleanedQuery,
+      ...also.map((x) => parseTimeIntent(x, ref, tz).cleanedQuery),
+    ].map(queryTerms),
+    terms = {
+      ident: unique(wordings.flatMap((x) => x.ident)),
+      body: unique(wordings.flatMap((x) => x.body)),
+      names: unique(wordings.flatMap((x) => x.names)),
+    },
+    starts = unique(wordings.flatMap((x) => x.starts)),
+    names = terms.names.filter((n) => n && n.length <= 110),
+    asked = [q, ...also].join("\n");
   const explain: RecallExplain = {
     query: {
       ident_terms: terms.ident,
@@ -241,8 +291,11 @@ export async function recall(
     v: T,
     force = false,
   ) {
-    const cost = Math.ceil((v.title.length + v.body.length) / 4),
-      room = (cap - spent) * 4 - v.title.length;
+    const cost = readerTokens(v.title + v.body),
+      room =
+        Math.floor(
+          ((cap - spent) * v.body.length) / (readerCost(v.body) || 1),
+        ) - v.title.length;
     if (spent + cost <= cap) spent += cost;
     else if (req.spanPreserve === false && room >= 200) {
       spent = cap;
@@ -353,9 +406,17 @@ export async function recall(
     ),
     ...plan.statements,
   ];
+  // "絵はどこ" leaves one short noun, which the index holds only at the start of longer terms. It is written "絵*".
+  const openers = unique(
+    wordings.flatMap((x) =>
+      x.body.length || x.ident.length ? [] : x.starts.slice(0, 4),
+    ),
+  );
   const stats = stmt(
     "terms.df",
-    sql`SELECT term,doc FROM sp_memory_fts_vocab WHERE term IN ${ids(units)} LIMIT 100`,
+    openers.length
+      ? sql`SELECT term,doc FROM sp_memory_fts_vocab WHERE term IN ${ids(units)} UNION ALL SELECT k.value||'*',sum(v.doc) FROM json_each(${JSON.stringify(openers)}) k CROSS JOIN sp_memory_fts_vocab v WHERE v.term>=k.value AND v.term<k.value||char(1114111) GROUP BY k.value LIMIT 300`
+      : sql`SELECT term,doc FROM sp_memory_fts_vocab WHERE term IN ${ids(units)} LIMIT 300`,
   );
   let batch;
   try {
@@ -447,11 +508,20 @@ export async function recall(
   const weight = (u: string) => (hasIdf ? idf(n, df.get(u) ?? 0) : 1);
   const pick = (words: string[]) => {
     const a = words.filter((u) => (df.get(u) ?? 0) <= n / 2);
+    // A word no memory holds matches nothing, so it only gets the room the others leave.
+    const absent = (u: string) => Number(hasIdf && !df.get(u));
     return (a.length >= 2 ? a : words)
-      .sort((a, b) => weight(b) - weight(a))
+      .sort((x, y) => absent(x) - absent(y) || weight(y) - weight(x))
       .slice(0, 12);
   };
-  const body = pick(terms.body),
+  // Every word that some memory holds, so a question is matched on all of it and not on its rarest few.
+  const known = terms.body.filter((u) => (df.get(u) ?? 0) > 0),
+    telling = known.filter((u) => (df.get(u) ?? 0) <= n / 2),
+    wide = (
+      telling.length >= 2 ? telling : known.length ? known : terms.body
+    ).slice(0, 40);
+  const bodies = wordings.map((x) => pick(x.body)),
+    body = unique(bodies.flat()),
     ident = pick(
       unique([...terms.ident, ...names.map((n) => n.replaceAll(" ", ""))]),
     );
@@ -475,11 +545,7 @@ export async function recall(
     if (!req.include?.historical)
       lifecycleAllowed.push(raw("m.lifecycle!='historical'"));
     if (!req.include?.superseded)
-      lifecycleAllowed.push(
-        raw("m.lifecycle!='superseded'"),
-        // Rules count only while they hold, and a memory with a scheduled successor ends when that one starts.
-        sql`(m.valid_from IS NULL OR m.valid_from<=${time} OR m.kind NOT IN ('rule','denial','decision','exception')) AND (m.valid_until IS NULL OR m.valid_until>${time} OR (m.superseded_by IS NULL AND m.kind NOT IN ('rule','denial','decision','exception')))`,
-      );
+      lifecycleAllowed.push(raw("m.lifecycle!='superseded'"), holdsAt(time));
   }
   const allowed = [
     shown(),
@@ -530,72 +596,20 @@ export async function recall(
     ),
   );
   const legacyReads = !!c.runtime?.legacyReads || unread + c.gate.listK > 120;
-  const totalBodyDf = body.reduce((a, u) => a + (df.get(u) ?? 0), 0);
-  const looseBody = (() => {
-    if (legacyReads || df.size === 0 || body.length <= 2 || totalBodyDf <= 1500)
-      return body;
-    const sorted = body
-      .filter((u) => (df.get(u) ?? 0) > 0)
-      .sort((a, b) => (df.get(a) ?? 0) - (df.get(b) ?? 0));
-    if (!sorted.length) return body;
-    const needCount = Math.ceil(enoughShare(body.length) * body.length);
-    const pigeon = sorted.slice(
-      0,
-      Math.max(1, sorted.length - Math.max(0, needCount - 1)),
-    );
-    let lSum = 0;
-    return pigeon.filter((t, idx) => {
-      const d = df.get(t) ?? 0;
-      if (idx >= 2 && lSum + d > 1500) return false;
-      lSum += d;
-      return true;
-    });
-  })();
-  const ftsCap = legacyReads
-    ? Math.max(150, c.gate.listK * 3)
-    : Math.max(120, c.gate.listK * 2);
-  const looseCap = legacyReads
-    ? Math.max(160, c.gate.listK * 3)
-    : Math.max(120, c.gate.listK * 2);
-  const need = Math.ceil(enoughShare(body.length) * body.length);
-  const ftIdent = match("ident_tokens", ident);
-  const ftStrict = match("body_tokens", body, true);
-  const ftLoose = match("body_tokens", looseBody);
-  const combinedBody = !legacyReads && !!ftStrict && ftStrict === ftLoose;
   for (const [leg, ft] of [
-    ["ident", ftIdent],
-    ["body_strict", ftStrict],
-    ["body_loose", ftLoose],
-  ]) {
-    if (!ft) continue;
-    if (leg === "body_loose" && combinedBody) continue;
-    if (legacyReads) {
-      const share =
-        leg === "body_loose"
-          ? sql`(SELECT count(*) FROM json_each(${JSON.stringify(body)}) j WHERE instr(' '||f.body_tokens||' ',' '||j.value||' ')>0)>=${need}`
-          : raw("1");
+    ["ident", match("ident_tokens", ident)],
+    ...unique(bodies.map((x) => match("body_tokens", x, true))).map((x) => [
+      "body_strict",
+      x,
+    ]),
+    ["body_loose", match("body_tokens", wide, false, starts)],
+  ])
+    // `ORDER BY f.rank` walks the matches best first and stops at the limit. `bm25()` in its place reads every match.
+    if (ft)
       add(
-        leg,
-        sql`SELECT m.id,-bm25(sp_memory_fts) score${raw(lazy ? ",f.ident_tokens,f.body_tokens" : "")} FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${ft} AND ${share} AND ${where} ORDER BY score DESC LIMIT ${c.gate.listK}`,
+        leg!,
+        sql`SELECT m.id,-f.rank score${raw(lazy ? ",f.ident_tokens,f.body_tokens" : "")} FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${ft} AND ${where} ORDER BY f.rank LIMIT ${c.gate.listK}`,
       );
-    } else if (leg === "body_strict" && combinedBody) {
-      const capBoth = Math.max(ftsCap, looseCap);
-      add(
-        "body_strict",
-        sql`WITH h AS MATERIALIZED (SELECT rowid id,-bm25(sp_memory_fts) score${raw(lazy ? ",ident_tokens" : "")},body_tokens FROM sp_memory_fts WHERE sp_memory_fts MATCH ${ftStrict} ORDER BY bm25(sp_memory_fts) LIMIT ${capBoth}) SELECT m.id,h.score${raw(lazy ? ",h.ident_tokens,h.body_tokens" : "")},((SELECT count(*) FROM json_each(${JSON.stringify(body)}) j WHERE instr(' '||h.body_tokens||' ',' '||j.value||' ')>0)>=${need}) loose_ok FROM h CROSS JOIN sp_memories m ON m.id=h.id WHERE ${where} ORDER BY h.score DESC LIMIT ${capBoth}`,
-      );
-    } else if (leg === "body_loose") {
-      add(
-        leg,
-        sql`WITH h AS MATERIALIZED (SELECT rowid id,-bm25(sp_memory_fts) score${raw(lazy ? ",ident_tokens" : "")},body_tokens FROM sp_memory_fts WHERE sp_memory_fts MATCH ${ft} ORDER BY bm25(sp_memory_fts) LIMIT ${looseCap}),g AS MATERIALIZED (SELECT id,score${raw(lazy ? ",ident_tokens,body_tokens" : "")} FROM h WHERE (SELECT count(*) FROM json_each(${JSON.stringify(body)}) j WHERE instr(' '||h.body_tokens||' ',' '||j.value||' ')>0)>=${need}) SELECT m.id,g.score${raw(lazy ? ",g.ident_tokens,g.body_tokens" : "")} FROM g CROSS JOIN sp_memories m ON m.id=g.id WHERE ${where} ORDER BY g.score DESC LIMIT ${c.gate.listK}`,
-      );
-    } else {
-      add(
-        leg,
-        sql`WITH h AS MATERIALIZED (SELECT rowid id,-bm25(sp_memory_fts) score${raw(lazy ? ",ident_tokens,body_tokens" : "")} FROM sp_memory_fts WHERE sp_memory_fts MATCH ${ft} ORDER BY bm25(sp_memory_fts) LIMIT ${ftsCap}) SELECT m.id,h.score${raw(lazy ? ",h.ident_tokens,h.body_tokens" : "")} FROM h CROSS JOIN sp_memories m ON m.id=h.id WHERE ${where} ORDER BY h.score DESC LIMIT ${c.gate.listK}`,
-      );
-    }
-  }
   if (Object.keys(tags.weights).length)
     add(
       "tag",
@@ -621,7 +635,7 @@ export async function recall(
   // The reranker's tokens are reserved only when it runs, from what is actually sent.
   const upfront = Number(dense && !lazy) + Number(rerank) + Number(agent);
   const budget =
-    upfront > 0 && (await reserve(db, s, time, true, q.length, upfront));
+    upfront > 0 && (await reserve(db, s, time, true, asked.length, upfront));
   if (upfront > 0) {
     explain.d1_round_trips++;
     if (!budget) {
@@ -666,16 +680,20 @@ export async function recall(
     }
   };
   const vectorLeg = async (partitions: string[]) => {
-    const [v] = await d.embedder!.embed([q], "query");
+    const vs = await d.embedder!.embed([q, ...also], "query");
+    const seen = new Set<string>();
     return (
       await Promise.all(
-        partitions.map((partition) =>
-          d.vectors!.query(v, { partition, topK: c.gate.listK }),
+        vs.flatMap((v) =>
+          partitions.map((partition) =>
+            d.vectors!.query(v, { partition, topK: c.gate.listK }),
+          ),
         ),
       )
     )
       .flat()
       .sort((a, b) => b.score - a.score)
+      .filter((x) => !seen.has(x.id) && seen.add(x.id))
       .slice(0, c.gate.listK);
   };
   const agentLeg = async (partitions: string[]) =>
@@ -803,23 +821,6 @@ export async function recall(
             );
         }
       }
-    } else if (combinedBody && queries[i].name === "leg.body_strict") {
-      const rows = r.rows as (Hit & Tokens & { loose_ok: number })[];
-      const strip = (x: Hit & Tokens & { loose_ok: number }): Hit & Tokens => ({
-        id: x.id,
-        score: x.score,
-        ...(x.body_tokens !== undefined
-          ? { ident_tokens: x.ident_tokens, body_tokens: x.body_tokens }
-          : {}),
-      });
-      collect("body_strict", rows.slice(0, c.gate.listK).map(strip));
-      collect(
-        "body_loose",
-        rows
-          .filter((x) => x.loose_ok)
-          .slice(0, c.gate.listK)
-          .map(strip),
-      );
     } else collect(queries[i].name.slice(4), r.rows as Hit[]);
   }
   const useCombinedDf =
@@ -845,26 +846,57 @@ export async function recall(
       ? 0
       : Math.min(scopeStats.docs, df.get(u) ?? scopeStats.docs));
   const scored = unique([...body, ...terms.ident]);
+  const told = new Set<string>();
+  const asks = wordings.flatMap((w, i) => {
+    const units = unique([...bodies[i], ...w.ident]),
+      keys = units.length ? units : w.starts.slice(0, 4).map((x) => x + "*"),
+      same = [...keys].sort().join(" ");
+    // A wording with no words of its own, or the same ones again, is not another reading of the question.
+    if (i && (!same || told.has(same))) return [];
+    told.add(same);
+    const weights = new Map(
+      keys.map((u) => [u, weight(u) * (w.ident.includes(u) ? 2 : 1)]),
+    );
+    return [
+      {
+        weights,
+        sum: [...weights.values()].reduce((a, b) => a + b, 0) || 1,
+        lone:
+          weights.size === 1 ||
+          (w.body.length === 1 && w.ident.length > 0 && w.names.length <= 1),
+      },
+    ];
+  });
   const weights = new Map(
-    scored.map((u) => [u, weight(u) * (terms.ident.includes(u) ? 2 : 1)]),
-  );
-  const sum = [...weights.values()].reduce((a, b) => a + b, 0) || 1;
-  /** How much of the query a memory holds and how likely that is by chance. */
-  const measure = (m: Tokens) => {
-    const words = new Set((m.ident_tokens + " " + m.body_tokens).split(" "));
-    const shared = [...weights.keys()].filter((u) => words.has(u));
-    return {
-      words,
-      shared,
-      cov: shared.reduce((a, u) => a + weights.get(u)!, 0) / sum,
-      lnE: lnChance(
-        shared,
-        unitDf,
-        scopeStats.docs,
-        Math.max(1, countTokens(m.ident_tokens) + countTokens(m.body_tokens)) /
-          avgTokens,
+      asks.flatMap((x) =>
+        [...x.weights].map(([u, v]) => [u.replace(/\*$/, ""), v]),
       ),
-    };
+    ),
+    timeOnly = !asks[0]!.weights.size;
+  /** How much of the question a memory holds in each wording, and how likely that is by chance. The best fit comes with it. */
+  const measure = (m: Tokens) => {
+    const words = new Set((m.ident_tokens + " " + m.body_tokens).split(" ")),
+      holds = (u: string) =>
+        u.endsWith("*")
+          ? [...words].some((w) => w.startsWith(u.slice(0, -1)))
+          : words.has(u),
+      length =
+        Math.max(1, countTokens(m.ident_tokens) + countTokens(m.body_tokens)) /
+        avgTokens;
+    const readings = asks.map((ask, i) => {
+      const shared = [...ask.weights.keys()].filter(holds);
+      return {
+        ask,
+        shared,
+        cov: shared.reduce((a, u) => a + ask.weights.get(u)!, 0) / ask.sum,
+        // Each other wording is one more try at a lucky match. The question itself is judged as if it came alone.
+        lnE:
+          lnChance(shared, unitDf, scopeStats.docs, length) +
+          (i ? Math.log(asks.length) : 0),
+      };
+    });
+    const [best] = [...readings].sort((a, b) => a.lnE - b.lnE || b.cov - a.cov);
+    return { words, readings, ...best! };
   };
   // A match far rarer than chance with a clear lead over the next one leaves dense nothing to add.
   const settled = () => {
@@ -883,7 +915,7 @@ export async function recall(
     if (!hasDeadlineRoom()) {
       out.degraded.dense = true;
     } else {
-      const denseBudget = await reserve(db, s, time, true, q.length, 1);
+      const denseBudget = await reserve(db, s, time, true, asked.length, 1);
       explain.d1_round_trips++;
       if (!denseBudget) out.degraded.dense = true;
       else {
@@ -1003,57 +1035,57 @@ export async function recall(
   const build = (x: Detail) => {
     const m = rows.get(x.id);
     if (!m) return [];
-    const { words, shared, cov, lnE: chance } = measure(m);
-    const rare = shared.filter(
-      (u) =>
-        (!c.gate.rareDfMax || (df.get(u) ?? 0) <= c.gate.rareDfMax) &&
-        (hasIdf
-          ? weight(u) >= c.gate.rareIdf
-          : u.length >= 4 || /[一-龥ぁ-ん]/.test(u)),
-    );
+    const { words, shared, cov, ask, lnE: chance, readings } = measure(m);
     const leg = (l: string) => x.legs.find((y) => y.leg === l);
     const rank = leg("dense")?.rank ?? Infinity,
       moderate = rank <= gap.moderate;
-    const nonTag = (lnE = x.ln_e ?? Infinity) => {
-      if (gateV2)
-        return admit({
-          tag: 0,
-          lnE,
-          coverage: cov,
-          denseRank: rank,
-          regime: gap.regime,
-          strongPrefix: gap.strong,
-          loneIdent:
-            (weights.size === 1 ||
-              (terms.body.length === 1 &&
-                terms.ident.length > 0 &&
-                terms.names.length <= 1)) &&
-            !!leg("ident") &&
-            cov === 1,
-          temporalOnly: !weights.size && !!leg("temporal"),
-        });
+    /** The strongest rule any one wording meets. What several of them hold together proves nothing. */
+    const nonTag = (): "R2" | "R3" | "R4" | "R5" | null => {
+      const met = readings.map(({ ask, shared, cov, lnE }) => {
+        const alone = ask.lone && !!leg("ident") && cov === 1,
+          byTime = timeOnly && !!leg("temporal");
+        if (gateV2)
+          return admit({
+            tag: 0,
+            lnE,
+            coverage: cov,
+            denseRank: rank,
+            regime: gap.regime,
+            strongPrefix: gap.strong,
+            // A lone identifier names what the caller wants even when a small corpus mentions it often.
+            loneIdent: alone,
+            temporalOnly: byTime,
+          });
+        const rare = shared.filter(
+          (u) =>
+            (!c.gate.rareDfMax || (df.get(u) ?? 0) <= c.gate.rareDfMax) &&
+            (hasIdf
+              ? weight(u) >= c.gate.rareIdf
+              : u.length >= 4 || /[一-龥ぁ-ん]/.test(u)),
+        );
+        if (
+          (rare.length &&
+            cov >= enoughShare(ask.weights.size) &&
+            (ask.weights.size === 1 ||
+              shared.length >= 2 ||
+              leg("body_strict"))) ||
+          alone ||
+          byTime
+        )
+          return "R2";
+        if (rank <= gap.strong) return "R3";
+        if (
+          rare.length &&
+          (moderate ||
+            (leg("ident") && rare.some((u) => terms.ident.includes(u))))
+        )
+          return "R4";
+        return null;
+      });
+      for (const rule of ["R2", "R3", "R4"] as const)
+        if (met.includes(rule)) return rule;
       if (
-        (rare.length &&
-          cov >= enoughShare(weights.size) &&
-          (weights.size === 1 || shared.length >= 2 || leg("body_strict"))) ||
-        // A lone identifier names what the caller wants even when a small corpus mentions it often.
-        ((weights.size === 1 ||
-          (terms.body.length === 1 &&
-            terms.ident.length > 0 &&
-            terms.names.length <= 1)) &&
-          leg("ident") &&
-          cov === 1) ||
-        (!weights.size && leg("temporal"))
-      )
-        return "R2";
-      if (rank <= gap.strong) return "R3";
-      if (
-        rare.length &&
-        (moderate ||
-          (leg("ident") && rare.some((u) => terms.ident.includes(u))))
-      )
-        return "R4";
-      if (
+        !gateV2 &&
         rescue.has(x.id) &&
         (moderate || cov > 0 || rescue.get(x.id)! >= 2) &&
         rescued < Math.ceil(limit / 3)
@@ -1063,29 +1095,15 @@ export async function recall(
     };
     if (gateV2) {
       x.ln_e = Number.isFinite(chance) ? chance : null;
-      x.rule = admit({
-        tag: leg("tag")?.raw ?? 0,
-        lnE: chance,
-        coverage: cov,
-        denseRank: rank,
-        regime: gap.regime,
-        strongPrefix: gap.strong,
-        loneIdent:
-          (weights.size === 1 ||
-            (terms.body.length === 1 &&
-              terms.ident.length > 0 &&
-              terms.names.length <= 1)) &&
-          !!leg("ident") &&
-          cov === 1,
-        temporalOnly: !weights.size && !!leg("temporal"),
-      });
-      if (x.rule === "R1") fallbackRule.set(x.id, nonTag(chance));
+      const rule = nonTag();
+      x.rule = (leg("tag")?.raw ?? 0) >= 0.5 ? "R1" : rule;
+      if (x.rule === "R1") fallbackRule.set(x.id, rule);
     } else if (options.baseline)
       x.rule = options.baseline(
         n,
         rank,
         leg("dense")?.raw ?? 0,
-        shared.length / (weights.size || 1),
+        shared.length / (ask.weights.size || 1),
         !!leg("ident"),
       )
         ? "R2"
@@ -1266,14 +1284,14 @@ export async function recall(
     const allowed =
       pairs.length > 0 &&
       hasDeadlineRoom() &&
-      (await reserve(db, s, time, true, tokens + q.length, 0));
+      (await reserve(db, s, time, true, tokens + asked.length, 0));
     if (pairs.length && !hasDeadlineRoom()) out.degraded.rerank = true;
     if (pairs.length) explain.d1_round_trips++;
     if (pairs.length && !allowed) out.degraded.rerank = true;
     if (allowed)
       try {
         const scores = await d.reranker!.rank(
-          q,
+          asked,
           pairs.map((x) => x.text),
         );
         check(
@@ -1462,6 +1480,121 @@ export async function recall(
     for (const m of extra.rows as Row[]) rows.set(m.id, m);
     explain.d1_round_trips++;
   }
+  const tail = req.fill
+    ? mmr(
+        candidates
+          .filter(
+            (x) =>
+              !x.rule &&
+              !drilled.has(x.id) &&
+              !(
+                cal &&
+                c.gate.logitFloor !== null &&
+                x.rerank_logit !== null &&
+                x.rerank_logit < c.gate.logitFloor - 1e-6
+              ),
+          )
+          .sort((a, b) => b.score - a.score),
+        c.mmr.lambda,
+        60,
+      )
+    : [];
+  const frameWhere = and(
+    shown(),
+    scopeClause(req.scope),
+    clean,
+    raw("m.origin NOT IN ('dream','digest','ai')"),
+    tags.filterPredicate,
+    ...lifecycleAllowed,
+  );
+  const exchanges = new Map<number, Exchange>();
+  if (req.frame === "exchange" && selected.length + tail.length) {
+    const at = JSON.stringify(
+      [...selected, ...tail].slice(0, 40).map((x) => x.id),
+    );
+    const [own, found] = await db.batch([
+      stmt(
+        "recall.exchange_of",
+        sql`SELECT memory_id id,thread,exchange FROM json_each(${at}) j CROSS JOIN sp_memory_exchange e ON e.memory_id=j.value`,
+      ),
+      stmt(
+        "recall.exchange",
+        sql`SELECT j.value tid,m.id,x.exchange,x.part,m.title,m.body,m.canonical_name,m.aliases,(SELECT r.tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json,(SELECT h.context_header FROM sp_memory_context h WHERE h.memory_id=m.id) context_header FROM json_each(${at}) j CROSS JOIN sp_memory_exchange e ON e.memory_id=j.value CROSS JOIN sp_memories s ON s.id=e.memory_id CROSS JOIN sp_memory_exchange x ON x.thread=e.thread AND x.exchange IN (e.exchange,(SELECT min(n.exchange) FROM sp_memory_exchange n WHERE n.thread=e.thread AND n.exchange>e.exchange)) CROSS JOIN sp_memories m ON m.id=x.memory_id WHERE x.piece=0 AND x.part<>'work' AND x.memory_id<>e.memory_id AND m.scope_key=s.scope_key AND m.source_ref IS s.source_ref AND ${sourceTypeOf("m")} IS ${sourceTypeOf("s")} AND (m.authority<>'observed' OR m.proposed_by IS s.proposed_by) AND ${frameWhere} ORDER BY j.key,x.exchange,x.turn LIMIT 400`,
+        "visible",
+      ),
+    ]);
+    explain.d1_round_trips++;
+    const place = new Map<number, number>();
+    for (const r of own!.rows as {
+      id: number;
+      thread: string;
+      exchange: number;
+    }[]) {
+      place.set(r.id, r.exchange);
+      exchanges.set(r.id, {
+        thread: r.thread,
+        key: JSON.stringify([r.thread, r.exchange]),
+      });
+    }
+    for (const r of found!.rows as {
+      tid: number;
+      id: number;
+      exchange: number;
+      part: ExchangePart;
+      title: string;
+      body: string;
+      canonical_name: string | null;
+      aliases: string;
+      tags_json: string | null;
+      context_header: string | null;
+    }[]) {
+      const ex = exchanges.get(r.tid);
+      if (
+        !ex ||
+        hasMemoryInjection({
+          ...r,
+          aliases: [r.aliases],
+          tags: [r.tags_json ?? ""],
+        })
+      )
+        continue;
+      const text = clipWeight(
+        r.part === "whole" ? requestIn(r.body) : r.body,
+        EXCHANGE_CLIP,
+      );
+      if (r.exchange !== place.get(r.tid)) {
+        if (r.part !== "answer") ex.next ??= { id: r.id, text };
+      }
+      // A request stored before its reply came is a whole of its own.
+      else if (r.part !== "answer") ex.prompt ??= { id: r.id, text };
+      // An exchange stored in several flushes has a last reply for each; the latest one closes it.
+      else ex.answer = { id: r.id, text };
+    }
+  }
+  const shownTexts = new Set<string>();
+  // Set by the caller, `frameTokens` bounds what comes beside the hits. `maxTokens` bounds everything.
+  let beside = req.frameTokens === undefined ? Infinity : frameTokens;
+  /** What the reader needs beside the hit, as far as the budget goes and without repeating what is already shown. */
+  const surround = (item: RecalledMemory) => {
+    const ex = exchanges.get(item.id);
+    if (!ex) return;
+    const out: NonNullable<RecalledMemory["exchange"]> = { ids: {} };
+    for (const k of ["prompt", "answer", "next"] as const) {
+      const part = ex[k];
+      if (!part) continue;
+      const same = ex.thread + "\n" + part.text,
+        cost = readerTokens(part.text);
+      if (shownTexts.has(same) || cost > beside || spent + cost > cap) continue;
+      spent += cost;
+      beside -= cost;
+      shownTexts.add(same);
+      out[k] = part.text;
+      out.ids[k] = part.id;
+    }
+    if (Object.keys(out.ids).length) item.exchange = out;
+  };
+  const sourceKey = (id: number, ref: string | null) =>
+    exchanges.get(id)?.key ?? ref ?? "#" + id;
   const sources = new Map<string, RecalledMemory>(),
     admittedSources = new Set<string>(),
     emitted = new Set<number>();
@@ -1496,8 +1629,9 @@ export async function recall(
   for (const x of selected) {
     if (emitted.has(x.id)) continue;
     const full = view(x.m),
-      source = full.source_ref ?? "#" + full.id,
+      source = sourceKey(full.id, full.source_ref),
       prev = sources.get(source);
+    if (prev && exchanges.has(x.id)) continue;
     if (prev && req.dedupe !== "none") {
       support(prev, x.id, full.body, full.authority, full.proposed_by);
       continue;
@@ -1552,7 +1686,7 @@ export async function recall(
         evidence: "graph",
         match_legs: ["companion"],
         conflicts: [x.id],
-        denied_by: [],
+        denied_by: full.kind === "denial" ? [x.id] : [],
         supporting: [],
       };
       const otherSource = m.source_ref ?? "#" + m.id;
@@ -1561,37 +1695,28 @@ export async function recall(
       if (x.rule) admittedSources.add(evidenceKey(m));
       out.memories.push(other);
     }
+    // What denies or limits the hit is paid for first.
+    surround(item);
   }
   if (req.fill) {
     const fillLimit = req.fill === true ? limit : bounded(req.fill, 1, 50);
-    const floor = c.gate.logitFloor;
-    const ungrounded = candidates
-      .filter(
-        (x) =>
-          !x.rule &&
-          !drilled.has(x.id) &&
-          !(
-            cal &&
-            floor !== null &&
-            x.rerank_logit !== null &&
-            x.rerank_logit < floor - 1e-6
-          ),
-      )
-      .sort((a, b) => b.score - a.score);
-    const tail = mmr(ungrounded, c.mmr.lambda, 60);
     const ctxOut: RecalledMemory[] = [];
     const ctxSources = new Set<string>(sources.keys());
     for (const x of tail) {
       if (ctxOut.length >= fillLimit) break;
       if (emitted.has(x.id)) continue;
       const full = view(x.m),
-        source = full.source_ref ?? "#" + full.id;
-      if (req.dedupe !== "none" && ctxSources.has(source)) continue;
+        source = sourceKey(full.id, full.source_ref);
+      if (
+        (req.dedupe !== "none" || exchanges.has(x.id)) &&
+        ctxSources.has(source)
+      )
+        continue;
       const v = fits(full);
       if (!v) continue;
       ctxSources.add(source);
       emitted.add(x.id);
-      ctxOut.push({
+      const item: RecalledMemory = {
         ...v,
         score: x.score,
         evidence: "context",
@@ -1599,16 +1724,18 @@ export async function recall(
         conflicts: [],
         denied_by: [],
         supporting: [],
-      });
+      };
+      surround(item);
+      ctxOut.push(item);
     }
     out.context = ctxOut;
   }
-  if (req.frame) {
+  if (req.frame === true) {
     const targets = [...out.memories, ...(out.context ?? [])]
       .slice(0, 8)
       .filter((m) => m.source_ref != null && m.source_seq != null);
     if (targets.length) {
-      const sourceTypeOf = (t: RecalledMemory) => {
+      const typeOf = (t: RecalledMemory) => {
         const matches = t.sources
           .filter((s) => s.ref === t.source_ref)
           .sort((a, b) =>
@@ -1622,22 +1749,10 @@ export async function recall(
           );
         return matches[0]?.type ?? null;
       };
-      const sourceTypeExpr = (alias: string) =>
-        raw(
-          `(SELECT ${alias}s.source_type FROM sp_memory_sources ${alias}s WHERE ${alias}s.memory_id=${alias}.id AND ${alias}s.source_ref=${alias}.source_ref ORDER BY ${alias}s.cited DESC,${alias}s.source_type LIMIT 1)`,
-        );
-      const frameWhere = and(
-        shown(),
-        scopeClause(req.scope),
-        clean,
-        raw("m.origin NOT IN ('dream','digest','ai')"),
-        tags.filterPredicate,
-        ...lifecycleAllowed,
-      );
       const [framed] = await db.batch([
         stmt(
           "recall.frame",
-          sql`SELECT m.id,m.scope_key,${sourceTypeExpr("m")} source_type,m.source_ref,m.source_seq,m.title,m.body,m.canonical_name,m.aliases,(SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json FROM sp_memories s CROSS JOIN sp_memories m ON m.source_ref=s.source_ref AND m.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND m.scope_key=s.scope_key AND m.id<>s.id AND ${sourceTypeExpr("m")} IS ${sourceTypeExpr("s")} WHERE s.id IN ${ids(targets.map((x) => x.id))} AND s.source_ref IS NOT NULL AND s.source_seq IS NOT NULL AND (m.authority<>'observed' OR m.proposed_by IS s.proposed_by) AND ${frameWhere} LIMIT 16`,
+          sql`SELECT m.id,m.scope_key,${sourceTypeOf("m")} source_type,m.source_ref,m.source_seq,m.title,m.body,m.canonical_name,m.aliases,(SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json FROM sp_memories s CROSS JOIN sp_memories m ON m.source_ref=s.source_ref AND m.source_seq BETWEEN s.source_seq-1 AND s.source_seq+1 AND m.scope_key=s.scope_key AND m.id<>s.id AND ${sourceTypeOf("m")} IS ${sourceTypeOf("s")} WHERE s.id IN ${ids(targets.map((x) => x.id))} AND s.source_ref IS NOT NULL AND s.source_seq IS NOT NULL AND (m.authority<>'observed' OR m.proposed_by IS s.proposed_by) AND ${frameWhere} LIMIT 16`,
           "visible",
         ),
       ]);
@@ -1682,8 +1797,8 @@ export async function recall(
       const frameBudget = Math.min(frameTokens, cap - spent);
       let budgetTokens = frameBudget;
       for (const target of targets) {
-        const targetType = sourceTypeOf(target);
-        const fr: { before?: string; after?: string } = {};
+        const targetType = typeOf(target);
+        const fr: NonNullable<RecalledMemory["frame"]> = { ids: {} };
         for (const [side, offset] of [
           ["before", -1],
           ["after", 1],
@@ -1702,6 +1817,7 @@ export async function recall(
           const cost = Math.ceil(nb.body.length / 4);
           if (cost > budgetTokens) continue;
           fr[side] = nb.body;
+          fr.ids[side] = nb.id;
           budgetTokens -= cost;
           emitted.add(nb.id);
         }

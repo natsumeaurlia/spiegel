@@ -25,7 +25,7 @@ bun packages/cli/src/index.ts deploy --name my-spiegel --free
 
 1. creates or reuses the D1 database named after the deployment,
 2. creates the optional resources given with `--with` (`vectorize`, `r2`, `agent-memory`); `--free` always adds Vectorize,
-3. applies the D1 migrations (`0001_init.sql` to `0015_cell.sql`),
+3. applies the D1 migrations (`0001_init.sql` to `0016_exchanges.sql`),
 4. stores a fresh random `SETUP_TOKEN` secret and prints it once,
 5. deploys the Worker and checks `/api/status`.
 

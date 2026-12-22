@@ -11,7 +11,7 @@ import { and, bounded, check, read, sql, stmt } from "../driver";
 import { boundary, keys, quote, safeTerms, scrub, visible } from "../policy";
 import { clean, now, scopeClause } from "../store";
 import { detectInstructionInjection } from "../poisoning";
-import { reserveStatements, settings } from "../settings";
+import { languageTokens, reserveStatements, settings } from "../settings";
 import { queryTerms } from "../text";
 import { isProfileOrTimeline, recall } from "./pipeline";
 
@@ -293,7 +293,14 @@ export async function reflect(
             ),
           ]
         : []),
-      ...reserveStatements(s, now(d), true, estTokens, 1, extraWhere),
+      ...reserveStatements(
+        s,
+        now(d),
+        true,
+        languageTokens(s, estTokens),
+        1,
+        extraWhere,
+      ),
     ];
     const res = await d.db.batch(stmts);
     const validIds = new Set(

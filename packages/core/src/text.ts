@@ -113,6 +113,63 @@ export function identTokens(values: string[]) {
     ]).filter(Boolean);
   });
 }
+const words = (() => {
+  try {
+    return new Intl.Segmenter("ja", { granularity: "word" });
+  } catch {
+    return null;
+  }
+})();
+// Words that carry grammar rather than content. Chinese ones come after the Japanese ones.
+const functional = new Set(
+  "の に は を が と で も へ や か な ね よ ば て た だ し れ から まで より など だけ しか ほど くらい ぐらい です ます でし でした まし ました ませ ません だった である ない なかっ なかった なく てる ている い いる いた いま ある あっ あった あり する した して しない され さ れる られ られる せる させ この その あの どの これ それ あれ どれ ここ そこ あそこ どこ こと もの とき ため よう そう いつ なに なぜ なん どう どうして どちら どんな だれ みたい ください くれ くだ って とか けど のに ので たい たら なら でも では には とは という なっ なる なり なん いっ いう 何 何だ 誰 的 了 是 在 我 你 他 她 它 们 有 和 吗 嗎 呢 吧 也 都 就 还 還 把 被 给 給 那 这 這 那个 这个 那個 這個 怎么 怎麼 什么 什麼 哪里 哪裡 哪个 哪個 为什么 為什麼 如何 多少 几 幾 与 與 或".split(
+    " ",
+  ),
+);
+/**
+ * Bigrams of a question's own words, not of the seams between them. The index holds every pair of neighbouring
+ * characters, but a pair such as "の設" is rare, says nothing, and takes a slot from a word the reader asked about.
+ */
+function wordBigrams(text: string) {
+  const out: string[] = [],
+    single: string[] = [];
+  for (const [run] of text
+    .normalize("NFKC")
+    .matchAll(/[\p{Script=Han}ぁ-んァ-ヶー]+/gu)) {
+    if (run.length === 1) {
+      if (!functional.has(run) && !/^[ぁ-んー]$/.test(run)) out.push(fold(run));
+      continue;
+    }
+    const parts = words
+      ? // A loanword the dictionary cuts in two ("リラン" + "カー") is still one word.
+        [...words.segment(run)].reduce<string[]>((a, { segment: w }) => {
+          if (a.length && /^[ァ-ヶー]+$/.test(a.at(-1)! + w))
+            a[a.length - 1] += w;
+          else a.push(w);
+          return a;
+        }, [])
+      : (run.match(/[ァ-ヶー]+|\p{Script=Han}+[ぁ-ん]?|[ぁ-ん]+/gu) ?? []);
+    parts.forEach((w, i) => {
+      if (functional.has(w) || /^[ぁ-んー]?[っー]?$/.test(w)) return;
+      const f = fold(w);
+      if (w.length > 1) {
+        if (!/^[ぁ-ん]っ$/.test(w)) out.push(...bodyTokens(f));
+        return;
+      }
+      // The index has no single characters inside a run, so a lone one is found with the content next to it, and a
+      // Japanese noun such as "絵" also by the pairs it starts.
+      if (/\p{Script=Han}/u.test(w)) single.push(f);
+      for (const [a, b] of [
+        [parts[i - 1], w],
+        [w, parts[i + 1]],
+      ])
+        if (a && b && !functional.has(a === w ? b : a))
+          // Cut as the index cuts it: some characters, such as the "ヶ" of "一ヶ月", end a run there.
+          out.push(...bodyTokens(fold(a).slice(-1) + fold(b).slice(0, 1)));
+    });
+  }
+  return { pairs: out, single };
+}
 export function queryTerms(q: string) {
   const lang = language(q),
     words =
@@ -128,8 +185,20 @@ export function queryTerms(q: string) {
     lang === "ja"
       ? q.replace(/(?<=[一-龥])[をのはがでへとに](?=[一-龥])/g, " ")
       : q;
-  const all = unique(bodyTokens(lexical, lang)),
-    clean = all.filter((x) => !stop(x));
+  const dense = lang === "ja" || lang === "zh";
+  const latin = dense
+    ? bodyTokens(
+        q.normalize("NFKC").replace(/[\p{Script=Han}ぁ-んァ-ヶー]+/gu, " "),
+        lang,
+      )
+    : [];
+  const { pairs: own, single } = dense
+    ? wordBigrams(q)
+    : { pairs: [], single: [] };
+  const all = unique(dense ? [...latin, ...own] : bodyTokens(lexical, lang)),
+    clean = dense
+      ? unique([...latin.filter((x) => !stop(x)), ...own])
+      : all.filter((x) => !stop(x));
   const names = unique(
     [
       ...identifiers(q),
@@ -144,7 +213,9 @@ export function queryTerms(q: string) {
     ].map(normTag),
   ).slice(0, 33);
   return {
-    body: (clean.length ? clean : all).slice(0, 32),
+    body: (clean.length ? clean : all).slice(0, dense ? 48 : 32),
+    /** Words too short for the index, to be found by the terms that start with them. */
+    starts: lang === "ja" || own.length < 3 ? unique(single) : [],
     ident: unique(identTokens(identifiers(q))).filter((x) => !stop(x)),
     names,
   };

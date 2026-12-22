@@ -3,7 +3,7 @@ import type { KindCalibration, ScoredCand, StageCand } from "../types.ts";
 export const DEFAULT_RANK_WEIGHTS: Readonly<Record<string, number>> = {
   ident: 1.2,
   body_strict: 1.0,
-  body_loose: 0.5,
+  body_loose: 1.5,
   tag: 1.2,
   temporal: 1.0,
   dense: 1.0,

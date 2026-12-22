@@ -545,7 +545,10 @@ app.get(
 app.get(
   "/api/memories/:id",
   json(async (api, p, _, c) => {
-    const m = await api.get(p, c.var.id);
+    const around = c.req.query("around");
+    const m = await api.get(p, c.var.id, {
+      around: around === undefined ? undefined : Number(around),
+    });
     check(m, "NOT_FOUND");
     return m;
   }),

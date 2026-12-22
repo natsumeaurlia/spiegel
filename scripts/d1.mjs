@@ -17,6 +17,7 @@ import {
   containmentSchema,
   zeroApprovalSchema,
   cellSchema,
+  exchangesSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -91,6 +92,10 @@ try {
     file("0014_zero_approval.sql"),
   );
   assert.equal(cellSchema.join("").replace(/\s/g, ""), file("0015_cell.sql"));
+  assert.equal(
+    exchangesSchema.join("").replace(/\s/g, ""),
+    file("0016_exchanges.sql"),
+  );
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
   for (const s of [
     ...hardeningSchema,
@@ -107,6 +112,7 @@ try {
     ...containmentSchema,
     ...zeroApprovalSchema,
     ...cellSchema,
+    ...exchangesSchema,
   ])
     await db.run(s);
   const migrations = await db.all(
@@ -130,6 +136,7 @@ try {
       "0013_containment",
       "0014_zero_approval",
       "0015_cell",
+      "0016_exchanges",
     ],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));
@@ -244,6 +251,7 @@ try {
       "stats.store": "SEARCH m USING",
       "stats.backfill": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.frame": "SEARCH s USING INTEGER PRIMARY KEY",
+      "recall.exchange": "SEARCH x USING INDEX idx_sp_memory_exchange",
       "recall.drilldown": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.profile_cards": "SEARCH ",
       "session.search": "SEARCH t USING INTEGER PRIMARY KEY",

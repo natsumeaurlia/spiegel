@@ -1661,6 +1661,7 @@ test("P2 S4: mid-batch failure on session.flushed rolls back memory insert atomi
     scope: "space",
     sessionId: "atomic.s4",
     messages: [say("t2", "user", "Second short turn")],
+    turnEnd: true,
   });
   expect(await api.flush(owner, "atomic.s4")).toMatchObject({
     retained: 1,
@@ -2691,7 +2692,7 @@ test("Round 7 (2): combined FLUSH_CHARS + FLUSH_TURNS pre-check matches resume c
   await recordPre.flush(bot, "r7.match", { status: "proposed" });
   expect(preSeen).toHaveLength(1);
   expect(preSeen[0].key).toEndWith(":502:502:0");
-  expect(preSeen[0].seq).toBe(18);
+  expect(preSeen[0].seq).toBe(20);
   const recordResume = {
     ...d,
     scope: {
@@ -2720,53 +2721,53 @@ test("Round 7 (2): combined FLUSH_CHARS + FLUSH_TURNS pre-check matches resume c
   );
   expect(matchedMems.every((m) => m.status === "proposed")).toBe(true);
 
-  // Overflow check: existing MAX_SAFE_INTEGER - 18 rejects BEFORE saving chunk 0; -19 succeeds completely.
+  // Overflow check: existing MAX_SAFE_INTEGER - 20 rejects BEFORE saving chunk 0; -21 succeeds completely.
   await spiegel.retain(owner, {
     scope: "space",
-    body: "High baseline 18",
+    body: "High baseline 20",
     source: {
       type: "session",
-      ref: "session:r7.ovf18",
-      seq: Number.MAX_SAFE_INTEGER - 18,
+      ref: "session:r7.ovf20",
+      seq: Number.MAX_SAFE_INTEGER - 20,
     },
     chunk: "none",
   });
-  await make502("r7.ovf18");
+  await make502("r7.ovf20");
   await expect(
-    api.flush(owner, "r7.ovf18", { status: "proposed" }),
+    api.flush(owner, "r7.ovf20", { status: "proposed" }),
   ).rejects.toThrow("CONFLICT");
   expect(
     await db.all(
-      "SELECT * FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r7.ovf18')",
+      "SELECT * FROM sp_session_review WHERE session_pk=(SELECT id FROM sp_sessions WHERE session_id='r7.ovf20')",
     ),
   ).toEqual([]);
   expect(
     await db.all(
-      "SELECT id FROM sp_memories WHERE source_ref='session:r7.ovf18'",
+      "SELECT id FROM sp_memories WHERE source_ref='session:r7.ovf20'",
     ),
   ).toEqual([{ id: expect.any(Number) }]);
 
   await spiegel.retain(owner, {
     scope: "space",
-    body: "High baseline 19",
+    body: "High baseline 21",
     source: {
       type: "session",
-      ref: "session:r7.ovf19",
-      seq: Number.MAX_SAFE_INTEGER - 19,
+      ref: "session:r7.ovf21",
+      seq: Number.MAX_SAFE_INTEGER - 21,
     },
     chunk: "none",
   });
-  await make502("r7.ovf19");
-  await api.flush(owner, "r7.ovf19", { status: "proposed" });
-  await api.flush(owner, "r7.ovf19", { status: "proposed" });
+  await make502("r7.ovf21");
+  await api.flush(owner, "r7.ovf21", { status: "proposed" });
+  await api.flush(owner, "r7.ovf21", { status: "proposed" });
   clock.now += 11 * MIN;
   await flushDueSessions(d, { idleMs: 600_000 });
-  const ok19 = await db.all<{ source_seq: number; status: string }>(
-    "SELECT source_seq,status FROM sp_memories WHERE source_ref='session:r7.ovf19' ORDER BY source_seq",
+  const ok21 = await db.all<{ source_seq: number; status: string }>(
+    "SELECT source_seq,status FROM sp_memories WHERE source_ref='session:r7.ovf21' ORDER BY source_seq",
   );
-  expect(ok19).toHaveLength(20);
-  expect(ok19.at(-1)?.source_seq).toBe(Number.MAX_SAFE_INTEGER);
-  expect(ok19.slice(1).every((r) => r.status === "proposed")).toBe(true);
+  expect(ok21).toHaveLength(22);
+  expect(ok21.at(-1)?.source_seq).toBe(Number.MAX_SAFE_INTEGER);
+  expect(ok21.slice(1).every((r) => r.status === "proposed")).toBe(true);
 });
 
 test("Round 7 (3): tool-only first page respects strict d1Budget 4, 5 and 6 without leaking locks", async () => {
@@ -3059,8 +3060,8 @@ test("Round 8 A: sp_session_window preserves chunk boundaries across Free-tier q
   );
   preDone = true;
   expect(first.retained).toBe(14);
-  expect(preChunks).toHaveLength(19);
-  expect(preChunks.at(-1)?.[0]).toBe(18);
+  expect(preChunks).toHaveLength(21);
+  expect(preChunks.at(-1)?.[0]).toBe(20);
   expect(preChunks.at(-1)?.[1]).toEndWith(":502:502:0");
   expect(preChunks.at(-1)?.[2]).toBe("user: Special note");
 
@@ -3092,7 +3093,7 @@ test("Round 8 A: sp_session_window preserves chunk boundaries across Free-tier q
   }>(
     "SELECT source_seq,body,status FROM sp_memories WHERE source_ref='session:r8.split' ORDER BY source_seq",
   );
-  expect(saved502).toHaveLength(19);
+  expect(saved502).toHaveLength(21);
   expect(saved502.map((r) => [r.source_seq, r.body])).toEqual(
     preChunks.map(([seq, , body]): [number, string] => [seq, body]),
   );

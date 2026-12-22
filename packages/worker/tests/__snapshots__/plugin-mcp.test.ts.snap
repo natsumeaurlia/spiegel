@@ -19,7 +19,7 @@ exports[`tool names and fields of /mcp stay as published 1`] = `
     "scope,transcript",
   ],
   "get_memory": [
-    "id",
+    "id,around",
     "id",
   ],
   "get_session": [
@@ -39,7 +39,7 @@ exports[`tool names and fields of /mcp stay as published 1`] = `
     "",
   ],
   "recall": [
-    "query,referenceTime,timeZone,scope,filter,limit,fill,frame,frameTokens,maxTokens,includeProfile,drilldown,spanPreserve,explain,focus,audience",
+    "query,also,referenceTime,timeZone,scope,filter,limit,fill,frame,frameTokens,maxTokens,includeProfile,drilldown,spanPreserve,explain,focus,audience",
     "query",
   ],
   "reflect": [

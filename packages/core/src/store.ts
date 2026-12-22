@@ -46,6 +46,8 @@ import {
   internal,
   can,
   hasMemoryInjection,
+  holdsAt,
+  sourceTypeOf,
   type Row,
 } from "./policy";
 import { tagParts, trigrams, fuzzyWord, tagPlan } from "./tags";
@@ -64,7 +66,16 @@ import {
   queryTerms,
 } from "./text";
 import { detectInstructionInjection } from "./poisoning";
-import { splitSession, chunkHeaders, extractContextHeader } from "./sessions";
+import {
+  splitAsBefore,
+  splitSession,
+  splitExchanges,
+  transcriptTurns,
+  weigh,
+  chunkHeaders,
+  extractContextHeader,
+  type ExchangeUnit,
+} from "./sessions";
 import { parseTimeIntent } from "./time";
 import { redactSourceRef } from "./redact";
 export const now = (d: SpiegelDeps) => (d.clock ?? Date.now)();
@@ -546,6 +557,12 @@ export interface RetainInternal {
   extraStatements?: (fresh: SqlFragment) => Statement[];
   afterReceipt?: (fresh: SqlFragment, existing: SqlFragment) => Statement[];
   onAfterResults?: (results: BatchResult[]) => void;
+  /** Where the text sits in a conversation, so recall can show it with its request and its outcome. */
+  exchange?: Pick<ExchangeUnit, "exchange" | "piece" | "part"> & {
+    turn: number;
+    /** Names the conversation. Defaults to the source in its scope. */
+    thread?: string;
+  };
 }
 export function store(d: SpiegelDeps) {
   const db = d.db;
@@ -565,6 +582,41 @@ export function store(d: SpiegelDeps) {
       )
     )[0];
   }
+  /** Whether this document was first stored before exchanges were recorded, when long texts were cut differently. */
+  async function storedBefore(
+    p: Principal,
+    i: RetainInput,
+    derived?: RetainInternal,
+  ) {
+    if (!i.source && !i.idempotencyKey) return false;
+    const key = (await d.scope.writable(p, i.scope, i)).forceScope ?? i.scope;
+    const fps = i.idempotencyKey
+      ? await Promise.all(
+          [i.idempotencyKey, i.idempotencyKey + ":0"].map((k) =>
+            hash(
+              JSON.stringify(
+                derived?.actorIndependentKey ? [key, k] : [key, p.ref, k],
+              ),
+            ),
+          ),
+        )
+      : [];
+    const early = raw(
+      "m.created_at<(SELECT applied_at FROM sp_migrations WHERE name='0016_exchanges')",
+    );
+    return !!(
+      await read(
+        db,
+        stmt(
+          "memory.stored_before",
+          i.idempotencyKey
+            ? sql`SELECT 1 n FROM sp_memories m WHERE m.source_fingerprint IN (${fps[0]},${fps[1]}) AND ${early} LIMIT 1`
+            : sql`SELECT 1 n FROM sp_memories m WHERE m.scope_key=${key} AND m.source_ref=${i.source!.ref} AND ${early} LIMIT 1`,
+          "review",
+        ),
+      )
+    ).length;
+  }
   async function retain(
     p: Principal,
     i: RetainInput,
@@ -580,8 +632,21 @@ export function store(d: SpiegelDeps) {
           typeof i.contextHeader === "string") &&
         (!i.source || (typeof i.source.ref === "string" && !!i.source.ref)),
     );
-    if (i.chunk === "auto" && i.body.length > 1200) {
-      const chunks = splitSession(i.body);
+    if (i.chunk === "auto" && weigh(i.body) > 1200) {
+      const turns = transcriptTurns(i.body);
+      let units = turns && splitExchanges(turns, { join: "" }),
+        chunks = units ? units.map((u) => u.text) : splitSession(i.body);
+      const older = splitAsBefore(i.body);
+      if (
+        (older.length !== chunks.length ||
+          older.some((x, k) => x !== chunks[k])) &&
+        (await storedBefore(p, i, derived))
+      ) {
+        if (older.length === 1)
+          return retain(p, { ...i, chunk: "none" }, derived);
+        units = null;
+        chunks = older;
+      }
       const ref = i.source?.ref ?? crypto.randomUUID();
       const headers = chunkHeaders(
         chunks,
@@ -611,7 +676,13 @@ export function store(d: SpiegelDeps) {
               ? i.idempotencyKey + ":" + idx
               : undefined,
           },
-          { ...derived, run },
+          {
+            ...derived,
+            run,
+            ...(units
+              ? { exchange: { ...units[idx], turn: units[idx].startSeq } }
+              : {}),
+          },
         );
         if (!out) out = x;
         else {
@@ -839,6 +910,18 @@ export function store(d: SpiegelDeps) {
           sql`INSERT INTO sp_memory_sources(memory_id,source_type,source_ref,source_version,visibility_key,cited) SELECT m.id,${source.type ?? "document"},${source.ref},${source.version ?? null},${source.visibilityKey ?? null},1 FROM sp_memories m WHERE ${fresh}`,
         ),
       );
+    if (source && derived?.exchange) {
+      const { exchange, turn, piece, part } = derived.exchange,
+        thread =
+          derived.exchange.thread ??
+          JSON.stringify([key, source.type ?? "document", source.ref]);
+      ss.push(
+        put(
+          "exchange.store",
+          sql`INSERT OR IGNORE INTO sp_memory_exchange(memory_id,thread,exchange,turn,piece,part) SELECT m.id,${thread},${exchange},${turn},${piece},${part} FROM sp_memories m WHERE ${fresh} AND m.source_ref IS NOT NULL`,
+        ),
+      );
+    }
     if (derived?.members) {
       const members = derived.members.map((x) => [x.id, x.version]);
       ss.push(
@@ -1344,9 +1427,47 @@ export function store(d: SpiegelDeps) {
     forget,
     revisions,
     tags,
-    async get(p: Principal, id: number) {
+    async get(
+      p: Principal,
+      id: number,
+      { around = 0 }: { around?: number } = {},
+    ) {
+      check(Number.isInteger(around) && around >= 0 && around <= 10);
       const m = await row(p, id, listing(p));
-      return m ? view(m) : null;
+      if (!m) return null;
+      const memory = view(m);
+      if (!around || m.source_ref === null || m.source_seq === null)
+        return memory;
+      // What a later memory replaced, or a rule that no longer holds, is not told as if it did, unless it is what was asked for.
+      const current =
+        m.lifecycle === "historical" || m.lifecycle === "superseded"
+          ? raw("1")
+          : and(
+              raw("m.lifecycle NOT IN ('historical','superseded')"),
+              holdsAt(now(d)),
+            );
+      const side = (before: boolean) =>
+        sql`SELECT id FROM (SELECT m.id FROM sp_memories t CROSS JOIN sp_memories m WHERE t.id=${m.id} AND m.scope_key=t.scope_key AND m.source_ref=t.source_ref AND ${sourceTypeOf("m")} IS ${sourceTypeOf("t")} AND m.source_seq${raw(before ? "<" : ">")}${m.source_seq} AND m.origin NOT IN ('dream','digest','ai') AND (m.authority<>'observed' OR m.proposed_by IS t.proposed_by) AND ${current} AND ${visible(d, p, "m")} ORDER BY m.source_seq ${raw(before ? "DESC" : "ASC")} LIMIT ${around})`;
+      const near = await read<Row>(
+        db,
+        stmt(
+          "memory.around",
+          sql`SELECT ${columns} FROM sp_memories m WHERE m.id IN (${side(true)} UNION ALL ${side(false)}) ORDER BY m.source_seq`,
+          "visible",
+        ),
+      );
+      return {
+        ...memory,
+        around: near
+          .map(view)
+          .filter((x) => !x.injection_warning)
+          .map(({ id, title, body, source_seq }) => ({
+            id,
+            title,
+            body,
+            source_seq: source_seq!,
+          })),
+      };
     },
     row,
   };

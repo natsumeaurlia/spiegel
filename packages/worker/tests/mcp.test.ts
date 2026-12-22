@@ -179,7 +179,10 @@ test("MCP accepts frame and frameTokens and omits null options", async () => {
     frameTokens: null,
   });
   const omittedText = (await omitted.json()).result.content[0].text;
-  expect(omittedText).not.toContain('"frame"');
+  // An agent gets the exchange around a hit unless it says otherwise.
+  expect(omittedText).toContain('"frame":"exchange"');
+  const off = await call("recall", { query: "q", frame: false });
+  expect((await off.json()).result.content[0].text).toContain('"frame":false');
   expect(omittedText).not.toContain('"frameTokens"');
   const ftHigh = await (
     await call("recall", { query: "q", frameTokens: 4001 })
@@ -354,7 +357,16 @@ test("every tool accepts exactly what tools/list publishes, at every depth", asy
     "x".repeat(201),
     "x".repeat(1025),
   ];
-  pool.push("named", "fact", "viewed", "exact", "user", "tool", "scan");
+  pool.push(
+    "named",
+    "exchange",
+    "fact",
+    "viewed",
+    "exact",
+    "user",
+    "tool",
+    "scan",
+  );
   pool.push(0, 1, 2, 3, 4, 5, 6, 20, 21, 50, 51, 100, 101, 200, 201);
   pool.push(499, 500, 4000, 4001, 32000, 32001, 36500, 36501);
   pool.push(-1, 1.5, [], ["a"], [1], {});

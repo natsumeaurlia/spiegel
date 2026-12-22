@@ -17,7 +17,7 @@ export const defaults: SpiegelConfig = {
     w: {
       ident: 1.2,
       body_strict: 1,
-      body_loose: 0.5,
+      body_loose: 1.5,
       tag: 1.2,
       temporal: 1,
       dense: 1,
@@ -31,7 +31,7 @@ export const defaults: SpiegelConfig = {
     a: {
       ident: 0.2,
       body_strict: 0.2,
-      body_loose: 0.05,
+      body_loose: 0.3,
       tag: 0.15,
       temporal: 0.1,
       dense: 0.25,
@@ -295,6 +295,15 @@ export const settingsStatement = () =>
 export async function settings(d: SpiegelDeps) {
   return unpack((await read<SettingsRow>(d.db, settingsStatement()))[0], d);
 }
+/**
+ * The search budget a new deployment starts with is sized in reranker tokens. A language model's token costs about 30
+ * times as much (9,091 against 283 neurons per million, Workers AI pricing on 2026-12-23), so it counts for 20 there and
+ * leaves the 500,000 a day such calls always had. A budget an owner set counts every token once.
+ */
+export const languageTokens = (s: Settings, tokens: number) =>
+  s.search_daily_calls === 2000 && s.search_daily_tokens === 10_000_000
+    ? tokens * 20
+    : tokens;
 export function reserveStatements(
   s: Settings,
   time: number,

@@ -166,7 +166,11 @@ async function run() {
         token,
         {
           method: "POST",
-          body: { query: envelope.prompt.slice(0, 1024) },
+          body: {
+            query: envelope.prompt.slice(0, 1024),
+            // Past half the time the models are left out, so a slow reranker costs order and not the whole recall.
+            deadlineMs: Math.round(serverDeadlineMs / 2),
+          },
         },
         serverDeadlineMs,
       );

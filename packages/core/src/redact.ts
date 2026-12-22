@@ -540,14 +540,33 @@ const termRules = (terms: PrivacyTerms): Rule[] =>
     pattern ? [[kind, pattern, () => label]] : [],
   );
 
+/**
+ * `out` with each line no rule touched as it was typed, invisible characters aside, so one removed address does not turn
+ * a page of "（）、：" into ASCII. A removal that spans lines breaks the match between the copies, and then the folded text
+ * stands.
+ */
+function asWritten(input: string, folded: string, out: string) {
+  const typed = input.split("\n"),
+    before = folded.replaceAll(TIMED, "").split("\n"),
+    after = out.split("\n");
+  return typed.length === after.length && before.length === after.length
+    ? after
+        .map((line, i) =>
+          line === before[i] ? typed[i].replace(INVISIBLE, "") : line,
+        )
+        .join("\n")
+    : out;
+}
+
 function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
   const found: Record<string, number> = {};
   const input =
     text.length > PRIVACY_MAX_INPUT ? text.slice(0, PRIVACY_MAX_INPUT) : text;
   const homes = new Set<string>();
+  const folded = fold(input);
   let out = folderName(
     run(
-      fold(input),
+      folded,
       [...homeRules(homes), ...RULES, ...(terms ? termRules(terms) : [])],
       found,
     ),
@@ -570,8 +589,18 @@ function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
     : Object.keys(found).length
       ? "redacted"
       : "clean";
-  // Clean text is returned as written; only a changed text takes the folded form.
-  return { text: state === "clean" ? input : out, state, found, reasons };
+  // Clean text is returned as written. Where something was removed, so is every line the rules left alone.
+  return {
+    text:
+      state === "clean"
+        ? input
+        : state === "redacted"
+          ? asWritten(input, folded, out)
+          : out,
+    state,
+    found,
+    reasons,
+  };
 }
 
 const failed = (err: unknown): PrivacyResult => ({

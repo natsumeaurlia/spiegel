@@ -176,13 +176,14 @@ const tools = {
   recall: tool(
     z.looseObject({
       query: str.max(1024),
+      also: z.array(str.max(1024)).max(3).optional(),
       referenceTime: z.union([str, z.number()]).optional(),
       timeZone: str.optional(),
       scope: strs.optional(),
       filter: filter.optional(),
       limit: limit.optional(),
       fill: z.union([z.boolean(), limit]).optional(),
-      frame: z.boolean().optional(),
+      frame: z.union([z.boolean(), z.enum(["exchange"])]).optional(),
       frameTokens: z.int().min(1).max(4000).optional(),
       maxTokens: maxTokens.optional(),
       includeProfile: z.boolean().optional(),
@@ -192,7 +193,8 @@ const tools = {
       focus: z.enum(["open", "named"]).optional(),
       audience: strs.optional(),
     }),
-    (api, p, a) => api.recall(p, a),
+    // A model reads the answer, and a line from a conversation means little to it without the request it served.
+    (api, p, a) => api.recall(p, { ...a, frame: a.frame ?? "exchange" }),
   ),
   reflect: tool(
     z.looseObject({
@@ -439,7 +441,10 @@ const tools = {
     },
     "write",
   ),
-  get_memory: tool(z.looseObject({ id: ids }), (api, p, a) => api.get(p, a.id)),
+  get_memory: tool(
+    z.looseObject({ id: ids, around: z.int().min(0).max(10).optional() }),
+    (api, p, a) => api.get(p, a.id, { around: a.around }),
+  ),
   report_use: tool(
     z.looseObject({
       ids: z.array(z.int().min(1)),
@@ -627,7 +632,9 @@ const tools = {
 };
 const about: Partial<Record<keyof typeof tools, string>> = {
   recall:
-    "recall in authorized scopes (optional fill adds ungrounded context, frame attaches adjacent chunks; query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2)",
+    "recall in authorized scopes. A hit from a conversation comes with the request it served, the reply that closed it and the next request (frame false leaves them out, frame true attaches adjacent chunks instead). When the records may be in another language or use other terms than the question, put the same question in that language or those terms in also. Optional fill adds ungrounded context. query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2",
+  get_memory:
+    "read one memory in full. around adds up to that many chunks before and after it from the same conversation or document, so use it when a hit starts or stops short of the answer",
   reflect:
     "two-step recall in authorized scopes: splits the question into subqueries, merges the evidence and lists missing aspects (query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2)",
   audit_trajectory:
