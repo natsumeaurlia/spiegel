@@ -124,3 +124,14 @@ export function imprintQuery(
     "visible",
   );
 }
+/** Single-pass bounded IMPRINT rows (<= cap, e.g. 250): avoids a separate profile_df round trip and deep CTE nesting while keeping Worker CPU < 0.1 ms. */
+export const imprintRowsQuery = (
+  units: string[],
+  where: SqlFragment,
+  cap: number,
+) =>
+  stmt(
+    "recall.imprint",
+    sql`SELECT j.key k,m.id id,coalesce(m.source_ref,'#'||m.id) s FROM json_each(${JSON.stringify(phrases(units))}) j CROSS JOIN sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH j.value->>0 AND ${where} LIMIT ${cap}`,
+    "visible",
+  );

@@ -48,7 +48,14 @@ import {
   type Hit,
   type Detail,
 } from "./ranking";
-import { profileDf, imprintQuery, type UnitDf } from "./imprint";
+import {
+  profileDf,
+  imprintQuery,
+  imprintRowsQuery,
+  imprintLeg,
+  type ProfileRow,
+  type UnitDf,
+} from "./imprint";
 import { lnChance, admit, byMargin, confirm } from "./gate";
 const PROFILE_DF_CAP = 2000;
 const PROFILE_ROW_LIMIT = 60000;
@@ -476,20 +483,72 @@ export async function recall(
     asOf === null &&
     req.focus !== "open" &&
     !NEGATION.test(req.query);
+  const legacyReads = !!c.runtime?.legacyReads;
+  const totalBodyDf = body.reduce((a, u) => a + (df.get(u) ?? 0), 0);
+  const looseBody = (() => {
+    if (legacyReads || df.size === 0 || body.length <= 2 || totalBodyDf <= 1500)
+      return body;
+    const sorted = body
+      .filter((u) => (df.get(u) ?? 0) > 0)
+      .sort((a, b) => (df.get(a) ?? 0) - (df.get(b) ?? 0));
+    if (!sorted.length) return body;
+    const needCount = Math.ceil(enoughShare(body.length) * body.length);
+    const pigeon = sorted.slice(
+      0,
+      Math.max(1, sorted.length - Math.max(0, needCount - 1)),
+    );
+    let lSum = 0;
+    return pigeon.filter((t, idx) => {
+      const d = df.get(t) ?? 0;
+      if (idx >= 2 && lSum + d > 1500) return false;
+      lSum += d;
+      return true;
+    });
+  })();
+  const ftsCap = legacyReads
+    ? Math.max(150, c.gate.listK * 3)
+    : Math.max(120, c.gate.listK * 2);
+  const looseCap = legacyReads
+    ? Math.max(160, c.gate.listK * 3)
+    : Math.max(120, c.gate.listK * 2);
+  const need = Math.ceil(enoughShare(body.length) * body.length);
+  const ftIdent = match("ident_tokens", ident);
+  const ftStrict = match("body_tokens", body, true);
+  const ftLoose = match("body_tokens", looseBody);
+  const combinedBody = !legacyReads && !!ftStrict && ftStrict === ftLoose;
   for (const [leg, ft] of [
-    ["ident", match("ident_tokens", ident)],
-    ["body_strict", match("body_tokens", body, true)],
-    ["body_loose", match("body_tokens", body)],
+    ["ident", ftIdent],
+    ["body_strict", ftStrict],
+    ["body_loose", ftLoose],
   ]) {
     if (!ft) continue;
-    const share =
-      leg === "body_loose"
-        ? sql`(SELECT count(*) FROM json_each(${JSON.stringify(body)}) j WHERE instr(' '||f.body_tokens||' ',' '||j.value||' ')>0)>=${Math.ceil(enoughShare(body.length) * body.length)}`
-        : raw("1");
-    add(
-      leg,
-      sql`SELECT m.id,-bm25(sp_memory_fts) score${raw(lazy ? ",f.ident_tokens,f.body_tokens" : "")} FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${ft} AND ${share} AND ${where} ORDER BY score DESC LIMIT ${c.gate.listK}`,
-    );
+    if (leg === "body_loose" && combinedBody) continue;
+    if (legacyReads) {
+      const share =
+        leg === "body_loose"
+          ? sql`(SELECT count(*) FROM json_each(${JSON.stringify(body)}) j WHERE instr(' '||f.body_tokens||' ',' '||j.value||' ')>0)>=${need}`
+          : raw("1");
+      add(
+        leg,
+        sql`SELECT m.id,-bm25(sp_memory_fts) score${raw(lazy ? ",f.ident_tokens,f.body_tokens" : "")} FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${ft} AND ${share} AND ${where} ORDER BY score DESC LIMIT ${c.gate.listK}`,
+      );
+    } else if (leg === "body_strict" && combinedBody) {
+      const capBoth = Math.max(ftsCap, looseCap);
+      add(
+        "body_strict",
+        sql`WITH h AS MATERIALIZED (SELECT rowid id,-bm25(sp_memory_fts) score${raw(lazy ? ",ident_tokens" : "")},body_tokens FROM sp_memory_fts WHERE sp_memory_fts MATCH ${ftStrict} ORDER BY bm25(sp_memory_fts) LIMIT ${capBoth}) SELECT m.id,h.score${raw(lazy ? ",h.ident_tokens,h.body_tokens" : "")},((SELECT count(*) FROM json_each(${JSON.stringify(body)}) j WHERE instr(' '||h.body_tokens||' ',' '||j.value||' ')>0)>=${need}) loose_ok FROM h CROSS JOIN sp_memories m ON m.id=h.id WHERE ${where} ORDER BY h.score DESC LIMIT ${capBoth}`,
+      );
+    } else if (leg === "body_loose") {
+      add(
+        leg,
+        sql`WITH h AS MATERIALIZED (SELECT rowid id,-bm25(sp_memory_fts) score${raw(lazy ? ",ident_tokens" : "")},body_tokens FROM sp_memory_fts WHERE sp_memory_fts MATCH ${ft} ORDER BY bm25(sp_memory_fts) LIMIT ${looseCap}),g AS MATERIALIZED (SELECT id,score${raw(lazy ? ",ident_tokens,body_tokens" : "")} FROM h WHERE (SELECT count(*) FROM json_each(${JSON.stringify(body)}) j WHERE instr(' '||h.body_tokens||' ',' '||j.value||' ')>0)>=${need}) SELECT m.id,g.score${raw(lazy ? ",g.ident_tokens,g.body_tokens" : "")} FROM g CROSS JOIN sp_memories m ON m.id=g.id WHERE ${where} ORDER BY g.score DESC LIMIT ${c.gate.listK}`,
+      );
+    } else {
+      add(
+        leg,
+        sql`WITH h AS MATERIALIZED (SELECT rowid id,-bm25(sp_memory_fts) score${raw(lazy ? ",ident_tokens,body_tokens" : "")} FROM sp_memory_fts WHERE sp_memory_fts MATCH ${ft} ORDER BY bm25(sp_memory_fts) LIMIT ${ftsCap}) SELECT m.id,h.score${raw(lazy ? ",h.ident_tokens,h.body_tokens" : "")} FROM h CROSS JOIN sp_memories m ON m.id=h.id WHERE ${where} ORDER BY h.score DESC LIMIT ${c.gate.listK}`,
+      );
+    }
   }
   if (Object.keys(tags.weights).length)
     add(
@@ -591,28 +650,55 @@ export async function recall(
       dense && budget && !lazy ? remote("dense", vectorLeg) : null,
       agent && budget ? remote("agent_memory", agentLeg) : null,
     ]),
-    profiled.length
+    legacyReads && profiled.length
       ? db
           .batch([profileDf(profiled, readable, PROFILE_ROW_LIMIT)])
           .then(([r]) => r.rows as UnitDf[])
       : [],
   ]);
-  if (profiled.length) explain.d1_round_trips++;
+  if (legacyReads && profiled.length) explain.d1_round_trips++;
   for (const x of found) if (x) queries.push(x);
   // Counts cut at the row limit are short, so IMPRINT and the unit counts sit this query out.
-  const truncated =
-    unitRows.reduce((a, x) => a + x.docs, 0) >= PROFILE_ROW_LIMIT;
+  const useProfileDf =
+    legacyReads && unitRows.reduce((a, x) => a + x.docs, 0) < PROFILE_ROW_LIMIT;
+  const IMPRINT_CAP = 200;
+  let impUnits: string[] = [];
   // IMPRINT ignores tag, lifecycle-as-of and hard time filters, so it only ranks when none applies.
-  if (
-    unitRows.length &&
-    !truncated &&
+  const imprintAllowed =
     tags.predicate.sql === "1" &&
     asOf === null &&
-    !(intent.hard && window && !options.soft)
-  )
-    queries.push(
-      imprintQuery(profiled, unitRows, scopeStats, where, c.gate.listK),
-    );
+    !(intent.hard && window && !options.soft);
+  if (imprintAllowed) {
+    if (legacyReads) {
+      if (unitRows.length && useProfileDf)
+        queries.push(
+          imprintQuery(profiled, unitRows, scopeStats, where, c.gate.listK),
+        );
+    } else if (profiled.length) {
+      impUnits = (() => {
+        if (!hasIdf || df.size === 0) return profiled.slice(0, 8);
+        const dfCap = Math.min(
+          300,
+          Math.max(200, Math.floor(scopeStats.docs * 0.08)),
+        );
+        const sorted = profiled
+          .filter((u) => {
+            const d = df.get(u) ?? 0;
+            return d > 0 && d <= dfCap;
+          })
+          .sort((a, b) => (df.get(a) ?? 0) - (df.get(b) ?? 0));
+        let cum = 0;
+        return sorted.filter((u, idx) => {
+          const d = df.get(u) ?? 0;
+          if (idx > 0 && cum + d > IMPRINT_CAP) return false;
+          cum += d;
+          return true;
+        });
+      })();
+      if (impUnits.length > 0)
+        queries.push(imprintRowsQuery(impUnits, where, IMPRINT_CAP));
+    }
+  }
   const cardAt = asOf ?? time;
   if (req.includeProfile === true) {
     const cardFilter = and(visible(d, p), scopeClause(req.scope), clean);
@@ -644,6 +730,8 @@ export async function recall(
   explain.d1_round_trips++;
   cards = [];
   const cardSeen = new Set<number>();
+  const combinedDocs = new Map<string, number>();
+  let imprintTruncated = false;
   for (const [i, r] of lex.entries()) {
     if (queries[i].name === "recall.profile_cards") {
       for (const row of r.rows as Row[])
@@ -651,21 +739,59 @@ export async function recall(
           cardSeen.add(row.id);
           cards.push(row);
         }
-    } else if (queries[i].name === "recall.imprint")
-      legs.imprint = r.rows as Hit[];
-    else collect(queries[i].name.slice(4), r.rows as Hit[]);
+    } else if (queries[i].name === "recall.imprint") {
+      if (legacyReads) legs.imprint = r.rows as Hit[];
+      else {
+        const rows = r.rows as ProfileRow[];
+        imprintTruncated = rows.length >= IMPRINT_CAP;
+        if (!imprintTruncated) {
+          legs.imprint = imprintLeg(rows, scopeStats, c.gate.listK);
+          for (const row of rows)
+            combinedDocs.set(
+              impUnits[row.k],
+              (combinedDocs.get(impUnits[row.k]) ?? 0) + 1,
+            );
+        }
+      }
+    } else if (combinedBody && queries[i].name === "leg.body_strict") {
+      const rows = r.rows as (Hit & Tokens & { loose_ok: number })[];
+      const strip = (x: Hit & Tokens & { loose_ok: number }): Hit & Tokens => ({
+        id: x.id,
+        score: x.score,
+        ...(x.body_tokens !== undefined
+          ? { ident_tokens: x.ident_tokens, body_tokens: x.body_tokens }
+          : {}),
+      });
+      collect("body_strict", rows.slice(0, c.gate.listK).map(strip));
+      collect(
+        "body_loose",
+        rows
+          .filter((x) => x.loose_ok)
+          .slice(0, c.gate.listK)
+          .map(strip),
+      );
+    } else collect(queries[i].name.slice(4), r.rows as Hit[]);
   }
+  const useCombinedDf =
+    !legacyReads && impUnits.length > 0 && !imprintTruncated;
+  const activeDf = legacyReads ? useProfileDf : useCombinedDf;
   const unitDocs = new Map(
-      truncated ? [] : unitRows.map((x) => [profiled[x.k], x.docs]),
+      useProfileDf
+        ? unitRows.map((x) => [profiled[x.k], x.docs])
+        : useCombinedDf
+          ? combinedDocs
+          : [],
     ),
-    profiledSet = new Set(profiled);
+    profiledSet = new Set(
+      legacyReads ? profiled : useCombinedDf ? impUnits : [],
+    );
   const avgTokens = Math.max(
     1,
     scopeStats.tokens / Math.max(1, scopeStats.docs),
   );
   const unitDf = (u: string) =>
     unitDocs.get(u) ??
-    (!truncated && profiledSet.has(u)
+    (activeDf && profiledSet.has(u)
       ? 0
       : Math.min(scopeStats.docs, df.get(u) ?? scopeStats.docs));
   const scored = unique([...body, ...terms.ident]);
@@ -758,6 +884,7 @@ export async function recall(
         c.graph,
         explain.graph,
         c.knn?.enabled !== false,
+        legacyReads,
       );
       legs.graph = graph.hits;
       graph.rescue.forEach((v, k) => rescue.set(k, v));
@@ -783,11 +910,20 @@ export async function recall(
   const rankedIds = JSON.stringify(ranked.map((x) => x.id)),
     pool = ids(ranked.map((x) => x.id));
   const dd = { ...defaults.rerank.drilldown!, ...c.rerank.drilldown },
-    drill = req.drilldown !== false && dd.enabled !== false;
+    hasMultiChunk =
+      legacyReads ||
+      !(
+        scopeStats.docs > 0 &&
+        scopeStats.docs >= n &&
+        scopeStats.docs === scopeStats.sources
+      ),
+    drill = req.drilldown !== false && dd.enabled !== false && hasMultiChunk;
   const [detail, relations, deep] = await db.batch([
     stmt(
       "recall.recheck",
-      sql`SELECT ${columns},f.ident_tokens,f.body_tokens FROM sp_memories m LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.id IN ${pool} AND ${where} LIMIT 60`,
+      legacyReads
+        ? sql`SELECT ${columns},f.ident_tokens,f.body_tokens FROM sp_memories m LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.id IN ${pool} AND ${where} LIMIT 60`
+        : sql`SELECT ${columns},f.ident_tokens,f.body_tokens FROM json_each(${rankedIds}) j CROSS JOIN sp_memories m ON m.id=j.value LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE ${where} LIMIT 60`,
       "visible",
     ),
     stmt(
@@ -800,7 +936,7 @@ export async function recall(
       ? [
           stmt(
             "recall.drilldown",
-            sql`SELECT ${columns},f.ident_tokens,f.body_tokens,j.aid FROM (SELECT a.value aid,s.scope_key k,s.source_ref r,s.source_seq q,min(a.key) o FROM json_each(${rankedIds}) a CROSS JOIN sp_memories s ON s.id=a.value WHERE s.source_ref IS NOT NULL AND EXISTS(SELECT 1 FROM sp_memories m WHERE m.id=s.id AND ${where}) GROUP BY s.scope_key,s.source_ref ORDER BY o LIMIT ${dd.topSources}) j CROSS JOIN sp_memories m ON m.scope_key=j.k AND m.source_ref=j.r LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.source_ref IS NOT NULL AND m.origin<>'ai' AND (j.q IS NULL OR m.source_seq BETWEEN j.q-32 AND j.q+32) AND m.id NOT IN ${pool} AND ${where} ORDER BY (SELECT count(*) FROM json_each(${JSON.stringify(scored)}) u WHERE instr(' '||f.ident_tokens||' '||f.body_tokens||' ',' '||u.value||' ')>0) DESC,abs(coalesce(m.source_seq,0)-coalesce(j.q,0)),m.id LIMIT ${dd.maxExtra}`,
+            sql`SELECT ${columns},f.ident_tokens,f.body_tokens,j.aid FROM (SELECT a.value aid,m.scope_key k,m.source_ref r,m.source_seq q,min(a.key) o FROM json_each(${rankedIds}) a CROSS JOIN sp_memories m ON m.id=a.value WHERE m.source_ref IS NOT NULL AND ${where} GROUP BY m.scope_key,m.source_ref ORDER BY o LIMIT ${dd.topSources}) j CROSS JOIN sp_memories m ON m.scope_key=j.k AND m.source_ref=j.r LEFT JOIN sp_memory_fts f ON f.rowid=m.id WHERE m.source_ref IS NOT NULL AND m.origin<>'ai' AND (j.q IS NULL OR m.source_seq BETWEEN j.q-32 AND j.q+32) AND m.id NOT IN ${pool} AND ${where} ORDER BY (SELECT count(*) FROM json_each(${JSON.stringify(scored)}) u WHERE instr(' '||f.ident_tokens||' '||f.body_tokens||' ',' '||u.value||' ')>0) DESC,abs(coalesce(m.source_seq,0)-coalesce(j.q,0)),m.id LIMIT ${dd.maxExtra}`,
             "visible",
           ),
         ]

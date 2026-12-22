@@ -37,11 +37,13 @@ export function graphStatements(
   scope: string[],
   dfMax: number,
   neighbours = true,
+  legacyReads = false,
 ) {
   const seed = ids(seeds),
     terms = ids(query.slice(0, 16)),
     keys = ids(scope);
-  const g1 = sql`WITH seed_norm AS (
+  const g1 = legacyReads
+    ? sql`WITH seed_norm AS (
  SELECT e.norm,0 from_query FROM sp_entity_mentions em CROSS JOIN sp_entities e ON e.id=em.entity_id WHERE em.memory_id IN ${seed}
  UNION SELECT value,1 FROM json_each(${JSON.stringify(query.slice(0, 16))})
  UNION SELECT e.norm,1 FROM sp_entity_aliases a CROSS JOIN sp_entities e ON e.id=a.entity_id WHERE a.norm IN ${terms} AND e.scope_key IN ${keys}),
@@ -49,7 +51,22 @@ export function graphStatements(
  SELECT e.norm,e.df,st.from_query,em.memory_id,em.weight FROM start st
  CROSS JOIN sp_entities e ON e.norm=st.norm AND e.scope_key IN ${keys}
  CROSS JOIN sp_entity_mentions em ON em.entity_id=e.id CROSS JOIN sp_memories m ON m.id=em.memory_id
- WHERE e.df<=${dfMax} AND ${visible(d, p)} ORDER BY e.df,em.memory_id DESC LIMIT 3000`;
+ WHERE e.df<=${dfMax} AND ${visible(d, p)} ORDER BY e.df,em.memory_id DESC LIMIT 3000`
+    : sql`WITH seed_norm AS (
+ SELECT e.norm,0 from_query FROM sp_entity_mentions em CROSS JOIN sp_entities e ON e.id=em.entity_id WHERE em.memory_id IN ${seed}
+ UNION SELECT value,1 FROM json_each(${JSON.stringify(query.slice(0, 16))})
+ UNION SELECT e.norm,1 FROM sp_entity_aliases a CROSS JOIN sp_entities e ON e.id=a.entity_id WHERE a.norm IN ${terms} AND e.scope_key IN ${keys}),
+ start AS (SELECT norm,max(from_query) from_query FROM seed_norm GROUP BY norm),
+ top_e AS MATERIALIZED (
+ SELECT e.id,e.norm,e.df,st.from_query FROM start st
+ CROSS JOIN sp_entities e ON e.norm=st.norm AND e.scope_key IN ${keys}
+ WHERE e.df<=${dfMax} ORDER BY st.from_query DESC,e.df,e.id LIMIT 14),
+ cand AS MATERIALIZED (
+ SELECT te.norm,te.df,te.from_query,em.memory_id,em.weight FROM top_e te
+ CROSS JOIN sp_entity_mentions em ON em.entity_id=te.id LIMIT 120)
+ SELECT c.norm,c.df,c.from_query,c.memory_id,c.weight FROM cand c
+ CROSS JOIN sp_memories m ON m.id=c.memory_id
+ WHERE ${visible(d, p)} ORDER BY c.df,c.memory_id DESC LIMIT 120`;
   const branch = (
     col: string,
   ) => sql`SELECT x.src_id a,x.dst_id b,x.relation FROM sp_edges x CROSS JOIN sp_memories ma ON ma.id=x.src_id CROSS JOIN sp_memories mb ON mb.id=x.dst_id
@@ -165,10 +182,20 @@ export async function expand(
   c: SpiegelConfig["graph"],
   explain: RecallExplain["graph"],
   neighbours = true,
+  legacyReads = false,
 ) {
   const start = seeds.map((x) => x.id);
   const [one, two] = await d.db.batch(
-    graphStatements(d, p, start, terms, scope, c.dfExpandMax, neighbours),
+    graphStatements(
+      d,
+      p,
+      start,
+      terms,
+      scope,
+      c.dfExpandMax,
+      neighbours,
+      legacyReads,
+    ),
   );
   const rows = one.rows as MentionRow[],
     edges = [

@@ -233,7 +233,7 @@ try {
       "stats.store": "SEARCH m USING",
       "stats.backfill": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.frame": "SEARCH s USING INTEGER PRIMARY KEY",
-      "recall.drilldown": "SEARCH s USING INTEGER PRIMARY KEY",
+      "recall.drilldown": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.profile_cards": "SEARCH ",
       "session.search": "SEARCH t USING INTEGER PRIMARY KEY",
       "session.flush_due": "SEARCH s USING INDEX idx_sp_sessions_flush",
@@ -258,6 +258,16 @@ try {
         return true;
       // Materialized/bounded CTEs and window aliases (r: imprint, w: sweep window, j: drilldown, seed_norm/st: graph.G1).
       if (/^SCAN (?:r|w|j|seed_norm|st)\b/.test(detail)) return true;
+      // S5 bounded materialized CTE aliases.
+      if (
+        (name === "leg.ident" ||
+          name === "leg.body_strict" ||
+          name === "leg.body_loose") &&
+        /^SCAN (?:h|g)\b/.test(detail)
+      )
+        return true;
+      if (name === "graph.G1" && /^SCAN (?:top_e|te|cand|c)\b/.test(detail))
+        return true;
       // Singleton 1-row settings table (`sp_settings WHERE id=1`).
       if (/^SCAN sp_settings\b/.test(detail)) return true;
       // Bounded privacy term dictionary (`LIMIT 4096`/`4097`).

@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Phase 0 S5 (Recall Read Reduction)
+
+- Rewrote `leg.ident`, `leg.body_strict`, `leg.body_loose` (bounded FTS-first CTEs with pigeonhole/df-capped `body_loose`), `recall.imprint` (single-pass bounded `imprintRowsQuery` scored with `imprintLeg`, skipping the separate `recall.profile_df` round trip), `graph.G1` (materialized `top_e`/`cand` before `visible()`), and `recall.recheck` (`json_each` join instead of `MULTI-INDEX OR`), with `runtime.legacyReads: true` kept as a rollback flag.
+
 ### Phase 0 PR-3 (Audit Hardening & R5-1/R5-2)
 
 - AI budget isolation (`T0-26`): capped read-only callers in `decide` and `auditTrajectory` at 25% of `daily_calls` / `daily_tokens`.

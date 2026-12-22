@@ -130,6 +130,7 @@ export const defaults: SpiegelConfig = {
     nightlyScopes: 4,
     nightlyInCron: false,
     d1Budget: 400,
+    legacyReads: false,
   },
   vector: {
     skipExtractedParent: false,
@@ -148,6 +149,7 @@ export const freePreset = (): Partial<SpiegelConfig> => ({
     nightlyScopes: 1,
     nightlyInCron: true,
     d1Budget: 44,
+    legacyReads: false,
   },
   vector: {
     skipExtractedParent: true,

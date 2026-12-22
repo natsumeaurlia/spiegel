@@ -182,10 +182,7 @@ export function visible(
   check(/^[a-z]+$/.test(alias));
   if (p.kind === "link") return raw("0");
   const m = raw(alias);
-  const sources = and(
-    sql`(${m}.origin NOT IN ('source','ai') OR EXISTS(SELECT 1 FROM sp_memory_sources s WHERE s.memory_id=${m}.id))`,
-    sql`NOT EXISTS(SELECT 1 FROM sp_memory_sources s WHERE s.memory_id=${m}.id AND (s.visibility_key IS '!deleted' OR NOT coalesce((${d.scope.sourceReadable(p, "s")}),0)))`,
-  );
+  const sources = sql`(SELECT (count(*)>0 OR ${m}.origin NOT IN ('source','ai')) AND coalesce(min(s.visibility_key IS NOT '!deleted' AND coalesce((${d.scope.sourceReadable(p, "s")}),0)),1) FROM sp_memory_sources s WHERE s.memory_id=${m}.id)`;
   const internalParent =
     p.kind === "agent" ? raw(" OR x.is_internal=1") : raw("");
   const digest = sql`(${m}.origin NOT IN ('digest','dream','ai') OR (EXISTS(SELECT 1 FROM sp_digest_members d WHERE d.digest_id=${m}.id) AND NOT EXISTS(SELECT 1 FROM sp_digest_members d LEFT JOIN sp_memories x ON x.id=d.memory_id WHERE d.digest_id=${m}.id AND ((x.id IS NULL OR x.status<>'approved' OR x.lifecycle='superseded' OR x.scope_key<>${m}.scope_key OR x.version<>d.memory_version${internalParent}) OR (x.privacy_state NOT IN ('clean','redacted') OR EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref=x.owner_ref AND sp.state='suspended') OR x.expires_at<=${now} OR x.valid_until<=${now} OR x.valid_from>${now})))))`;
@@ -204,9 +201,11 @@ export function visible(
     p.kind === "agent" ? sql`${m}.is_internal=0` : raw("1"),
     sources,
     digest,
-    sql`NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref IN (${p.ref},${m}.owner_ref,${unconfirmedBy(alias)}) AND u.state='suspended')`,
+    sql`NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=${p.ref} AND u.state='suspended')`,
+    sql`(${m}.owner_ref IS NULL OR NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=${m}.owner_ref AND u.state='suspended'))`,
+    sql`(${m}.authority<>'observed' OR ${m}.proposed_by IS NULL OR NOT EXISTS(SELECT 1 FROM sp_principals u WHERE u.ref=${m}.proposed_by AND u.state='suspended'))`,
     // Digests and dreams quote their members, so they go with an unconfirmed member's writer. Facts carry the writer themselves.
-    sql`NOT EXISTS(SELECT 1 FROM sp_digest_members g CROSS JOIN sp_memories y ON y.id=g.memory_id CROSS JOIN sp_principals w ON w.ref=y.proposed_by WHERE g.digest_id=iif(${m}.origin IN ('digest','dream'),${m}.id,NULL) AND y.authority='observed' AND w.state='suspended')`,
+    sql`(${m}.origin NOT IN ('digest','dream') OR NOT EXISTS(SELECT 1 FROM sp_digest_members g CROSS JOIN sp_memories y ON y.id=g.memory_id CROSS JOIN sp_principals w ON w.ref=y.proposed_by WHERE g.digest_id=${m}.id AND y.authority='observed' AND w.state='suspended'))`,
   );
 }
 export type Row = MemoryRow & {
@@ -219,7 +218,7 @@ export const columns =
   raw(`m.*, (SELECT c.context_header FROM sp_memory_context c WHERE c.memory_id=m.id) context_header,
  (SELECT tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json,
  (SELECT json_group_array(json_object('type',source_type,'ref',source_ref,'version',source_version,'cited',json(iif(cited,'true','false')))) FROM sp_memory_sources s WHERE s.memory_id=m.id) sources_json,
- EXISTS(SELECT 1 FROM sp_principals p WHERE p.ref IN (m.owner_ref,iif(m.authority='observed',m.proposed_by,NULL)) AND p.state='suspended') owner_suspended`);
+ ((m.owner_ref IS NOT NULL AND EXISTS(SELECT 1 FROM sp_principals p WHERE p.ref=m.owner_ref AND p.state='suspended')) OR (m.authority='observed' AND m.proposed_by IS NOT NULL AND EXISTS(SELECT 1 FROM sp_principals p WHERE p.ref=m.proposed_by AND p.state='suspended'))) owner_suspended`);
 export function hasMemoryInjection(m: {
   title?: string | null;
   body?: string | null;

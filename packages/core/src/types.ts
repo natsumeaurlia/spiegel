@@ -1015,6 +1015,8 @@ export interface RuntimeConfig {
   nightlyInCron: boolean;
   /** Maximum D1 calls one queue invocation may spend before yielding. */
   d1Budget?: number;
+  /** Rollback switch for pre-S5 recall SQL queries. */
+  legacyReads?: boolean;
 }
 export interface VectorConfig {
   /** Drop the vector of a memory whose extracted facts carry its content. */
