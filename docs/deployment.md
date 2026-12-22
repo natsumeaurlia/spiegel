@@ -224,3 +224,10 @@ SETUP_TOKEN=$(openssl rand -hex 32) bun run dev
 - Configure hooks with `--adapter claude-code|codex|opencode|hermes`, `--url`, `--token` (or `SPIEGEL_URL` / `SPIEGEL_TOKEN`), and `--state` (stored with `0o600` permissions). When the Worker is down or exceeds `--deadline-ms`, the hook exits `0` with `delivery: "unverified"`.
 - Default `POST /mcp` lists five tools (`spiegel_recall`, `spiegel_reflect`, `spiegel_get_memory`, `spiegel_search_sessions`, `spiegel_observe`). Legacy clients may append `?tools=full`.
 - Use `spiegel index-git --scope <scope> [--repo PATH] [--diff] [--max-commits N]` to ingest commit metadata without author/email identifiers and with diffs omitted by default. Use `spiegel init`, `spiegel doctor [--live]`, and `spiegel verify [--replay N] [--guards FILE]` for local setup and guard replay.
+
+## Autonomous learning, outbound AI gate & claim linting (Phase 4)
+
+- Slow-path autonomous rule learning (`config.learning.slowPathEnabled`) ships **OFF** by default until the 489-pair live evaluation passes with 95% CI lower bound `> 0`. Fast-path corrections apply immediately as rollbackable `observed` sheets under a `run` ID without closing human `stated` ground rows.
+- External AI egress (`packages/worker/src/outbound.ts`) ships **OFF** by default. Worker code reads only `SPIEGEL_LLM_*` and `SPIEGEL_DECISION_*` and ignores `SPIEGEL_TRAJECTORY_*` (CLI/CI-only). Changing destination URL, model, or role invalidates consent immediately.
+- Run `spiegel lint-claims --sources sources.md --claims claims.json [--max 30]` to verify up to 30 claims against allowlisted primary sources; output is proposals only and never mutates live rules.
+- `raven-1` is not enabled or required for Phase 4 closure (deferred until 100 labeled items exist with <=5% FP).

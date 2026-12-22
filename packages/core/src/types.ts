@@ -540,6 +540,25 @@ export interface RecallLanes {
   standing: PackedRecallItem[];
   conflicts: [number, number][];
 }
+export interface LearningConfig {
+  /** Slow-path autonomous rule learning (OFF by default until live 489-pair gate passes). */
+  slowPathEnabled: boolean;
+  /** Minimum cue count for the fast slow-path trigger (paired with minHoursFast). */
+  minCuesFast: number;
+  minHoursFast: number;
+  /** Minimum cue count for the daily slow-path trigger (paired with minHoursSlow). */
+  minCuesSlow: number;
+  minHoursSlow: number;
+  /** Hard cap on edits per learning run (also min(ceil(maxEditRatio * N), maxEditsCap)). */
+  maxEditsCap: number;
+  maxEditRatio: number;
+  /** Maximum fraction of total rule characters allowed to shrink in a single run. */
+  maxCharDropRatio: number;
+  /** Days to pause a scope's slow path after consecutiveRollbackLimit rollbacks. */
+  cooldownDays: number;
+  consecutiveRollbackLimit: number;
+}
+
 export interface RetrievalConfig {
   /** Use the Phase 2 5-stage decide/pack path (false rolls back to legacy v3 gate). */
   vnextDecide: boolean;
@@ -1317,6 +1336,8 @@ export interface SpiegelConfig {
   vector?: VectorConfig;
   /** Phase 2 5-stage retrieval controls and per-stage rollback flags. */
   retrieval?: RetrievalConfig;
+  /** Phase 4 zero-approval learning controls (slow path defaults OFF). */
+  learning?: LearningConfig;
   /** Default value for auto-approving clean MCP/agent writes when unset in sp_settings.config_json. */
   autoApproveAgentWrites?: boolean;
 }

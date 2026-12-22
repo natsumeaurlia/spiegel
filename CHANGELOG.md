@@ -4,6 +4,13 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Phase 4 (Zero-Approval Self-Improvement, Outbound Gate & Claim Linting)
+
+- Added `LearningConfig` (`slowPathEnabled: false` by default) and `packages/core/src/learning.ts` (`shouldLaunchSlowPath`, `filterLearningSignals`, `validateLearningDraft`, `applyLearningRunBounds`, `runLearningCycle`, `evaluateRollback`, `rollbackLearningRun`, `measureFalseRejectionRate`), exported from `@natsumeaurlia/spiegel-core` along with `flat` and `ungrounded`.
+- Added single Worker external-AI egress gate `packages/worker/src/outbound.ts` (`consentKey`, `readWorkerExternalConfig` ignoring `SPIEGEL_TRAJECTORY_*`, recursive `scrubOutboundPayload`, `sendExternalAi` with pre- and post-scrub 256 KB caps, HTTPS-only, `redirect: "error"`, role timeouts, and default OFF).
+- Added CLI `lint-claims` (`packages/cli/src/lint-claims.ts`) enforcing `sources.md` allowlist, 30-claim cap, and proposals-only verdicts (`supported | outdated | contradicted | not_found`).
+- Added `packages/core/tests/learning.test.ts`, `packages/worker/tests/outbound.test.ts`, `packages/cli/tests/lint-claims.test.ts`, `benchmarks/canary/canary.test.ts`, and `docs/phase4-gate-report.md` (`raven-1` skipped; live 489-pair slow-path evaluation `unverified`).
+
 ### Phase 3 (Harness, Five Slim MCP Tools, Events & CLI Ecosystem)
 
 - Added `packages/core/src/port.ts` (`SpiegelPort`, `EventEnvelopeInput`, `EventItemResult`, `GuardRuleSpec`, `ObserveInput`) and exported it from `@natsumeaurlia/spiegel-core`.

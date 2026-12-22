@@ -2,6 +2,7 @@ import type {
   SpiegelConfig,
   RuntimeConfig,
   RetrievalConfig,
+  LearningConfig,
   CellMode,
   Settings,
   SqlDriver,
@@ -154,6 +155,18 @@ export const defaults: SpiegelConfig = {
     highlights: false,
     gear2Reflect: true,
   },
+  learning: {
+    slowPathEnabled: false,
+    minCuesFast: 20,
+    minHoursFast: 6,
+    minCuesSlow: 1,
+    minHoursSlow: 24,
+    maxEditsCap: 10,
+    maxEditRatio: 0.05,
+    maxCharDropRatio: 0.05,
+    cooldownDays: 30,
+    consecutiveRollbackLimit: 2,
+  },
 };
 /** Fits the Workers Free plan: small cron batches, one Vectorize namespace per visibility and fewer vectors. */
 export const freePreset = (): Partial<SpiegelConfig> => ({
@@ -246,6 +259,13 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
       : undefined),
     ...d.config?.retrieval,
   };
+  const learning: LearningConfig = {
+    ...defaults.learning!,
+    ...(stored.learning && typeof stored.learning === "object"
+      ? (stored.learning as Partial<LearningConfig>)
+      : undefined),
+    ...d.config?.learning,
+  };
   const auto_approve_agent_writes =
     typeof stored.autoApproveAgentWrites === "boolean"
       ? stored.autoApproveAgentWrites
@@ -264,6 +284,7 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
       ...d.config,
       runtime,
       retrieval,
+      learning,
       brief: nested(defaults.brief, stored.brief, d.config?.brief),
       autoApproveAgentWrites: auto_approve_agent_writes,
     } as SpiegelConfig,

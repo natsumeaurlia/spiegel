@@ -16,12 +16,18 @@ import {
 } from "@natsumeaurlia/spiegel-core";
 import { deploy } from "./deploy";
 import { indexGit, readGitCommits } from "./git";
+import {
+  lintClaims,
+  parseSourcesAllowlist,
+  type LintClaimInput,
+  type PrimarySourceDoc,
+} from "./lint-claims";
 import { replayGuardsOnCommits } from "@natsumeaurlia/spiegel-harness/guard";
 const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|reflect|brief|recent|undo|mode|dream|health|sync|principals|revoke|sessions|index-git|init|doctor|verify|deploy [--free] [--url URL] [--json]\nindex-git --scope SCOPE [--repo PATH] [--diff] [--max-commits N] indexes commits without author/email, deduped by patch-id\ninit prints starter config and hook template (0600); doctor [--live] checks Node >=20, hook bundle, and local health\nverify [--replay N] [--repo PATH] [--guards FILE] replays declarative guard rules on git commit history\nrecent [--scope SCOPE] [--limit N] [--cursor TOKEN] lists what applied without a person\nundo c12 | m34 | s5 | RUN takes back one change, one memory, one skill version or a whole run\nmode [SCOPE auto|approve] shows or sets which scopes wait for a person\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor TOKEN | --after REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+  "spiegel retain|recall|reflect|brief|recent|undo|mode|dream|health|sync|principals|revoke|sessions|index-git|init|doctor|verify|lint-claims|deploy [--free] [--url URL] [--json]\nlint-claims --sources FILE --claims FILE [--max N] checks up to 30 claims against allowlisted primary sources (proposals only)\nindex-git --scope SCOPE [--repo PATH] [--diff] [--max-commits N] indexes commits without author/email, deduped by patch-id\ninit prints starter config and hook template (0600); doctor [--live] checks Node >=20, hook bundle, and local health\nverify [--replay N] [--repo PATH] [--guards FILE] replays declarative guard rules on git commit history\nrecent [--scope SCOPE] [--limit N] [--cursor TOKEN] lists what applied without a person\nundo c12 | m34 | s5 | RUN takes back one change, one memory, one skill version or a whole run\nmode [SCOPE auto|approve] shows or sets which scopes wait for a person\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor TOKEN | --after REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
 /** The raster type named by the leading bytes, which the server checks again. */
 function rasterType(b: Uint8Array): MediaMimeType | undefined {
   const head = Buffer.from(b.subarray(0, 12)).toString("latin1");
@@ -110,6 +116,9 @@ export async function main(args: string[]) {
       replay: string,
       guards: string,
       live: flag,
+      sources: string,
+      claims: string,
+      max: string,
     },
   });
   if (v.help || !cmd) {
@@ -186,6 +195,25 @@ export async function main(args: string[]) {
     show({ scanned_commits: commits.length, ...report });
     if (!report.eligible) process.exitCode = 1;
     return;
+  }
+  if (cmd === "lint-claims") {
+    if (!v.sources || !v.claims) {
+      throw Error("--sources FILE and --claims FILE are required");
+    }
+    const allowlist = parseSourcesAllowlist(await readFile(v.sources, "utf8"));
+    const parsed = JSON.parse(await readFile(v.claims, "utf8")) as {
+      claims: LintClaimInput[];
+      documents: PrimarySourceDoc[];
+    };
+    const docs = new Map((parsed.documents ?? []).map((d) => [d.url, d]));
+    return show(
+      lintClaims(
+        parsed.claims ?? [],
+        docs,
+        allowlist,
+        v.max ? Number(v.max) : undefined,
+      ),
+    );
   }
   const path = join(homedir(), ".config", "spiegel", "config.json");
   let config: { url?: string; token?: string } = {};

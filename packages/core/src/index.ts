@@ -1,5 +1,7 @@
 export * from "./types";
 export * from "./port";
+export * from "./learning";
+export { flat, ungrounded } from "./grounding";
 export { createSpiegel, validPrincipalRef } from "./api";
 export { store } from "./store";
 export { d1 } from "./drivers/d1";
