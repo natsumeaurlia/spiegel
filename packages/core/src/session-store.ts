@@ -1434,7 +1434,8 @@ async function flushSession(
             ? {
                 exchange: {
                   // The row's own ID: a session that is removed and made again under its name is another conversation.
-                  thread: "session:" + fresh.id,
+                  // Row IDs repeat between deployments, and an export of each may meet in a third.
+                  thread: "session:" + fresh.id + ":" + fresh.created_at,
                   exchange: u.exchange,
                   turn: u.startSeq,
                   piece: u.chunkIdx,

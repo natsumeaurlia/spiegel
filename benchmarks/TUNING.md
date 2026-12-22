@@ -481,3 +481,51 @@ PMB with development noise (`correct/77`, `empty_error`). All runs have 0 leaks 
 | 25,008    | 8/77, 0.88  | 49/77, 0.12          | 50/77, 0.12            | 44/77, 0.12           | 45/77, 0.12           | 45/77, 0.12          | 55/77, 0.00        |
 
 Every size from 35 to 25,008 meets the `empty_error <= 0.15` scale target for `--rerank on` (dense), `--rerank off` (dense), lexical `off`, lexical `on` (fixed by V2-1 so calibrated reranking without dense strictly matches or improves over lexical `off` at all seven sizes), and `structured`. In `--rerank auto` (dense), `empty_error` is `0.16` (4 of 25 empty-gold queries, 1 query above 0.15) at 35, 200 and 350 documents. Remaining limits on the development split: `structured` (`zero-llm` raw text) is 55/77 (22 misses from unextracted names), `multi-hop` R@10 is 0.6477, and `funes-memory` is bounded by candidate recall and `bge-reranker-base` ranking quality.
+
+## Round 5
+
+Round 5 looked at conversations between a person and an agent, at questions in Japanese and Chinese, and at questions that name a document. Only development questions were used, with the full session banks (139 and 635 sessions). LegalBench-RAG had no development split. A hash of the question ID now puts 405 of its 776 questions in one, and round 5 used 40 of them from each of the four parts, 160 in all.
+
+### How it was measured
+
+- Scores come from the scorer of each benchmark, not from our own: found@8 for `recall-eval` (top 8 within 5,300 tokens) and recall@5 for LegalBench-RAG mini (top 5 within 4,096 tokens).
+- Conversations are stored through the session API, as an agent would store them, and read with `frame: "exchange"`. The rows of round 4 stored fixed 512-token chunks as documents. The same questions give the old engine 0.514 / 0.533 through the session API, against 0.597 / 0.700 with fixed chunks and `--frame`. Both are listed, and the higher one is the fair starting point.
+- A difference of three questions or fewer is not called an improvement, because many variants ran on the same questions.
+
+### Kept levers
+
+- **Exchange units**: what was asked, what was done and what was answered are cut as one exchange, and a hit returns with its request and its answer. The answer to "why did we do X" often lies in a reply that shares no word with the question.
+- **Wide keyword leg**: `body_loose` asks for every word of the question that some memory holds and at most half of them do, up to 40, instead of the 12 rarest, and weighs 1.5 instead of 0.5. A long question says what it wants in its common words too. `ORDER BY f.rank` lets FTS5 hand over the matches best first, so the wider leg reads fewer rows than the old ones.
+- **Terms at word boundaries**: the index keeps every pair of neighbouring characters, and the question now asks only for the pairs inside its words. Pairs across a boundary were rare in the corpus, so they looked important and took slots from real words.
+- **`also`**: a question in one language finds little in records in another one by its words. The caller, usually a model, passes the question in the language of the records. The engine makes no model call for it.
+- **Reading on in a named document**: a second rerank call without the document's name. It started as the only order of the document (0.44 on LegalBench). An independent review found that a question about the document as a whole then lost its best chunk, so the first reading's best chunk now stays in second place. That costs 0.03 and was kept because the benchmark has no such question and real use does.
+
+### Rejected ablations
+
+| Change                                                                   | Outcome (development split)                                                                              |
+| ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| `bge-reranker-v2-m3` in place of `bge-reranker-base`                     | No gain beyond three questions, twice the size, not offered on Workers AI                                |
+| Choosing the document from its opening instead of its three best chunks  | Right document 0.76 to 0.81 for every variant, no variant ahead by more than three questions             |
+| Skipping the second reading by the reranker score or the words left over | No threshold separated questions about a document from questions inside it                               |
+| Speaker names replaced by roles for two-person chats                     | LoCoMo questions with any evidence within 4,000 tokens 0.991 to 0.953, so store named chats as documents |
+
+### Round 5 development run
+
+| Suite                                                   | Round 4, fixed chunks | Round 4 engine, this harness | Round 5        |
+| ------------------------------------------------------- | --------------------- | ---------------------------- | -------------- |
+| `funes-memory` found@8 (72)                             | 0.597                 | 0.514                        | **0.861**      |
+| `funes-memory` found@8, reranker off                    | not measured          | not measured                 | 0.806          |
+| `swe-chat-zh` found@8 (30)                              | 0.700                 | 0.533                        | **0.900**      |
+| `funes-memory` questions put in Japanese, English logs  | not measured          | not measured                 | 0.569          |
+| the same with the English wording in `also`             | not measured          | not measured                 | **0.778**      |
+| LegalBench-RAG mini recall@5 (160)                      | not measured          | 0.285                        | **0.408**      |
+| PrecisionMemBench text (`memories` only)                | 59/77, ee 0.12        | 59/77, ee 0.12               | 60/77, ee 0.12 |
+| PrecisionMemBench text with 60 LoCoMo sessions as noise | not measured          | 60/77, ee 0.16               | 60/77, ee 0.16 |
+| LoCoMo-dev, all evidence turns in the top 10 (760)      | not measured          | 0.807                        | 0.813          |
+| LongMemEval-dev, all evidence turns in the top 10 (100) | not measured          | 0.760                        | 0.760          |
+
+A Japanese translation of three LoCoMo development conversations (232 questions, not in the repository because of the license of LoCoMo) went from 0.108 / 0.478 / 0.603 / 0.711 to 0.526 / 0.634 / 0.746 / 0.810 of questions with every evidence turn within 1,000 / 2,000 / 4,000 / 8,000 tokens. The English original stayed level (0.767 / 0.841 / 0.927 / 0.957 to 0.772 / 0.845 / 0.914 / 0.948).
+
+Rows read in D1 for one question, mean of 12 on Miniflare: 44,467 to 9,170 with 78,789 document chunks and 20,971 to 11,983 with a conversation bank.
+
+What still limits the score: on LegalBench the right document is the leading one for about four questions in five, and the rest cannot be found inside it. A question in Japanese over English logs without `also` depends on the embedding alone.

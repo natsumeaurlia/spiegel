@@ -4,6 +4,18 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Recall by exchange, other languages and named documents
+
+- A session flush now cuts a conversation by exchange (one request and everything done for it) and records each chunk's place in `sp_memory_exchange` (`0016_exchanges.sql`). `frame: "exchange"` returns one hit per exchange with the request it served, the reply that closed it and the next request. It is the default of `spiegel_recall` over MCP; REST, CLI (`--exchange`), dashboard and SDK callers opt in. Export and import carry the place.
+- `also` takes up to three other wordings of a question, for records in another language or in other terms. Each wording is matched and judged on its own, so a wording cannot borrow evidence from another one.
+- Japanese and Chinese: queries are cut at word boundaries before the two-character terms are made, so a pair of characters that spans two words no longer counts as a term, and a noun of one character is searched by prefix.
+- The wide keyword leg (`body_loose`) asks for up to 40 words of the question instead of the 12 rarest and weighs more in the fusion. Keyword legs take matches from FTS5 best first and stop at the limit, which cuts the D1 rows a recall reads.
+- When a question names a document, recall reads that document once more for what the question asks besides the name (`rerank.drilldown.within`, 0 turns it off). The second call has its own budget reservation and cannot undo the first.
+- `GET /api/memories/:id?around=N` and `spiegel_get_memory` `around` add up to ten chunks on each side from the same source.
+- A deployment where AI was never turned on and the search settings were never changed starts with reranking `on` and a search budget of 2,000 calls and 10,000,000 tokens a day, at most 2,830 of the 10,000 free Workers AI neurons. Language model calls count 20 tokens for one while the budget has that size. Every other deployment keeps its settings.
+- `maxTokens` and `frameTokens` count one token for each Japanese, Chinese, Korean or Thai character instead of a quarter.
+- Development results and rejected experiments are in Round 5 of `benchmarks/TUNING.md`.
+
 ### Phase 4 (Zero-Approval Self-Improvement, Outbound Gate & Claim Linting)
 
 - Added `LearningConfig` (`slowPathEnabled: false` by default) and `packages/core/src/learning.ts` (`shouldLaunchSlowPath`, `filterLearningSignals`, `validateLearningDraft`, `applyLearningRunBounds`, `runLearningCycle`, `evaluateRollback`, `rollbackLearningRun`, `measureFalseRejectionRate`), exported from `@natsumeaurlia/spiegel-core` along with `flat` and `ungrounded`.

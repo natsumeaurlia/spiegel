@@ -12,6 +12,7 @@ import { boundary, keys, quote, safeTerms, scrub, visible } from "../policy";
 import { clean, now, scopeClause } from "../store";
 import { detectInstructionInjection } from "../poisoning";
 import { languageTokens, reserveStatements, settings } from "../settings";
+import { readerTokens } from "../sessions";
 import { queryTerms } from "../text";
 import { isProfileOrTimeline, recall } from "./pipeline";
 
@@ -503,7 +504,7 @@ export async function reflect(
   );
   let budget = maxTokens;
   const fits = (m: RecalledMemory, keep = false) => {
-    const cost = Math.ceil((m.title + m.body).length / 4);
+    const cost = readerTokens(m.title + m.body);
     if (cost > budget && !keep) return false;
     budget -= cost;
     return true;

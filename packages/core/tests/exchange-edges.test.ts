@@ -556,6 +556,58 @@ test("a document stored before exchanges were recorded keeps its cuts when it is
   }
 });
 
+test("a document that lost its first chunk is still cut as before when it is sent again", async () => {
+  const f = await boot({ clock: undefined }),
+    body = Array.from(
+      { length: 60 },
+      (_, i) => `第${i}項では、倉庫の棚番号と担当者の交代について定める。`,
+    ).join(""),
+    cuts = splitAsBefore(body);
+  expect(cuts.length).toBeGreaterThan(1);
+  const made: number[] = [];
+  for (const [seq, part] of cuts.entries())
+    made.push(
+      (
+        await f.api.retain(owner, {
+          scope: "space",
+          body: part,
+          idempotencyKey: "K:" + seq,
+        })
+      ).memories[0]!.id,
+    );
+  f.raw.run("UPDATE sp_memories SET created_at=1");
+  await f.api.forget(owner, { id: made[0]! });
+  const again = await f.api.retain(owner, {
+    scope: "space",
+    body,
+    chunk: "auto",
+    idempotencyKey: "K",
+  });
+  expect([again.created, again.unchanged]).toEqual([1, cuts.length - 1]);
+});
+
+test("maxTokens counts Japanese neighbours and merged passes as a reader does", async () => {
+  const f = await boot(),
+    page = (i: number) =>
+      `第${i}章の手順。` + "棚卸しの記録を担当者が確認する。".repeat(20);
+  for (let seq = 0; seq < 5; seq++)
+    await f.api.retain(owner, {
+      scope: "space",
+      body: seq === 2 ? "金庫の鍵は受付が預かる。" : page(seq),
+      source: { ref: "manual", seq },
+    });
+  const read = (maxTokens?: number) =>
+    f.api.recall(owner, {
+      query: "金庫の鍵はどこ",
+      frame: true,
+      frameTokens: 4000,
+      maxTokens,
+    });
+  // Each neighbour is about 320 characters, so about as many tokens.
+  expect((await read(2000)).memories[0]!.frame!.before).toBe(page(1));
+  expect((await read(250)).memories[0]!.frame).toBeUndefined();
+});
+
 test("the new search defaults leave every choice an owner made alone", async () => {
   const boot15 = () => {
     const raw = new Database(":memory:");
@@ -618,4 +670,6 @@ test("a language model's tokens are weighed by price in the budget a deployment 
   expect(languageTokens(s(2000, 10_000_000), 1000)).toBe(20_000);
   expect(languageTokens(s(500, 500_000), 1000)).toBe(1000);
   expect(languageTokens(s(2000, 3_000_000), 1000)).toBe(1000);
+  // Fewer calls alone leave the token budget, and what it was sized for, as they were.
+  expect(languageTokens(s(100, 10_000_000), 1000)).toBe(20_000);
 });

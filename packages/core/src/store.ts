@@ -592,7 +592,11 @@ export function store(d: SpiegelDeps) {
     const key = (await d.scope.writable(p, i.scope, i)).forceScope ?? i.scope;
     const fps = i.idempotencyKey
       ? await Promise.all(
-          [i.idempotencyKey, i.idempotencyKey + ":0"].map((k) =>
+          [
+            i.idempotencyKey,
+            // Any of its chunks may have been forgotten since, the first one too.
+            ...splitAsBefore(i.body).map((_, n) => i.idempotencyKey + ":" + n),
+          ].map((k) =>
             hash(
               JSON.stringify(
                 derived?.actorIndependentKey ? [key, k] : [key, p.ref, k],
@@ -610,7 +614,7 @@ export function store(d: SpiegelDeps) {
         stmt(
           "memory.stored_before",
           i.idempotencyKey
-            ? sql`SELECT 1 n FROM sp_memories m WHERE m.source_fingerprint IN (${fps[0]},${fps[1]}) AND ${early} LIMIT 1`
+            ? sql`SELECT 1 n FROM sp_memories m WHERE m.source_fingerprint IN (SELECT value FROM json_each(${JSON.stringify(fps)})) AND ${early} LIMIT 1`
             : sql`SELECT 1 n FROM sp_memories m WHERE m.scope_key=${key} AND m.source_ref=${i.source!.ref} AND ${early} LIMIT 1`,
           "review",
         ),

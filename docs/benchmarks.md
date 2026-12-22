@@ -113,7 +113,7 @@ All seven sizes meet the `empty_error <= 0.15` scale target for `--rerank on` (d
 
 - Production runs on Cloudflare Workers with D1, Vectorize, and Workers AI (`@cf/google/embeddinggemma-2`, `@cf/baai/bge-reranker-base` with `SPIEGEL_RERANK_SCALE="probability"`, `@cf/google/gemma-4-26b-a4b-it`). Live end-to-end smoke checks verified all bindings, probability-to-logit conversion, `fill`, `frame`, Japanese recall, abstention, MCP and nightly dreaming.
 - Full AMB benchmark scores on Workers AI itself have not been measured; the tables above use local `multilingual-e5-base` and `bge-reranker-base` (`logit`) with an unlimited search budget.
-- In production each reranked recall reserves the tokens it sends against `search_daily_tokens`, and recall falls back to D1 when the budget is spent. A new deployment stores `rerank_mode` `off` until enabled on the Settings page.
+- In production each reranked recall reserves the tokens it sends against `search_daily_tokens`, and recall falls back to D1 when the budget is spent. A new deployment starts with `rerank_mode` `on` since migration `0016`; one that was already in use keeps its setting.
 
 ## Full AMB end-to-end evaluation (Spiegel v2)
 

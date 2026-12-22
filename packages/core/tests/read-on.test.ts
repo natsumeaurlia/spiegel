@@ -20,10 +20,18 @@ const owner: Principal = {
 
 /** A store whose reranker likes the passages that hold the most of the question's words. */
 async function boot(within?: number) {
-  const db = sqlite(new Database(":memory:"));
-  await ensureSchema(db);
   const calls: { question: string; texts: string[] }[] = [],
-    broken = { again: false };
+    broken = { again: false, slow: 0 };
+  const raw = sqlite(new Database(":memory:"));
+  await ensureSchema(raw);
+  const db: typeof raw = {
+    ...raw,
+    async batch(list) {
+      if (broken.slow && list.some((x) => x.name === "recall.within"))
+        await Bun.sleep(broken.slow);
+      return raw.batch(list);
+    },
+  };
   const deps: SpiegelDeps = {
     db,
     scope: keysetPolicy(),
@@ -157,6 +165,10 @@ test("the words that name a document leave the question, whatever the script", (
   expect(cut("东方公司的合同里，违约金是多少？", "东方公司")).toBe(
     "的合同里,违约金是多少?",
   );
+  // Characters outside the basic plane take two places in a string.
+  expect(cut("𠮷野家との山田商事契約で違約金はいくら", "山田商事")).toBe(
+    "𠮷野家との契約で違約金はいくら",
+  );
   // A word that is only partly a name keeps the part that is not.
   expect(cut("契約期間は何年ですか", "業務委託契約")).toBe("期間は何年ですか");
   expect(cut("What is new?", "Northwind Tools")).toBe("What is new?");
@@ -253,4 +265,77 @@ test("a document nobody asked about is not made evidence", async () => {
   await shelf(s, EN);
   const res = await s.ask("Which festival does Osaka hold in July?");
   expect(res.memories).toHaveLength(0);
+});
+
+test("a question about the document itself keeps the document's own page", async () => {
+  const s = await boot(),
+    [name] = EN.names;
+  await shelf(s, EN);
+  await s.add("Show your badge at the desk before entering.", name!, 80);
+  await s.add("Visitors show a pass to the guard.", name!, 81);
+  const res = await s.ask(
+    "Show me the rental agreement of Northwind Garden Machine Hire",
+  );
+  expect(s.calls).toHaveLength(1);
+  expect(res.memories[0]!.body).toBe(EN.heading(name!));
+  // Even when more is asked, what the first reading liked best is still there.
+  const more = await s.ask(EN.ask);
+  expect(s.calls).toHaveLength(2);
+  expect(more.memories[0]!.body).toBe(EN.answer);
+  expect(more.memories[1]!.body).toBe(EN.heading(name!));
+});
+
+test("the document takes no more places than it won", async () => {
+  const s = await boot(),
+    plain = await boot(0);
+  await shelf(s, EN);
+  await shelf(plain, EN);
+  // Asked for everything, so that only the gate decides how many of its chunks come.
+  const own = (r: Awaited<ReturnType<typeof s.ask>>) =>
+      r.memories.filter((m) => m.source_ref === EN.names[0]).length,
+    on = own(await s.ask(EN.ask, { limit: 50 })),
+    off = own(await plain.ask(EN.ask, { limit: 50 }));
+  expect(off).toBeGreaterThan(2);
+  expect(on).toBe(off);
+});
+
+test("the second reading never costs the first one", async () => {
+  const s = await boot(),
+    plain = await boot(0);
+  await shelf(s, EN);
+  await shelf(plain, EN);
+  const spent = async (x: Store) =>
+    (
+      await x.db.all<{ calls: number; tokens: number }>(
+        "SELECT search_calls calls,search_tokens tokens FROM sp_budget",
+      )
+    )[0]!;
+  const off = await plain.ask(EN.ask),
+    one = await spent(plain),
+    bodies = off.memories.map((x) => x.body);
+
+  // A budget with room for one reading gets that one.
+  await s.api.admin.updateSettings(owner, {
+    search_daily_tokens: one.tokens + 50,
+  });
+  const tight = await s.ask(EN.ask);
+  expect(s.calls).toHaveLength(1);
+  expect(tight.degraded.rerank).toBe(false);
+  expect(tight.memories.map((x) => x.body)).toEqual(bodies);
+
+  // So does a deadline that the lookup in the document runs past.
+  await s.api.admin.updateSettings(owner, { search_daily_tokens: 1_000_000 });
+  s.broken.slow = 400;
+  const late = await s.ask(EN.ask, { deadlineMs: 350 });
+  expect(s.calls).toHaveLength(1);
+  expect(late.memories.map((x) => x.body)).toEqual(bodies);
+
+  // Both readings are counted.
+  s.broken.slow = 0;
+  const before = await spent(s);
+  await s.ask(EN.ask);
+  const after = await spent(s);
+  expect(s.calls).toHaveLength(2);
+  expect(after.calls - before.calls).toBe(one.calls + 1);
+  expect(after.tokens - before.tokens).toBeGreaterThan(one.tokens);
 });

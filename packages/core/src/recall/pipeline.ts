@@ -2,8 +2,9 @@ import {
   balancedPool,
   clipWeight,
   frameTurn,
+  readerCost,
+  readerTokens,
   requestIn,
-  weigh,
   type ExchangePart,
 } from "../sessions";
 import { expand } from "./graph";
@@ -147,10 +148,6 @@ function match(
   }
   return parts.length ? column + " : (" + parts.join(" OR ") + ")" : "";
 }
-/** What a reader pays for a text: about a token for four Latin characters or for one Japanese or Chinese character. */
-const readerCost = (s: string) =>
-  (s.length + ((weigh(s) - s.length) / 0.72) * 3) / 4;
-const readerTokens = (s: string) => Math.ceil(readerCost(s));
 type Exchange = {
   thread: string;
   key: string;
@@ -1225,6 +1222,8 @@ export async function recall(
           : undefined;
     // A conversation has no heading that names it.
     if (!lead || lead.source_ref!.startsWith("session:")) return;
+    // A source written in one go has neighbouring IDs. The window keeps one that grew over months from costing a scan of
+    // everything stored in between.
     const here = sql`m.scope_key=${lead.scope_key} AND m.source_ref=${lead.source_ref}`,
       whole = sql`NOT EXISTS (SELECT 1 FROM sp_memory_exchange e WHERE e.memory_id=${lead.id})`,
       [opening, more] = await db.batch([
@@ -1235,7 +1234,7 @@ export async function recall(
         ),
         stmt(
           "recall.within",
-          sql`SELECT ${columns}${hiddenBy},f.ident_tokens,f.body_tokens FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${sought} AND f.rowid BETWEEN (SELECT min(m.id) FROM sp_memories m WHERE ${here}) AND (SELECT max(m.id) FROM sp_memories m WHERE ${here}) AND ${here} AND ${whole} AND m.origin<>'ai' AND m.id NOT IN ${pool} AND ${where} ORDER BY f.rank LIMIT ${dd.within!}`,
+          sql`SELECT ${columns}${hiddenBy},f.ident_tokens,f.body_tokens FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${sought} AND f.rowid BETWEEN max(${lead.id - 2000},(SELECT min(m.id) FROM sp_memories m WHERE ${here})) AND min(${lead.id + 2000},(SELECT max(m.id) FROM sp_memories m WHERE ${here})) AND ${here} AND ${whole} AND m.origin<>'ai' AND m.id NOT IN ${pool} AND ${where} ORDER BY f.rank LIMIT ${dd.within!}`,
           "visible",
         ),
       ]);
@@ -1255,7 +1254,16 @@ export async function recall(
       words = new Map(
         [...said].filter((u) => !names.has(u)).map((u) => [u, weight(u)]),
       );
-    if (!names.size || !words.size) return;
+    // Next to nothing is left of a question that asks for the document itself.
+    const asksMore =
+      terms.body.filter(
+        (u) =>
+          words.has(u) &&
+          (df.get(u) ?? 0) > 0 &&
+          weight(u) >= c.gate.rareIdf &&
+          !terms.body.some((x) => x !== u && u.startsWith(x)),
+      ).length >= 2;
+    if (!names.size || !asksMore) return;
     const chunks = candidates.filter(
       (x) =>
         x.m.scope_key === lead.scope_key &&
@@ -1283,28 +1291,39 @@ export async function recall(
     }
     return { chunks, question, words };
   };
-  /** The document keeps the places it won. Which of its chunks take them is up to the second reading. */
+  /**
+   * The document gets the places it won, two at least. The best of the second reading comes first. What the first reading
+   * liked best stays right behind it, since the question may be about the document as a whole.
+   */
   const reorder = (chunks: typeof candidates, logits: Map<number, number>) => {
     const known = new Set(candidates),
-      places = chunks
-        .filter((x) => known.has(x))
-        .map(({ score, rule }) => ({ score, rule }))
-        .sort((a, b) => +!!b.rule - +!!a.rule || b.score - a.score),
+      won = chunks
+        .filter((x) => known.has(x) && x.rule)
+        .sort((a, b) => b.score - a.score),
       order = chunks
         .filter((x) => logits.has(x.id))
         .sort((a, b) => logits.get(b.id)! - logits.get(a.id)!);
-    if (!places[0]?.rule) return;
-    for (const [i, x] of order.entries()) {
-      const place = places[i];
+    if (!won.length || !order.length) return;
+    const places = won.map((x) => x.score),
+      last = places.at(-1)!,
+      taking = unique([order[0]!, won[0]!, ...order]).slice(
+        0,
+        Math.max(2, places.length),
+      );
+    for (const x of won)
+      if (!taking.includes(x)) {
+        x.rule = null;
+        x.score = last;
+      }
+    for (const [i, x] of taking.entries()) {
       if (!known.has(x)) {
-        if (!place?.rule) continue;
         drilled.add(x.id);
         x.rerank_logit = logits.get(x.id)!;
         items.push(x);
         candidates.push(x);
       }
-      x.score = place?.score ?? Math.min(x.score, places.at(-1)!.score);
-      if (place?.rule) x.rule ??= "R6";
+      x.score = places[i] ?? last;
+      x.rule ??= "R6";
     }
   };
   if (
@@ -1368,12 +1387,13 @@ export async function recall(
           x.m.origin === "dream"
         )
           continue;
-        x.excerpt_windows = excerptWindows(text.text, [...words.keys()], {
+        const windows = excerptWindows(text.text, [...words.keys()], {
           chars: chars(place),
           windows: options.windows,
           weights: words,
         });
-        for (const span of x.excerpt_windows) {
+        if (!x.excerpt_windows.length) x.excerpt_windows = windows;
+        for (const span of windows) {
           const snippet = text.text.slice(...span),
             cost = Math.ceil(snippet.length * 0.75);
           if (pairs.length < c.rerank.max && tokens + cost <= c.rerank.tokens) {
@@ -1384,30 +1404,19 @@ export async function recall(
       }
       return { pairs, tokens };
     };
-    const reread = await readOn().catch(() => {
-      out.degraded.rerank = true;
-      return undefined;
-    });
-    const second = reread
-      ? passages(reread.chunks, reread.words, () => c.rerank.excerptChars)
-      : { pairs: [], tokens: 0 };
     // The ten best candidates show the reranker a full excerpt; the rest their best-matching passages.
     const { pairs, tokens } = passages(sent, weights, (place) =>
       place < 10 ? c.rerank.excerptChars : Math.min(600, c.rerank.excerptChars),
     );
+    const failed = () => {
+      out.degraded.rerank = true;
+      return null;
+    };
+    const reading = pairs.length ? readOn().catch(failed) : null;
     const allowed =
       pairs.length > 0 &&
       hasDeadlineRoom() &&
-      (await reserve(
-        db,
-        s,
-        time,
-        true,
-        tokens +
-          asked.length +
-          (reread ? second.tokens + reread.question.length : 0),
-        0,
-      ));
+      (await reserve(db, s, time, true, tokens + asked.length, 0));
     if (pairs.length && !hasDeadlineRoom()) out.degraded.rerank = true;
     if (pairs.length) explain.d1_round_trips++;
     if (pairs.length && !allowed) out.degraded.rerank = true;
@@ -1440,14 +1449,20 @@ export async function recall(
           );
           return best;
         };
-        const [best, again] = await Promise.all([
+        // The second reading pays for itself and comes on top: whatever stops it leaves the first as it is.
+        const again = async () => {
+          const r = await reading;
+          if (!r) return null;
+          const more = passages(r.chunks, r.words, () => c.rerank.excerptChars);
+          if (!more.pairs.length || !hasDeadlineRoom()) return null;
+          explain.d1_round_trips++;
+          const cost = more.tokens + r.question.length;
+          if (!(await reserve(db, s, time, true, cost, 1))) return null;
+          return { ...r, logits: await judge(r.question, more.pairs) };
+        };
+        const [best, second] = await Promise.all([
           judge(asked, pairs),
-          second.pairs.length
-            ? judge(reread!.question, second.pairs).catch(() => {
-                out.degraded.rerank = true;
-                return null;
-              })
-            : null,
+          again().catch(failed),
         ]);
         rerankRan = true;
         const sorted = [...best.values()].sort((a, b) => b - a),
@@ -1523,7 +1538,7 @@ export async function recall(
                 Math.max(anchor - logitBand, logitNear ?? -Infinity)
             )
               x.rule = "R6";
-        if (again) reorder(reread!.chunks, again);
+        if (second) reorder(second.chunks, second.logits);
         if (s.rerank_failures) await breaker(db, time, true);
       } catch {
         out.degraded.rerank = true;
@@ -1956,7 +1971,7 @@ export async function recall(
             ]),
           );
           if (!nb || emitted.has(nb.id)) continue;
-          const cost = Math.ceil(nb.body.length / 4);
+          const cost = readerTokens(nb.body);
           if (cost > budgetTokens) continue;
           fr[side] = nb.body;
           fr.ids[side] = nb.id;

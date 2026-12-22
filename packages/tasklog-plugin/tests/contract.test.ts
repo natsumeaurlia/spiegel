@@ -599,3 +599,32 @@ for (const local of [true, false])
     expect(after.memories.map((m) => m.id)).not.toContain(pubId);
     expect((after.context ?? []).map((m) => m.id)).not.toContain(pubId);
   }, 30000);
+
+test("a recall over a URL asks for what the binding returns", async () => {
+  const real = globalThis.fetch,
+    sent: unknown[] = [];
+  globalThis.fetch = (async (_url: unknown, init: RequestInit) => {
+    sent.push(JSON.parse(String(init.body)).params.arguments.frame);
+    return Response.json({
+      result: { content: [{ text: '<memory>{"memories":[]}</memory>' }] },
+    });
+  }) as unknown as typeof fetch;
+  try {
+    const remote = createTasklogRemote({
+        url: "https://spiegel.example.invalid",
+        token: "t",
+      }),
+      reader: TasklogPrincipal = {
+        scopeKeys: ["project-p1-shared"],
+        userId: 1,
+        ref: "user:1",
+        kind: "member",
+        grants: ["read"],
+      };
+    await remote.recall(reader, { query: "QuartzPanel" });
+    await remote.recall(reader, { query: "QuartzPanel", frame: "exchange" });
+  } finally {
+    globalThis.fetch = real;
+  }
+  expect(sent).toEqual([false, "exchange"]);
+});

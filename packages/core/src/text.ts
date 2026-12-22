@@ -238,13 +238,19 @@ export function withoutNames(
         }
         const f = fold(run);
         if (f.length < 2) return names.has(f) ? "" : run;
-        const role = [...f].map(() => 0);
+        // By code unit, as the pairs of the index are cut.
+        const role = f.split("").map(() => 0);
         for (let i = 1; i < f.length; i++) {
           const pair = f.slice(i - 1, i + 1);
           for (const at of names.has(pair) || terms.has(pair) ? [i - 1, i] : [])
             role[at] = names.has(pair) ? role[at] || 1 : 2;
         }
-        return [...run].filter((_, i) => role[i] !== 1).join("");
+        let at = 0;
+        return [...run]
+          .filter((ch) =>
+            role.slice(at, (at += ch.length)).some((x) => x !== 1),
+          )
+          .join("");
       },
     )
     .replace(/\s+/g, " ")

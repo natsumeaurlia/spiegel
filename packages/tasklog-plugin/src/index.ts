@@ -192,6 +192,8 @@ export function createTasklogRemote(opts: Options): TasklogRemote {
         ? binding.recall(c, i)
         : call("recall", {
             ...i,
+            // The MCP tool adds the exchange around a hit unless told otherwise; the binding does not.
+            frame: i.frame ?? false,
             scope: c.scopeKeys.filter((k) => !i.scope || i.scope.includes(k)),
             audience: c.scopeKeys,
           });

@@ -6,6 +6,10 @@ const DENSE =
  */
 export const weigh = (s: string) =>
   s.length + 0.72 * (s.match(DENSE)?.length ?? 0);
+/** What a reader pays for a text: about a token for four Latin characters or for one Japanese or Chinese character. */
+export const readerCost = (s: string) =>
+  (s.length + ((weigh(s) - s.length) / 0.72) * 3) / 4;
+export const readerTokens = (s: string) => Math.ceil(readerCost(s));
 /** The longest prefix that weighs at most `max`, ending after a line or a sentence when one ends in its second half. */
 function prefix(s: string, max: number) {
   if (weigh(s) <= max) return s.length;

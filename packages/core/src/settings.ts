@@ -299,12 +299,10 @@ export async function settings(d: SpiegelDeps) {
 /**
  * The search budget a new deployment starts with is sized in reranker tokens. A language model's token costs about 30
  * times as much (9,091 against 283 neurons per million, Workers AI pricing on 2026-12-23), so it counts for 20 there and
- * leaves the 500,000 a day such calls always had. A budget an owner set counts every token once.
+ * leaves the 500,000 a day such calls always had. Any other token budget counts every token once.
  */
 export const languageTokens = (s: Settings, tokens: number) =>
-  s.search_daily_calls === 2000 && s.search_daily_tokens === 10_000_000
-    ? tokens * 20
-    : tokens;
+  s.search_daily_tokens === 10_000_000 ? tokens * 20 : tokens;
 export function reserveStatements(
   s: Settings,
   time: number,

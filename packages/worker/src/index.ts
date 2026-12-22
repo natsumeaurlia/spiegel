@@ -153,7 +153,7 @@ const rows = z
         proposedBy: z.string().max(128).nullable().optional(),
         exchange: z
           .object({
-            thread: z.string().min(1).max(4096),
+            thread: z.string().min(1),
             exchange: z.number().int(),
             turn: z.number().int(),
             piece: z.number().int().min(0),
