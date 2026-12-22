@@ -6,8 +6,10 @@ import {
   timed,
   check,
   withPreset,
+  type CellMode,
   type SpiegelDeps,
 } from "@natsumeaurlia/spiegel-core";
+import { createCellBridge } from "@natsumeaurlia/spiegel-cell/bridge";
 export interface Env {
   DB: Parameters<typeof d1>[0];
   ASSETS: { fetch(r: Request): Promise<Response> };
@@ -57,6 +59,8 @@ export interface Env {
   SPIEGEL_EMBEDDING_DIMS?: string;
   /** `true` or `1` defaults clean MCP and agent writes to auto-approval unless overridden in Settings. */
   SPIEGEL_AUTO_APPROVE_AGENT_WRITES?: string;
+  /** Phase 1 progressive vNext cell rollout mode (defaults to `off`). */
+  SPIEGEL_CELL_MODE?: CellMode;
 }
 /**
  * Takes the leading `dims` Matryoshka components of an embedding.
@@ -270,15 +274,38 @@ export function service(e: Env) {
   const waits = ["false", "0"].includes(
     e.SPIEGEL_AUTO_APPROVE_AGENT_WRITES ?? "",
   );
+  const cellMode = e.SPIEGEL_CELL_MODE ?? "off";
+  check(
+    ["off", "shadow_write", "shadow_read", "read", "write"].includes(cellMode),
+    "SPIEGEL_CELL_MODE",
+  );
   const db = d1(e.DB),
-    config = withPreset(
+    baseConfig = withPreset(
       e.SPIEGEL_TIER,
       waits ? { autoApproveAgentWrites: false } : undefined,
     ),
+    config =
+      cellMode !== "off"
+        ? {
+            ...baseConfig,
+            runtime: {
+              ...(baseConfig?.runtime ?? {
+                preset: free ? "free" : "paid",
+                queueLimit: free ? 4 : 15,
+                extractLimit: free ? 2 : 5,
+                sweepLimit: free ? 100 : 200,
+                nightlyScopes: free ? 1 : 4,
+                nightlyInCron: free,
+              }),
+              cellMode,
+            },
+          }
+        : baseConfig,
     d: SpiegelDeps = {
       db,
       privacy: defaultPrivacy(db),
       scope: keysetPolicy({ partitionMode: config?.vector?.partitionMode }),
+      cell: createCellBridge(db),
       config,
     };
   const ai = e.AI,

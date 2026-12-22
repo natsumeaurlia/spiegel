@@ -61,3 +61,19 @@ export {
 } from "./vault.ts";
 export { exportCell, restoreCell } from "./backup.ts";
 export { migrateV3ToCell } from "./migrate.ts";
+export {
+  createCellBridge,
+  createSqlCellDriver,
+  type BridgeBatchResult,
+  type BridgeCellMode,
+  type BridgeMemoryLike,
+  type BridgePrincipal,
+  type BridgeRetainResultLike,
+  type BridgeShadowCompare,
+  type BridgeSkillLike,
+  type BridgeSqlDriver,
+  type BridgeSqlValue,
+  type BridgeStatement,
+  type BridgeUndoResultLike,
+  type CellBridge,
+} from "./bridge.ts";

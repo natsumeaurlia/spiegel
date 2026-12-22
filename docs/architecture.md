@@ -136,3 +136,14 @@ The Worker verifies the credential and builds a principal. The visibility predic
 ## Briefing
 
 `brief()` runs a single `db.batch` of per-kind newest-first queries (up to 60 rows per stated kind, 20 open questions, and 10 recent notes via `idx_sp_memories_notes`). It renders four sections in order: (1) person-approved rules, denials and decisions at the top (unchanged by automatic learning so prompt caching stays stable), (2) `Learned automatically and in force` (`authority='observed'` normative rows in `auto` scopes with `[m<id> auto:<writer> c<commit>]` markers, yielding to entries above or the user), (3) the untrusted quoted data boundary containing external records and unconfirmed non-normative notes (`[m<id> unconfirmed]`), and (4) up to 5 latest automatic changes (`[c<id> m<id> auto:<writer> replaced m<prev>]` or `disagrees with locked m<id>`). It allocates `tokens * 3` characters across ordered sections (including 9% for learned rules and 2% for latest changes) with spare rollover, clips lines past 300 characters with a cut notice, and emits overflow counts (`omitted`). The nightly job advances `brief_epoch` when 20+ stated changes or replacements (`updated_at > brief_epoch_at`) occur or when pending additions exceed the `append` share budget.
+
+## vNext cell engine and progressive D1 cutover
+
+Migration `0015_cell.sql` adds the additive `sg_*` truth-engine tables (`sg_scope`, `sg_principal`, `sg_grant`, `sg_commit`, `sg_source`, `sg_text`, `sg_claim`, `sg_span`, `sg_cover`, `sg_slot`, `sg_artifact`, `sg_ask`, `sg_tomb`, `sg_state` and views `sg_true`, `sg_over`, `sg_undone`, `sg_open_source`, `sg_open_artifact`) without modifying or deleting any v3 `sp_*` tables. The standalone zero-dependency package `@natsumeaurlia/spiegel-cell` provides the ledger/slot/cover engine (`engine.ts`), D1 and SQLite drivers (`drivers/d1.ts`, `drivers/bun.ts`, `drivers/named.ts`), an AES-256-GCM wrapped-DEK vault (`vault.ts`), tombstone-safe backup and restore (`backup.ts`), the v3 migrator (`migrate.ts`) and the Worker-compatible progressive bridge (`bridge.ts`). Durable Objects remain frozen (`S1-S4` not run; D1-first).
+
+`packages/core` remains dependency-free by talking to the bridge through the structural `CellBridgePort` interface (`runtime.cellMode`, defaulting to `"off"`):
+
+- `off`: zero `sg_*` reads or writes and zero extra D1 calls on cron or request paths.
+- `shadow_write`: lazily seeds existing v3 state into `sg_*` (excluding held/unchecked text) and mirrors mutations (`retain`, `revise`, `decide`, `forget`, `undo`, `setScopeMode`, `principalState`, `revokeWrites`, `skills`).
+- `shadow_read`: compares non-held, non-card, non-digest v3 `recall` and `brief` results against guarded `sg_true` visibility and records diff counts under `sg_state`.
+- `read` / `write`: gates `recall` and `brief` through `sg_true` visibility while keeping `sp_*` intact for instant rollback to `"off"`.

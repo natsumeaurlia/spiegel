@@ -2,6 +2,7 @@ import type {
   SpiegelDeps,
   Principal,
   Authority,
+  CellMode,
   RetainInput,
   RetainResult,
   GraphRequest,
@@ -58,13 +59,41 @@ import { detectInstructionInjection, runnable } from "./poisoning";
 import { jobs, reindex } from "./queue";
 import { review, decideEdge, decideProposal } from "./dreaming";
 import { decisions } from "./decisions";
-import { settings } from "./settings";
+import { settings, isCellMode } from "./settings";
 import { recall } from "./recall/pipeline";
 import { reflect } from "./recall/reflect";
 import { media } from "./media";
 import { sessions } from "./session-store";
 import { undo, commits, commitsStatement, commitView, inUse } from "./undo";
 const person = (p: Principal) => can(p, "write:approved") && p.kind !== "agent";
+async function cellModeOf(d: SpiegelDeps): Promise<CellMode> {
+  if (!d.cell) return "off";
+  const s = await settings(d);
+  return s.config.runtime?.cellMode ?? "off";
+}
+const BRIEF_MEMORY_SEGMENTS = new Set([
+  "rule",
+  "denial",
+  "decision",
+  "preference",
+  "append",
+  "exception",
+  "auto",
+  "open",
+  "recent",
+  "topic",
+]);
+function filterBriefLines(text: string, dropIds: ReadonlySet<number>): string {
+  if (!dropIds.size) return text;
+  const lineRe = /^- \[m(\d+)(?:[\s\]])/;
+  return text
+    .split("\n")
+    .filter((line) => {
+      const m = lineRe.exec(line);
+      return !(m && dropIds.has(Number(m[1])));
+    })
+    .join("\n");
+}
 export function skills(d: SpiegelDeps): SkillsApi {
   const db = d.db;
   async function listWithApprover(
@@ -851,6 +880,8 @@ function admin(d: SpiegelDeps): AdminApi {
       let nextLegacyReads: boolean | undefined = patch.legacy_reads;
       if (nextLegacyReads !== undefined)
         check(typeof nextLegacyReads === "boolean");
+      let nextCellMode: CellMode | undefined = patch.cell_mode;
+      if (nextCellMode !== undefined) check(isCellMode(nextCellMode));
       if (patch.config !== undefined) {
         check(
           !!patch.config &&
@@ -864,13 +895,23 @@ function admin(d: SpiegelDeps): AdminApi {
             !!rt &&
               typeof rt === "object" &&
               !Array.isArray(rt) &&
-              Object.keys(rt).every((k) => k === "legacyReads") &&
-              typeof rt.legacyReads === "boolean",
+              Object.keys(rt).every(
+                (k) => k === "legacyReads" || k === "cellMode",
+              ),
           );
-          check(
-            nextLegacyReads === undefined || nextLegacyReads === rt.legacyReads,
-          );
-          nextLegacyReads = rt.legacyReads;
+          if (rt.legacyReads !== undefined) {
+            check(typeof rt.legacyReads === "boolean");
+            check(
+              nextLegacyReads === undefined ||
+                nextLegacyReads === rt.legacyReads,
+            );
+            nextLegacyReads = rt.legacyReads;
+          }
+          if (rt.cellMode !== undefined) {
+            check(isCellMode(rt.cellMode));
+            check(nextCellMode === undefined || nextCellMode === rt.cellMode);
+            nextCellMode = rt.cellMode;
+          }
         }
       }
       if (patch.auto_approve_agent_writes !== undefined) {
@@ -882,6 +923,10 @@ function admin(d: SpiegelDeps): AdminApi {
       if (nextLegacyReads !== undefined)
         auditItems.push(
           `legacy_reads:${String(!!prev.config.runtime?.legacyReads)}->${String(nextLegacyReads)}`,
+        );
+      if (nextCellMode !== undefined)
+        auditItems.push(
+          `cell_mode:${prev.config.runtime?.cellMode ?? "off"}->${nextCellMode}`,
         );
       const consent =
         patch.consent_at !== undefined ? !!patch.consent_at : !!prev.consent_at;
@@ -914,7 +959,8 @@ function admin(d: SpiegelDeps): AdminApi {
       check(
         changes.length ||
           patch.auto_approve_agent_writes !== undefined ||
-          nextLegacyReads !== undefined,
+          nextLegacyReads !== undefined ||
+          nextCellMode !== undefined,
       );
       const rev = crypto.randomUUID();
       const jsonArgs: string[] = [];
@@ -923,11 +969,19 @@ function admin(d: SpiegelDeps): AdminApi {
         jsonArgs.push("'$.autoApproveAgentWrites',json(?)");
         jsonVals.push(JSON.stringify(patch.auto_approve_agent_writes));
       }
-      if (nextLegacyReads !== undefined) {
+      if (nextLegacyReads !== undefined || nextCellMode !== undefined) {
+        const rtArgs: string[] = [];
+        if (nextLegacyReads !== undefined) {
+          rtArgs.push("'$.legacyReads',json(?)");
+          jsonVals.push(JSON.stringify(nextLegacyReads));
+        }
+        if (nextCellMode !== undefined) {
+          rtArgs.push("'$.cellMode',json(?)");
+          jsonVals.push(JSON.stringify(nextCellMode));
+        }
         jsonArgs.push(
-          "'$.runtime',json_set(iif(json_type(config_json,'$.runtime')='object',json_extract(config_json,'$.runtime'),json('{}')),'$.legacyReads',json(?))",
+          `'$.runtime',json_set(iif(json_type(config_json,'$.runtime')='object',json_extract(config_json,'$.runtime'),json('{}')),${rtArgs.join(",")})`,
         );
-        jsonVals.push(JSON.stringify(nextLegacyReads));
       }
       jsonArgs.push("'$._rev',?");
       jsonVals.push(rev);
@@ -975,6 +1029,9 @@ function admin(d: SpiegelDeps): AdminApi {
       );
       const [updated] = await db.batch(list);
       check(updated.changes, "CONFLICT");
+      if (d.cell && nextCellMode !== undefined && nextCellMode !== "off") {
+        await d.cell.ensureSeeded(now(d));
+      }
       return settings(d);
     },
     async overview(p) {
@@ -1250,6 +1307,11 @@ function admin(d: SpiegelDeps): AdminApi {
       }
       await protect(d).principal(ref, action);
       await write(db, audit(p.ref, "principal." + action, ref));
+      if (d.cell && (await cellModeOf(d)) !== "off") {
+        const t = now(d);
+        await d.cell.ensureSeeded(t);
+        await d.cell.onPrincipalState(ref, action, t);
+      }
       return {
         ref,
         kind: existing?.kind ?? "agent",
@@ -1366,6 +1428,11 @@ function admin(d: SpiegelDeps): AdminApi {
       ]);
       const revokedIds = (revokedRes.rows as { id: number }[]).map((r) => r.id);
       check(revokedIds.length === targetIds.length, "CONFLICT");
+      if (d.cell && revokedIds.length && (await cellModeOf(d)) !== "off") {
+        const t = now(d);
+        await d.cell.ensureSeeded(t);
+        await d.cell.onRevokeWrites(p, revokedIds, t);
+      }
       return {
         dry_run: false,
         matched,
@@ -1432,27 +1499,117 @@ const retained =
   "scope body title contextHeader extractFacts media kind canonicalName aliases tags lifecycle occurred mentionedAt valid supersedes source chunk labels status confirmPrivacy idempotencyKey internal";
 export function createSpiegel(d: SpiegelDeps): Spiegel {
   const s = store(d),
-    turns = sessions(d);
+    turns = sessions(d),
+    baseSkills = skills(d),
+    baseAdmin = admin(d),
+    baseProtect = protect(d);
+  const mirrorWrite = async (fn: (t: number) => Promise<void>) => {
+    if (!d.cell || (await cellModeOf(d)) === "off") return;
+    const t = now(d);
+    await d.cell.ensureSeeded(t);
+    await fn(t);
+  };
   return {
     async retain(p, i) {
       only(i, retained);
-      return s.retain(p, i);
+      const res = await s.retain(p, i);
+      if (res.memories.length)
+        await mirrorWrite((t) => d.cell!.onRetain(p, i, res, t));
+      return res;
     },
-    revise: s.revise,
-    decide: s.decide,
+    async revise(p, id, patch) {
+      const res = await s.revise(p, id, patch);
+      await mirrorWrite((t) => d.cell!.onRevise(p, res, t));
+      return res;
+    },
+    async decide(p, id, action, opts) {
+      const res = await s.decide(p, id, action, opts);
+      await mirrorWrite((t) => d.cell!.onDecide(p, id, action, res, t));
+      return res;
+    },
     get: s.get,
     list: (p, r) => s.list(narrowed(p, r?.audience), r),
     async forget(p, target) {
       only(target, "id sourceRef");
-      return s.forget(p, target);
+      const res = await s.forget(p, target);
+      if (res.removed > 0)
+        await mirrorWrite((t) => d.cell!.onForget(p, target, t));
+      return res;
     },
-    undo: (p, target) => undo(d, p, target),
+    async undo(p, target) {
+      const res = await undo(d, p, target);
+      await mirrorWrite((t) => d.cell!.onUndo(p, target, res, t));
+      return res;
+    },
     commits: (p, r) => commits(d, p, r),
     revisions: s.revisions,
     tags: s.tags,
     async recall(p, r) {
       try {
-        return placed(p, await recall(d, narrowed(p, r.audience), r));
+        const pn = narrowed(p, r.audience);
+        const res = placed(p, await recall(d, pn, r));
+        const mode = await cellModeOf(d);
+        if (
+          d.cell &&
+          (mode === "shadow_read" || mode === "read" || mode === "write")
+        ) {
+          const t = now(d);
+          const asOf = r.asOf != null ? ms(r.asOf) : null;
+          const evalTime = asOf ?? t;
+          await d.cell.ensureSeeded(t);
+          const cellVisible = await d.cell.visibleMemoryIds(
+            pn,
+            r.scope,
+            evalTime,
+            {
+              includeHistorical: r.include?.historical,
+              includeSuperseded: r.include?.superseded,
+              asOf,
+            },
+          );
+          const allIds = [
+            ...res.memories,
+            ...(res.context ?? []),
+            ...res.open_questions,
+          ].map((m) => m.id);
+          const mapped = d.cell.mappedMemoryIds
+            ? await d.cell.mappedMemoryIds(allIds)
+            : new Set(allIds);
+          const comparable = res.memories.filter(
+            (m) =>
+              mapped.has(m.id) &&
+              m.privacy_state !== "held" &&
+              m.origin !== "digest" &&
+              m.origin !== "dream",
+          );
+          const v3Only = comparable
+            .map((m) => m.id)
+            .filter((id) => !cellVisible.has(id));
+          if (mode === "shadow_read") {
+            await d.cell.recordShadowCompare({
+              surface: "recall",
+              at: t,
+              v3Only,
+              cellOnly: [],
+              diffCount: v3Only.length,
+            });
+          } else if (
+            v3Only.length ||
+            allIds.some((id) => mapped.has(id) && !cellVisible.has(id))
+          ) {
+            const keep = (id: number) => !mapped.has(id) || cellVisible.has(id);
+            res.memories = res.memories.filter((m) => keep(m.id));
+            if (res.context)
+              res.context = res.context.filter((m) => keep(m.id));
+            res.open_questions = res.open_questions.filter((m) => keep(m.id));
+            if (!res.memories.length) {
+              res.grounded = false;
+              res.match_confidence = "none";
+              res.abstained = res.abstained ?? "no_candidates";
+            }
+          }
+        }
+        return res;
       } catch (error) {
         if (
           error instanceof Error &&
@@ -1473,7 +1630,52 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
         throw error;
       }
     },
-    brief: (p, r) => brief(d, narrowed(p, r.audience), r),
+    async brief(p, r) {
+      const pn = narrowed(p, r.audience);
+      const res = await brief(d, pn, r);
+      const mode = await cellModeOf(d);
+      if (
+        d.cell &&
+        (mode === "shadow_read" || mode === "read" || mode === "write")
+      ) {
+        const t = now(d);
+        await d.cell.ensureSeeded(t);
+        const cellVisible = await d.cell.visibleMemoryIds(pn, r.scope, t);
+        const memIds = [
+          ...new Set(
+            res.segments
+              .filter((seg) => BRIEF_MEMORY_SEGMENTS.has(seg.name))
+              .flatMap((seg) => seg.ids),
+          ),
+        ];
+        const mapped = d.cell.mappedMemoryIds
+          ? await d.cell.mappedMemoryIds(memIds)
+          : new Set(memIds);
+        const v3Only = memIds.filter(
+          (id) => mapped.has(id) && !cellVisible.has(id),
+        );
+        if (mode === "shadow_read") {
+          await d.cell.recordShadowCompare({
+            surface: "brief",
+            at: t,
+            v3Only,
+            cellOnly: [],
+            diffCount: v3Only.length,
+          });
+        } else if (v3Only.length) {
+          const drop = new Set(v3Only);
+          res.text = filterBriefLines(res.text, drop);
+          res.segments = res.segments
+            .map((seg) =>
+              BRIEF_MEMORY_SEGMENTS.has(seg.name) || seg.name === "index"
+                ? { ...seg, ids: seg.ids.filter((id) => !drop.has(id)) }
+                : seg,
+            )
+            .filter((seg) => seg.ids.length > 0);
+        }
+      }
+      return res;
+    },
     reflect: async (p, r) =>
       placed(p, await reflect(d, narrowed(p, r.audience), r)),
     media: media(d),
@@ -1486,10 +1688,37 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     review: (p, r) => review(d, p, r),
     decideEdge: (p, id, a, o) => decideEdge(d, p, id, a, o),
     decideProposal: (p, id, a) => decideProposal(d, p, id, a),
-    admin: admin(d),
-    protect: protect(d),
+    admin: {
+      ...baseAdmin,
+      async setScopeMode(p, req) {
+        const res = await baseAdmin.setScopeMode(p, req);
+        await mirrorWrite((t) =>
+          d.cell!.onScopeMode(p, req.scope, req.review_mode, t),
+        );
+        return res;
+      },
+    },
+    protect: {
+      ...baseProtect,
+      async principal(ref, action) {
+        await baseProtect.principal(ref, action);
+        await mirrorWrite((t) => d.cell!.onPrincipalState(ref, action, t));
+      },
+    },
     jobs: jobs(d),
-    skills: skills(d),
+    skills: {
+      ...baseSkills,
+      async propose(p, i) {
+        const res = await baseSkills.propose(p, i);
+        await mirrorWrite((t) => d.cell!.onSkill(p, res, t));
+        return res;
+      },
+      async decide(p, id, version, action) {
+        const res = await baseSkills.decide(p, id, version, action);
+        await mirrorWrite((t) => d.cell!.onSkill(p, res, t));
+        return res;
+      },
+    },
     decisions: decisions(d),
     async reportUse(p, i) {
       check(

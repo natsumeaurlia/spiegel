@@ -41,21 +41,39 @@ const SG_TRUE_ALLOWLIST = new Map<string, string[]>([
       "JOIN sg_true u ON u.id = y.id AND u.vf < s.vt AND s.vf < u.vt",
     ],
   ],
+  [
+    "packages/cell/src/bridge.ts",
+    [
+      "SELECT st.v FROM sg_true v LEFT JOIN sg_slot l ON l.id = v.slot CROSS JOIN sg_state st ON st.k = 'sgm:' || v.id WHERE v.scope IN (SELECT value FROM json_each(?)) AND EXISTS (SELECT 1 FROM sg_grant g JOIN sg_principal pr ON pr.id = g.principal AND pr.open = 1 WHERE g.principal = ? AND g.scope = v.scope AND g.can & 1) AND v.vf <= ? AND ? < v.vt AND v.kind <> 'void' AND NOT EXISTS (SELECT 1 FROM sg_over x WHERE x.under = v.id AND x.vf <= ? AND ? < x.vt) AND (l.id IS NULL OR l.many = 1 OR v.id = (SELECT d.id FROM sg_claim d CROSS JOIN sg_true u ON u.id = d.id AND u.vf <= ? AND ? < u.vt WHERE d.slot = v.slot ORDER BY d.id DESC LIMIT 1))",
+    ],
+  ],
 ]);
 
-const files = listTsFiles("packages/cell/src");
+const files = [
+  ...listTsFiles("packages/cell/src"),
+  ...listTsFiles("packages/core/src"),
+];
 let sgTrueChecked = 0;
 
 for (const file of files) {
   const src = readFileSync(file, "utf8");
   const norm = file.replaceAll("\\", "/");
-  if (/\bINSERT\s+OR\s+REPLACE\b/i.test(src)) {
-    throw new Error(`Forbidden INSERT OR REPLACE found in ${norm}`);
+  if (norm.startsWith("packages/cell/src/")) {
+    if (/\bINSERT\s+OR\s+REPLACE\b/i.test(src)) {
+      throw new Error(`Forbidden INSERT OR REPLACE found in ${norm}`);
+    }
+  } else if (/\bINSERT\s+OR\s+REPLACE\s+INTO\s+sg_/i.test(src)) {
+    throw new Error(`Forbidden INSERT OR REPLACE INTO sg_* found in ${norm}`);
   }
   if (/\bUPDATE\b[\s\S]{0,120}\bSET\b[\s\S]{0,120}\browid\s*=/i.test(src)) {
     throw new Error(`Forbidden UPDATE ... SET rowid found in ${norm}`);
   }
-  if (norm === "packages/cell/src/schema.ts") continue;
+  if (
+    norm === "packages/cell/src/schema.ts" ||
+    norm === "packages/core/src/migration.ts"
+  ) {
+    continue;
+  }
   const allowed = SG_TRUE_ALLOWLIST.get(norm) ?? [];
   const lines = src.split("\n");
   for (let i = 0; i < lines.length; i++) {

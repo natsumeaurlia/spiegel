@@ -1,6 +1,7 @@
 import type {
   SpiegelConfig,
   RuntimeConfig,
+  CellMode,
   Settings,
   SqlDriver,
   SpiegelDeps,
@@ -134,6 +135,7 @@ export const defaults: SpiegelConfig = {
     nightlyInCron: false,
     d1Budget: 400,
     legacyReads: false,
+    cellMode: "off",
   },
   vector: {
     skipExtractedParent: false,
@@ -153,6 +155,7 @@ export const freePreset = (): Partial<SpiegelConfig> => ({
     nightlyInCron: true,
     d1Budget: 44,
     legacyReads: false,
+    cellMode: "off",
   },
   vector: {
     skipExtractedParent: true,
@@ -193,6 +196,15 @@ function nested(...layers: unknown[]) {
     shares: Object.assign({}, ...all.map((x) => x.shares)),
   } as SpiegelConfig["brief"];
 }
+const CELL_MODES: readonly CellMode[] = [
+  "off",
+  "shadow_write",
+  "shadow_read",
+  "read",
+  "write",
+];
+export const isCellMode = (v: unknown): v is CellMode =>
+  typeof v === "string" && (CELL_MODES as readonly string[]).includes(v);
 export function unpack(r: SettingsRow, d: SpiegelDeps) {
   const { config_json, ...x } = r;
   const stored = JSON.parse(config_json) as Record<string, unknown>;
@@ -204,11 +216,17 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
     typeof storedRuntime?.legacyReads === "boolean"
       ? storedRuntime.legacyReads
       : (d.config?.runtime?.legacyReads ?? defaults.runtime!.legacyReads);
+  const cellMode: CellMode = isCellMode(storedRuntime?.cellMode)
+    ? storedRuntime.cellMode
+    : isCellMode(d.config?.runtime?.cellMode)
+      ? d.config.runtime.cellMode
+      : (defaults.runtime!.cellMode ?? "off");
   const runtime: RuntimeConfig = {
     ...defaults.runtime!,
     ...storedRuntime,
     ...d.config?.runtime,
     legacyReads,
+    cellMode,
   };
   const auto_approve_agent_writes =
     typeof stored.autoApproveAgentWrites === "boolean"

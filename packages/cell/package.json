@@ -11,6 +11,7 @@
     "./cell": "./src/drivers/cell.ts",
     "./vault": "./src/vault.ts",
     "./backup": "./src/backup.ts",
-    "./migrate": "./src/migrate.ts"
+    "./migrate": "./src/migrate.ts",
+    "./bridge": "./src/bridge.ts"
   }
 }

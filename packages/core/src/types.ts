@@ -14,7 +14,82 @@ export interface SpiegelDeps {
   blobs?: BlobStore;
   agentMemory?: AgentMemoryPort;
   proposals?: ProposalSink;
+  cell?: CellBridgePort;
   config?: Partial<SpiegelConfig>;
+}
+
+export type CellMode =
+  "off" | "shadow_write" | "shadow_read" | "read" | "write";
+
+export interface CellShadowCompare {
+  surface: "recall" | "brief";
+  at: number;
+  v3Only: number[];
+  cellOnly: number[];
+  diffCount: number;
+}
+
+export interface CellBridgePort {
+  ensureSeeded(now: number): Promise<void>;
+  onRetain(
+    p: Principal,
+    input: RetainInput,
+    result: RetainResult,
+    now: number,
+  ): Promise<void>;
+  onRevise(p: Principal, view: MemoryView, now: number): Promise<void>;
+  onDecide(
+    p: Principal,
+    id: number,
+    action: "approve" | "reject" | "retire" | "revoke",
+    view: MemoryView,
+    now: number,
+  ): Promise<void>;
+  onForget(
+    p: Principal,
+    target: { id: number } | { sourceRef: string },
+    now: number,
+  ): Promise<void>;
+  onUndo(
+    p: Principal,
+    target: UndoTarget,
+    result: UndoResult,
+    now: number,
+  ): Promise<void>;
+  onScopeMode(
+    p: Principal,
+    scope: string,
+    reviewMode: ReviewMode,
+    now: number,
+  ): Promise<void>;
+  onPrincipalState(
+    ref: string,
+    action: "suspend" | "resume",
+    now: number,
+  ): Promise<void>;
+  onRevokeWrites(
+    p: Principal,
+    memoryIds: readonly number[],
+    now: number,
+  ): Promise<void>;
+  onSkill(p: Principal, skill: SkillView, now: number): Promise<void>;
+  visibleMemoryIds(
+    p: Principal,
+    scopes: readonly string[] | undefined,
+    now: number,
+    opts?: {
+      includeHistorical?: boolean;
+      includeSuperseded?: boolean;
+      asOf?: number | null;
+    },
+  ): Promise<Set<number>>;
+  mappedMemoryIds?(ids: readonly number[]): Promise<Set<number>>;
+  recordShadowCompare(cmp: CellShadowCompare): Promise<void>;
+  shadowStats(): Promise<{
+    comparisons: number;
+    totalDiffs: number;
+    lastDiff: CellShadowCompare | null;
+  }>;
 }
 
 export interface Spiegel {
@@ -844,10 +919,11 @@ export interface AdminApi {
   settings(p: Principal): Promise<Settings>;
   updateSettings(
     p: Principal,
-    patch: Partial<Settings> & {
+    patch: Partial<Omit<Settings, "config">> & {
       expected_auto_approve_agent_writes?: boolean;
       legacy_reads?: boolean;
-      config?: { runtime?: { legacyReads?: boolean } };
+      cell_mode?: CellMode;
+      config?: { runtime?: { legacyReads?: boolean; cellMode?: CellMode } };
     },
   ): Promise<Settings>;
   processNow(
@@ -1101,6 +1177,8 @@ export interface RuntimeConfig {
   d1Budget?: number;
   /** Rollback switch for pre-S5 recall SQL queries. */
   legacyReads?: boolean;
+  /** Progressive Phase 1 vNext cell rollout mode (defaults to "off"). */
+  cellMode?: CellMode;
 }
 export interface VectorConfig {
   /** Drop the vector of a memory whose extracted facts carry its content. */

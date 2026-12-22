@@ -4,6 +4,13 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Phase 1 (vNext Cell Truth Engine & Progressive D1 Cutover)
+
+- Added zero-dependency `@natsumeaurlia/spiegel-cell` (`packages/cell/`) with canonical `schema.sql` (`ac3e08fc...`), `engine.ts` (all Z1 ledger/slot/cover/undo/skill functions plus `propose`, `decide`, `gcSuspended`, and default-OFF `splitClauses`), `drivers/{named,bun,d1,cell}.ts`, AES-256-GCM `vault.ts`, tombstone-safe `backup.ts`, `migrate.ts`, and Worker-compatible `bridge.ts`.
+- Added additive migration `0015_cell.sql` (123 comment-stripped `sg_*` DDL statements; v3 `sp_*` tables intact), `scripts/cell-guards.ts` (covering both `packages/cell/src` and `packages/core/src`), and Miniflare D1 `A16` probe in `scripts/d1.mjs`. DO remains frozen (`S1-S4` not run).
+- Wired `runtime.cellMode` (`off | shadow_write | shadow_read | read | write`, default `"off"`) and structural `CellBridgePort` into `packages/core` (zero external dependencies) and `packages/worker` (`SPIEGEL_CELL_MODE`), combining `legacyReads` and `cellMode` updates atomically in `admin.updateSettings` without rotating `consent_generation`.
+- Added Phase 1B gate tests: `packages/cell/tests/meter-budget.test.ts` (Miniflare D1 row budget: `append=1`, `retain=13`, `recall=3,564`, `brief=2,108`), `packages/core/tests/phase1-cell-bridge.test.ts` (rollout + instant rollback), `packages/worker/tests/phase1-surfaces.test.ts` (8-surface zero-leak across 5 actions in `off` and `read`), and Tasklog 3-mode contract (SDK, Service binding, HTTP/MCP) plus `audienceKeys` latency (`p95=0.0057 ms`).
+
 ### Phase 0.5A (Zero-Approval Default, Ground + Sheet & Undo)
 
 - Zero-approval default (`0014_zero_approval.sql`): added `sp_scope_modes` (no row means `auto`; owner opt-in `approve` for shared/organization scopes), `sp_commits`, `sp_covers`, `idx_sp_memories_learned` and trigger `sp_cover_replaced`. Flipped `auto_approve_agent_writes` default to ON (`SPIEGEL_AUTO_APPROVE_AGENT_WRITES="false"` / `"0"` turns it OFF globally). Supersedes prior default-OFF descriptions in Wave 0 / v3 entries below.

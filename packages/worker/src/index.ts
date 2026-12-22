@@ -1021,7 +1021,7 @@ export class SpiegelRpc
   }
   async forgetSource(ref: string) {
     check(typeof ref === "string" && ref.length > 0);
-    const { db } = await open(this.env);
+    const { db, deps } = await open(this.env);
     const [r] = await db.batch([
       stmt(
         "rpc.forget",
@@ -1029,6 +1029,18 @@ export class SpiegelRpc
       ),
       audit("host", "memory.forget", ref),
     ]);
+    if (r.rows.length && deps.cell) {
+      const s = await settings(deps);
+      if ((s.config.runtime?.cellMode ?? "off") !== "off") {
+        const t = Date.now();
+        await deps.cell.ensureSeeded(t);
+        await deps.cell.onForget(
+          { ref: "host", kind: "owner", scopeKeys: [], grants: ["write"] },
+          { sourceRef: ref },
+          t,
+        );
+      }
+    }
     return { removed: r.rows.length };
   }
 }
