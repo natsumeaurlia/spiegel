@@ -488,8 +488,9 @@ Round 5 looked at conversations between a person and an agent, at questions in J
 
 ### How it was measured
 
-- Scores come from the scorer of each benchmark, not from our own: found@8 for `recall-eval` (top 8 within 5,300 tokens) and recall@5 for LegalBench-RAG mini (top 5 within 4,096 tokens).
+- Scores come from the scorer of each benchmark, not from our own: found@8 for `recall-eval` (top 8, cut at 5,300 tokens) and recall@5 for LegalBench-RAG mini (top 5, cut at 4,096 tokens).
 - The engine of round 4 (`461ff3c`) ran again on the same questions, banks and scorer in two ways: conversations stored through the session API and read with `frame: true`, and the fixed 512-token chunks of the earlier rounds. The better of the two is the starting point. The new engine stores conversations through the session API and reads them with `frame: "exchange"`. Documents use `chunk: "auto"`.
+- `benchmarks/amb/tuning.py`, the acceptance rule of rounds 3 and 4, was not run. The suites it reads are below, without its verdict.
 - The scripts of this round are not in the repository. `benchmarks/amb` still runs the fixed-chunk path only.
 - A difference of three questions or fewer is not called an improvement, because many variants ran on the same questions.
 
@@ -514,10 +515,10 @@ Round 5 looked at conversations between a person and an agent, at questions in J
 
 | Suite                                                        | Round 4 engine, fixed chunks | Round 4 engine, sessions or `auto` | Round 5               |
 | ------------------------------------------------------------ | ---------------------------- | ---------------------------------- | --------------------- |
-| `funes-memory` found@8 (72)                                  | 0.542                        | 0.653                              | **0.861**             |
+| `funes-memory` found@8 (72)                                  | 0.528                        | 0.653                              | **0.861**             |
 | `funes-memory` found@8, reranker off                         | not measured                 | not measured                       | 0.806                 |
 | `swe-chat-zh` found@8 (30)                                   | 0.467                        | 0.733                              | **0.900**             |
-| `funes-memory`, questions in Japanese over English logs      | 0.250                        | not measured                       | **0.569**             |
+| `funes-memory`, questions in Japanese over English logs      | 0.250                        | 0.361                              | **0.569**             |
 | the same with the English wording in `also`                  | not available                | not available                      | **0.778**             |
 | LegalBench-RAG mini recall@5 (160)                           | 0.364                        | 0.260                              | 0.408                 |
 | the same, documents stored with their file name as `title`   | not measured                 | not measured                       | 0.480                 |
@@ -532,10 +533,12 @@ The last four rows use fixed chunks in both engines.
 
 What this shows:
 
-- **Conversations and questions in another language improved.** funes-memory gained 15 questions of 72 over the better old run, swe-chat-zh 5 of 30, and Japanese questions over English logs 23 of 72 without `also`.
+- **Conversations and questions in another language improved.** funes-memory gained 15 questions of 72 over the better old run, swe-chat-zh 5 of 30, and Japanese questions over English logs 15 of 72 without `also`.
 - **Japanese text stored with `chunk: "auto"` was cut far too long before**, because the limit counted characters and not tokens. Against chunks that were short from the start the gain is small: 7 to 9 questions of 232.
 - **The gain on documents is not settled.** Against the old engine with fixed chunks the difference on LegalBench is +0.044 with a 95% interval of -0.029 to +0.115 (40 questions up, 31 down). Within the new engine, reading on adds 0.044 with an interval of -0.003 to 0.092.
+- **The heavier wide keyword leg does not help documents.** With fixed chunks on LegalBench the old weight (0.5) scored 0.415 and the new one (1.5) 0.396, three questions apart. This was seen after the values were chosen and nothing was changed for it.
 - **A file name in `title` probably helps.** It was measured after the held-out run, on the 160 development questions only: +0.073 with an interval of -0.002 to +0.148. No code changed for it; the tool description and `docs/deployment.md` now ask for the title.
+- The scale ladder is level too: 60, 59, 58 and 48 of 77 at 35, 337, 3,262 and 25,008 documents, against 59, 59, 58 and 48 before.
 - PrecisionMemBench, LoCoMo-dev and LongMemEval-dev are level: at every depth the difference is at most five questions of 760 and two of 100, up in the first ranks and down in the last.
 
 The Japanese LoCoMo questions are a translation of three development conversations. They are not in the repository because of the license of LoCoMo.

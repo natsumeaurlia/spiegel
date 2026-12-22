@@ -71,3 +71,5 @@ Every official question of four sets runs once with the full banks, in the new e
 - Engine of round 4: conversations through the session API and as fixed 512-token chunks, both with `frame: true`; documents as fixed 512-token chunks. The better run of a set is its baseline.
 - Reported for each set: development, held-out and all questions, and a 95% bootstrap interval of the paired difference on the held-out questions. A set counts as improved only when that interval lies above zero.
 - `funes-memory`, `swe-chat-zh`, `swe-chat-pt` and LegalBench-RAG had held-out scores in the freeze of v2. Those scores were known when round 5 began; the questions and the per-question results were not read.
+
+Correction after the run: the scorer does not cut a reply at the token budget, so the saved hits were scored again with that cut, for both engines alike. No code, configuration or question changed. `docs/benchmarks.md` has the corrected scores.

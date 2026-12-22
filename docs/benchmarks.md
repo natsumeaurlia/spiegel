@@ -55,19 +55,22 @@ Freeze in `benchmarks/FREEZE.md` (core SHA-256 `4b6f86f2c065`), `--rerank on`, l
 | ------------------- | -------- | ----------- | --: | -----------------------: | ---------: | ------------------------ | --------- |
 | `funes-memory`      | found@8  | development |  72 |                   0.6528 |     0.8611 | +0.208 [+0.111, +0.319]  | 17 / 2    |
 | `funes-memory`      | found@8  | held-out    | 168 |                   0.6429 | **0.7321** | +0.089 [+0.024, +0.155]  | 24 / 9    |
-| `funes-memory`      | found@8  | all         | 240 |                   0.6458 | **0.7708** | +0.125 [+0.067, +0.183]  | 41 / 11   |
+| `funes-memory`      | found@8  | all         | 240 |                   0.6458 | **0.7708** | +0.125 [+0.071, +0.183]  | 41 / 11   |
 | `swe-chat-zh`       | found@8  | development |  30 |                   0.7333 |     0.9000 | +0.167 [+0.033, +0.300]  | 5 / 0     |
-| `swe-chat-zh`       | found@8  | held-out    |  70 |                   0.7143 | **0.9000** | +0.186 [+0.071, +0.300]  | 17 / 4    |
-| `swe-chat-zh`       | found@8  | all         | 100 |                   0.7200 | **0.9000** | +0.180 [+0.090, +0.280]  | 22 / 4    |
+| `swe-chat-zh`       | found@8  | held-out    |  70 |                   0.7000 | **0.9000** | +0.200 [+0.086, +0.329]  | 18 / 4    |
+| `swe-chat-zh`       | found@8  | all         | 100 |                   0.7100 | **0.9000** | +0.190 [+0.100, +0.290]  | 23 / 4    |
 | `swe-chat-pt`       | found@8  | held-out    |  36 |                   0.7500 | **0.8611** | +0.111 [+0.028, +0.222]  | 4 / 0     |
-| LegalBench-RAG mini | recall@5 | development | 405 |                   0.3674 |     0.4006 | +0.033 [-0.018, +0.083]  | 97 / 92   |
+| LegalBench-RAG mini | recall@5 | development | 405 |                   0.3674 |     0.4006 | +0.033 [-0.017, +0.084]  | 97 / 92   |
 | LegalBench-RAG mini | recall@5 | held-out    | 371 |                   0.4062 |     0.4512 | +0.045 [-0.005, +0.095]  | 93 / 83   |
-| LegalBench-RAG mini | recall@5 | all         | 776 |                   0.3860 |     0.4248 | +0.039 [+0.004, +0.074]  | 190 / 175 |
+| LegalBench-RAG mini | recall@5 | all         | 776 |                   0.3860 |     0.4248 | +0.039 [+0.003, +0.074]  | 190 / 175 |
 
+- **What was indexed.** Sessions keep tool output out of memories, as the product does, and the run left out system messages. That is 54 to 65% of the text of these banks for tool output and 1 to 4% for system messages. Every question has an answer in a message of a person or the assistant. The old engine's session run had the same input, but a system that indexes the whole text, such as the published runs of other systems, had more to search through. The comparison below is not like for like.
+- **Token budget.** The scorer reads the first eight or five hits and does not check the budget, so hits past 5,300 or 4,096 tokens (`cl100k_base`) were cut and the saved hits scored again. For the new engine that cut 6 of 1,152 results and changed no score. For the old engine it changed `swe-chat-zh` from 0.72 to 0.71.
 - The three conversation sets improved on questions never used in development. On `funes-memory` the gain is less than half of the development gain, so the development score was too optimistic there.
 - The held-out interval of LegalBench-RAG reaches below zero, so by the rule set before the run the gain on documents is not established.
-- With fixed chunks the old engine scored 0.508, 0.580 and 0.694 on all questions of the three conversation sets.
+- With fixed chunks the old engine scored 0.504, 0.580 and 0.694 on all questions of the three conversation sets.
 - A recall sent about 19,000 tokens to the reranker on `swe-chat-pt` and 37,000 on LegalBench-RAG, as the engine estimates them. At 283 neurons per million tokens that is 5 and 11 neurons, so the 10,000 free neurons of a day hold about 1,900 and 940 such recalls. The default search budget of 10,000,000 tokens stops earlier, at about 530 and 270.
+- PrecisionMemBench with 35, 337, 3,262 and 25,008 documents (development noise): 60, 59, 58 and 48 of 77 correct with an empty error of 0.12, 0.16, 0.08 and 0.16. The engine of round 4 gave 59, 59, 58 and 48 with the same empty errors.
 - LongMemEval S, LoCoMo and the question answering suites did not run again. The development runs of LoCoMo and LongMemEval are level with the old engine (`benchmarks/TUNING.md`, round 5).
 
 ## Frozen v2 held-out and full results
