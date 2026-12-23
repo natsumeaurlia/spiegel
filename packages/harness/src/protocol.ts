@@ -132,6 +132,8 @@ export interface HarnessEnvelope {
   toolInput?: unknown;
   /** What the agent said last in the turn. */
   reply?: string;
+  /** The event belongs to a subagent, not to the agent the session is with. */
+  subagent?: boolean;
   isIrreversible?: boolean;
   missingChecks?: string[];
   correction?: CorrectionPayload;
@@ -171,6 +173,8 @@ export interface HarnessState {
   pendingWrites: PendingWrite[];
   activeGuards: GuardRuleSpec[];
   nextSeq: number;
+  /** For each session: the last thought handed over, and memories shown since the last append. */
+  thoughts?: Record<string, { acked: number; known: number[] }>;
 }
 
 export interface HarnessCache {

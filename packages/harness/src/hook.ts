@@ -11,6 +11,7 @@ import {
 } from "./protocol";
 import { initialState, step } from "./step";
 import { sessionBatch, sessionIdOf } from "./session";
+import { hookOutput, isClientEvent } from "./hook-output";
 import * as claudeCode from "./adapters/claude-code";
 import * as codex from "./adapters/codex";
 import * as opencode from "./adapters/opencode";
@@ -241,20 +242,39 @@ async function run() {
 
   const out = step(state, envelope, cache);
   await saveState(v.state, out.state);
-  process.stdout.write(
-    JSON.stringify(adapter.fromDirective(out.directive)) + "\n",
-  );
+  const printed =
+    (adapter === ADAPTERS.codex || adapter === ADAPTERS["claude-code"]) &&
+    isClientEvent(raw.hook_event_name)
+      ? hookOutput(
+          out.directive,
+          raw.hook_event_name,
+          // Only Codex names the turn `turn_id`.
+          adapter === ADAPTERS.codex || "turn_id" in raw
+            ? "codex"
+            : "claude-code",
+        )
+      : adapter.fromDirective(out.directive);
+  if (printed) process.stdout.write(JSON.stringify(printed) + "\n");
   await (early ?? record(!!out.directive.continueTurn));
 }
 
 run().catch(() => {
+  process.stderr.write("spiegel: hook_error\n");
+  // Claude Code and Codex would refuse this shape; the wrappers of the other two read it.
+  const wrapper = process.argv.some((x) =>
+    /^(--adapter=)?(opencode|hermes)$/.test(x),
+  );
   process.stdout.write(
-    JSON.stringify({
-      decision: "allow",
-      delivery: "unverified",
-      unverified: true,
-      reason: "hook_error",
-    }) + "\n",
+    JSON.stringify(
+      wrapper
+        ? {
+            decision: "allow",
+            delivery: "unverified",
+            unverified: true,
+            reason: "hook_error",
+          }
+        : {},
+    ) + "\n",
   );
   process.exitCode = 0;
 });

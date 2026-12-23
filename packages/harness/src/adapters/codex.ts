@@ -4,7 +4,9 @@ import type {
   HarnessEventKind,
 } from "../protocol";
 import { textOf } from "../session";
+import * as claudeCode from "./claude-code";
 
+/** What a wrapper around Codex sends. Codex itself sends the event names and fields of Claude Code. */
 export interface CodexHookInput {
   event: string;
   sessionId: string;
@@ -19,6 +21,7 @@ export interface CodexHookInput {
   callId?: string;
   args?: unknown;
   reply?: string;
+  subagent?: boolean;
   history?: string[];
   irreversible?: boolean;
   checks?: string[];
@@ -38,9 +41,11 @@ const EVENT_MAP: Record<string, HarnessEventKind> = {
 };
 
 export function toEnvelope(
-  raw: CodexHookInput,
+  raw: CodexHookInput | claudeCode.ClaudeCodeHookInput,
   nowMs: number,
 ): HarnessEnvelope {
+  if ("hook_event_name" in raw)
+    return { ...claudeCode.toEnvelope(raw, nowMs), adapter: "codex" };
   return {
     kind: EVENT_MAP[raw.event] ?? "prompt",
     nowMs,
@@ -62,6 +67,7 @@ export function toEnvelope(
     ...(raw.callId !== undefined ? { toolCallId: raw.callId } : {}),
     ...(raw.args !== undefined ? { toolInput: raw.args } : {}),
     ...(raw.reply !== undefined ? { reply: raw.reply } : {}),
+    ...(raw.subagent !== undefined ? { subagent: raw.subagent } : {}),
     adapter: "codex",
   };
 }

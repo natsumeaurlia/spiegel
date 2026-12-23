@@ -24,7 +24,9 @@ export interface ClaudeCodeHookInput {
   tool_response?: unknown;
   /** Why the call failed, on PostToolUseFailure. */
   error?: string;
-  last_assistant_message?: string;
+  last_assistant_message?: string | null;
+  /** Set when the event comes from a subagent. */
+  agent_id?: string;
   ran_commands?: string[];
   is_irreversible?: boolean;
   missing_checks?: string[];
@@ -92,9 +94,10 @@ export function toEnvelope(
     ...(raw.tool_name !== undefined ? { toolName: raw.tool_name } : {}),
     ...(raw.tool_use_id !== undefined ? { toolCallId: raw.tool_use_id } : {}),
     ...(raw.tool_input !== undefined ? { toolInput: raw.tool_input } : {}),
-    ...(raw.last_assistant_message !== undefined
+    ...(raw.last_assistant_message
       ? { reply: raw.last_assistant_message }
       : {}),
+    ...(raw.agent_id !== undefined ? { subagent: true } : {}),
     adapter: "claude-code",
   };
 }

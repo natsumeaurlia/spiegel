@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Hook output that Claude Code and Codex read
+
+- The hook printed `decision: "allow"` and `context`, which are not in the documented output of either client. It now prints `hookSpecificOutput` with `additionalContext`, `permissionDecision` for guards and `decision: "block"` for missing checks, as both clients document. Wrappers that send an adapter's own event shape get the same output as before.
+- `--adapter codex` reads the events Codex itself sends.
+
 ### Recall can show what a tool returned
 
 - `sessions` on a recall (REST, SDK, MCP, CLI `--sessions`) also returns matching session turns, tool output included, as `session_evidence`, with session, sequence number, role and time. It is off by default, calls no model, stays inside `maxTokens` and changes nothing else in the answer.

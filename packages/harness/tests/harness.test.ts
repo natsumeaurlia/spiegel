@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -404,10 +404,12 @@ test("Node hook.mjs --health exits 0 and degrades cleanly within deadline when w
     const elapsed = Date.now() - start;
     expect(res.status).toBe(0);
     expect(elapsed).toBeLessThan(2000);
-    const out = JSON.parse(res.stdout);
-    expect(out.unverified).toBe(true);
-    expect(out.delivery).toBe("unverified");
-    expect(out.context).toBe(UNAVAILABLE_RECALL_LINE);
+    expect(JSON.parse(res.stdout)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "UserPromptSubmit",
+        additionalContext: UNAVAILABLE_RECALL_LINE,
+      },
+    });
     expect(statSync(statePath).mode & 0o777).toBe(0o600);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -559,7 +561,7 @@ test("the hook stores turns only when a scope is named", async () => {
   await hook({ ...stop, missing_checks: ["run tests"] }, ...scope);
   const last = await hook(stop, ...scope, "--search-only");
   expect(last.code).toBe(0);
-  expect(JSON.parse(last.out).decision).toBe("allow");
+  expect(last.out).toBe("{}\n");
   const appends = sent.filter((x) => x.path.endsWith("/append"));
   const id = sessionIdOf({
     kind: "prompt",
@@ -585,3 +587,123 @@ test("the hook stores turns only when a scope is named", async () => {
   ]);
   expect(appends[1].body.messages[1].toolOutput).toBe("stdout: kestrel.log");
 });
+
+test("the hook prints exactly what Claude Code and Codex read, for every event", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spiegel-output-")),
+    path = join(dir, "state.json");
+  const guard = (id: string, pattern: string, action: string) => ({
+    id,
+    kind: "deny_command",
+    pattern,
+    action,
+    message: id + " guard",
+    source: "owner",
+  });
+  const run = (raw: string, args: string[] = []) => {
+    writeFileSync(
+      path,
+      JSON.stringify({
+        ...initialState(),
+        lastBrief: { text: "Use Bun.", atMs: 0 },
+        activeGuards: [
+          guard("stop", "drop table", "deny"),
+          guard("check", "git push", "ask"),
+          guard("note", "npm install", "warn"),
+        ],
+      }),
+    );
+    const r = spawnSync("node", [HOOK_MJS, "--state", path, ...args], {
+      input: raw,
+      encoding: "utf8",
+      env: { PATH: process.env.PATH },
+    });
+    expect(r.status).toBe(0);
+    return r.stdout;
+  };
+  const say = (event: string, additionalContext: string) => ({
+    hookSpecificOutput: { hookEventName: event, additionalContext },
+  });
+  const decide = (permissionDecision: string, reason: string) => ({
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision,
+      permissionDecisionReason: reason,
+    },
+  });
+  const brief =
+    '<spiegel-context recall="rc_cached_brief">\n(cached at 1970-01-01T00:00:00.000Z)\nUse Bun.\n</spiegel-context>';
+  const command = (text: string) => ({
+    hook_event_name: "PreToolUse",
+    tool_name: "Bash",
+    tool_input: { command: text },
+  });
+  try {
+    for (const [client, args, turn] of [
+      ["claude", [], { prompt_id: "p1" }],
+      ["codex", ["--adapter", "codex"], { turn_id: "p1" }],
+      // Codex registered with the other adapter is told by its `turn_id`.
+      ["codex", [], { turn_id: "p1" }],
+    ] as const)
+      for (const [event, expected] of [
+        [
+          { hook_event_name: "SessionStart", source: "startup" },
+          say("SessionStart", brief),
+        ],
+        [
+          { hook_event_name: "SubagentStart", agent_id: "a" },
+          say(
+            "SubagentStart",
+            '<spiegel-context recall="rc_subagent">\nUse Bun.\n</spiegel-context>',
+          ),
+        ],
+        [
+          { hook_event_name: "UserPromptSubmit", prompt: "ask" },
+          say("UserPromptSubmit", UNAVAILABLE_RECALL_LINE),
+        ],
+        [
+          {
+            hook_event_name: "PostToolUse",
+            tool_name: "Bash",
+            tool_response: "x",
+          },
+          {},
+        ],
+        [command("ls"), {}],
+        [command("drop table a"), decide("deny", "stop guard")],
+        [
+          command("git push"),
+          decide(client === "codex" ? "deny" : "ask", "check guard"),
+        ],
+        [command("npm install a"), say("PreToolUse", "note guard")],
+        [{ hook_event_name: "Stop", last_assistant_message: null }, {}],
+        [
+          { hook_event_name: "Stop", missing_checks: ["run tests"] },
+          { decision: "block", reason: "Missing checks:\n- run tests" },
+        ],
+      ] as [object, object][])
+        expect(
+          run(JSON.stringify({ session_id: "s", ...turn, ...event }), [
+            ...args,
+          ]),
+        ).toBe(JSON.stringify(expected) + "\n");
+    // Claude Code would read any output here as instructions for its summary.
+    expect(run('{"session_id":"s","hook_event_name":"PreCompact"}')).toBe("");
+    expect(run("not json")).toBe("{}\n");
+    // Wrappers keep the shape of their adapter.
+    expect(
+      JSON.parse(
+        run('{"type":"prompt","session":"s","text":"ask"}', [
+          "--adapter",
+          "opencode",
+        ]),
+      ),
+    ).toMatchObject({ decision: "allow", context: UNAVAILABLE_RECALL_LINE });
+    expect(
+      JSON.parse(
+        run('{"event":"turn.end","sessionId":"s"}', ["--adapter", "codex"]),
+      ),
+    ).toEqual({ decision: "allow", delivery: "not_applicable" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30_000);
