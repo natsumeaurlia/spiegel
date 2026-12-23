@@ -135,6 +135,14 @@ export const defaults: SpiegelConfig = {
       temp: 3.472,
     },
   },
+  languages: {
+    // Measured in round 7 (benchmarks/TUNING.md) with embeddinggemma-2 vectors.
+    ja: {
+      dense: 2,
+      rerankWeight: { "bge-reranker-base": 0.55 },
+      judge: { "clef-flash": { admit: 0.8, refuse: 0.1 } },
+    },
+  },
   fts5vocab: true,
   runtime: {
     preset: "paid",
@@ -213,6 +221,30 @@ export const withPreset = (
 ) => (tier === "free" ? { ...freePreset(), ...config } : config);
 /** One reranker goes by `@cf/baai/bge-reranker-base`, `BAAI/bge-reranker-base` or its bare name; calibrations use the last part. */
 export const calibrationKey = (model: string) => model.split("/").at(-1)!;
+/**
+ * The settings for a question in `language`. They replace defaults only, so whatever the owner chose stands, and what is
+ * tied to a model applies to that model only.
+ */
+export function inLanguage(
+  c: SpiegelConfig,
+  language: string,
+  reranker?: string,
+): SpiegelConfig {
+  const own = c.languages?.[language];
+  if (!own) return c;
+  const weight = reranker && own.rerankWeight?.[calibrationKey(reranker)];
+  return {
+    ...c,
+    fusion:
+      own.dense !== undefined && c.fusion.a.dense === defaults.fusion.a.dense
+        ? { ...c.fusion, a: { ...c.fusion.a, dense: own.dense } }
+        : c.fusion,
+    rerank:
+      weight && c.rerank.weight === defaults.rerank.weight
+        ? { ...c.rerank, weight }
+        : c.rerank,
+  };
+}
 /** Logit of a probability, clamped so 0 and 1 stay finite. */
 export const logit = (p: number) => {
   const x = Math.min(1 - 1e-6, Math.max(1e-6, p));

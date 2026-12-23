@@ -92,3 +92,28 @@ The set is 300 questions of LegalBench-RAG, 100 each from ContractNLI, CUAD and 
 Change after the run, not caused by a score: the judge's tokens now count at their price against every size of the search budget, and not only against the default one, so that a larger budget cannot turn into a bill nobody expected. Core source SHA-256 `9da57ebb7de50eace1eb258339b9926e9884faa52ccecd1c64104b5199621823` (`9da57ebb7de5`), signature `16a1940b9c900327f57e58019566094018353a75cfd22eb7a297a7e5a7f5022f`. All 300 questions ran again from the stored answers, with and without the judge, and returned the same text in the same order. `docs/benchmarks.md` has the scores.
 
 Second change after the run, not caused by a score: linking near memories (`knn`, off by default) asks the vector index for exact scores. It touches `queue.ts` and the type of the port; recall does not run either. Core source SHA-256 `443b04c4b066edbee7a1aa2ca9fdff6e74e9aae8a81816f8ac6600c741f2498c` (`443b04c4b066`), signature `0fe3bd9d466623a360e8cb051fb511956323bf4078751d17de72d29fc6c9c5c1`.
+
+# Benchmark Freeze (Round 7)
+
+This section freezes round 7 before its held-out questions are opened. The rules above stay: nothing under `packages/core/src/`, no migration and no retrieval default changes because of a held-out score.
+
+- Core source SHA-256, same method as above: `6ecf3facb003d464545ffc268ee850917fb13d9018e68f238ebd4fb2a7b01bd3` (`6ecf3facb003`, 41 files)
+- Core and migrations signature SHA-256, same method as above: `a918c6c449f74b3c4aa2cbde6230b5eac46af0e011ff0ef9c9e213cbe6ae9d1b`
+- Models: `@cf/google/embeddinggemma-2` (768 dimensions, neighbours compared exactly) and `@cf/cloudflare/clef-flash` on Workers AI, the reranker `BAAI/bge-reranker-base` as a local copy (`scale: "logit"`), rerank `on`, no model call when storing, unlimited search budget
+- Configuration: `defaults` in `packages/core/src/settings.ts`, unmodified
+
+| Set     | Questions in Japanese                   | With an answer | Without |
+| ------- | --------------------------------------- | -------------: | ------: |
+| `jqara` | over Japanese passages                  |            200 |      48 |
+| `xor`   | over English paragraphs                 |            200 |      50 |
+| `k8s`   | over Japanese and English documentation |             57 |      15 |
+
+A hash split the questions before anything was searched, and none of these ran in development. The pages of `k8s` are the same in both parts; the records of the other two are not. The Japanese conversation sets of the development runs have no held-out part, so nothing here confirms the gain on conversations.
+
+- The questions run once in the frozen engine and once in the engine before this round (`3622938`), both with the judge, once with `fill: 8` and once without.
+- Primary metric: found@8 of the admitted memories (without `fill`), as the mean of the three sets. The change counts as an improvement only when the 95% bootstrap interval of the paired difference lies above zero. The same is reported for each set, and there a difference of three questions or fewer is not called an improvement.
+- Also reported: MRR of the filled lists, how many questions without an answer stay silent and how many with an answer do. Abstention counts as worse when more than three fewer of the 113 questions without an answer stay silent.
+
+The run was started once from the commit above and stopped after the first set in the engine before this round. The owner had postponed all measurements. No score was computed or read, and the output is set aside and will not be used. The new engine had not run on any of these questions, so they stay valid for one later run.
+
+Change after the stop, not caused by a score: the switch `languages.ja.passages` (off by default) and tests. With the defaults the frozen behaviour is meant to be the same, which the unit tests cover and no benchmark run has confirmed. The later run uses core source SHA-256 `231174057ca6977858c58ce85009113ca0465c085f5ccfbb39931cf34d732dec` (`231174057ca6`), signature `928adb2afe276374f37724a0206fde7722388752e27751b831bec64de0eb8c8a`.

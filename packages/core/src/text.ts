@@ -42,6 +42,25 @@ export function language(text: string) {
     vote += Number(en.has(t)) - Number(pt.has(t));
   return vote >= 2 ? "en" : vote <= -2 ? "pt" : "und";
 }
+/** Characters of Japanese (Shift JIS) that neither Chinese script has (GB 2312, Big5): its own short forms and coinages. */
+const japaneseHan =
+  /[込働峠畑枠匂栃榊円気図対続駅広沢県発変団圧営塩桜価絵検験権効剤済歳実処総蔵帯択単鉄徳読悩脳売拝払仏戻訳薬両労録涙壊拡覚楽観帰亀拠挙勲経継渓顕砕雑桟従渋獣縦粛焼奨剰畳譲醸髄斉摂専戦銭繊痩聴庁逓転闘弐廃抜穂黙様謡覧竜猟塁霊齢歴]/;
+/** Common characters of Chinese questions that Japanese does not write. */
+const chineseHan =
+  /[哪这为时发们么对项过该种你动现說进经开间尔关每确达查亚还卡说场应內员长认类样许两罗处实份约车结让联马步问统务带纪產运选获响兰您电组变计另战妳吗嗎怎麼們谁啥]/;
+/** Whether a question is Japanese; `null` when its characters could as well be Chinese. */
+export function isJapanese(query: string) {
+  const q = query.normalize("NFKC");
+  // Not the range of the block: Chinese and English borrow its middle dot (・) for foreign names.
+  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(q)) return true;
+  if (chineseHan.test(q)) return false;
+  if (japaneseHan.test(q)) return true;
+  return /\p{Script=Han}/u.test(q) ? null : false;
+}
+/** Whether most of these index terms, one string for each memory, come from Japanese text. */
+export const mostlyJapanese = (terms: string[]) =>
+  // The index folds katakana into hiragana.
+  terms.filter((x) => /[ぁ-ん]/.test(x)).length * 2 > terms.length;
 export function stem(w: string, lang = "en") {
   if (w.length < 5) return w;
   const r =
