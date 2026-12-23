@@ -10,7 +10,7 @@ import {
   type SpiegelDeps,
 } from "../src";
 import { sqlite } from "../src/drivers/sqlite";
-import { joinOrders, wordScores } from "../src/recall/ranking";
+import { coverScores, joinOrders, wordScores } from "../src/recall/ranking";
 import { queryTerms, withoutNames } from "../src/text";
 
 const owner: Principal = {
@@ -447,13 +447,35 @@ test("words are worth their weight, less in a long text, and two orders join by 
   ]);
 });
 
+test("by coverage, a word is as rare as it is in the document, and holding more words beats repeating one", () => {
+  const texts = [
+      { id: 1, tokens: "fee fee fee fee fee fee" },
+      { id: 2, tokens: "fee late" },
+      { id: 3, tokens: "return" },
+      { id: 4, tokens: "late shelf" },
+      { id: 5, tokens: "late shelf" },
+      { id: 6, tokens: "" },
+    ],
+    // In the store "late" is the rare word. In this document "return" is.
+    words = new Map([
+      ["fee", 1],
+      ["late", 9],
+      ["return", 1],
+    ]),
+    order = (by: Map<number, number>) =>
+      [...by].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([id]) => id);
+  expect(order(coverScores(texts, words))).toEqual([2, 1, 3, 4, 5, 6]);
+  expect(order(wordScores(texts, words)).indexOf(3)).toBe(4);
+  expect(coverScores([], words).size).toBe(0);
+});
+
 for (const [lang, t] of [
   ["English", EN],
   ["Japanese", JA],
 ] as const)
   test(`the words beside the name find the answer when the reranker cannot (${lang})`, async () => {
-    const first = async (words: boolean) => {
-      const s = await boot(undefined, { words });
+    const first = async (words: boolean, more = {}) => {
+      const s = await boot(undefined, { words, ...more });
       s.broken.blind = true;
       const answer = await shelf(s, t),
         res = await s.ask(t.ask);
@@ -461,6 +483,7 @@ for (const [lang, t] of [
       return res.memories[0]!.id === answer;
     };
     expect(await first(true)).toBe(true);
+    expect(await first(true, { wordScore: "coverage" })).toBe(true);
     // Without the words a tie decides, and that is no answer to rely on.
     if (t === EN) expect(await first(false)).toBe(false);
   });

@@ -90,6 +90,7 @@ export const defaults: SpiegelConfig = {
       leftOver: true,
       tokensByScript: true,
       words: true,
+      wordScore: "bm25",
     },
     final: {
       top: 8,

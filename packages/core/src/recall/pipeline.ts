@@ -61,6 +61,7 @@ import {
   interleaveTop,
   leadingSource,
   wordScores,
+  coverScores,
   joinOrders,
   type Legs,
   type Hit,
@@ -1301,7 +1302,7 @@ export async function recall(
     }
     // The name of the document is all over it, so only the other words tell its chunks apart.
     const held = dd.words
-      ? wordScores(
+      ? (dd.wordScore === "coverage" ? coverScores : wordScores)(
           chunks.map((x) => ({ id: x.id, tokens: x.m.body_tokens ?? "" })),
           words,
         )

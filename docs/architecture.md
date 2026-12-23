@@ -72,6 +72,8 @@ The second reading counts its tokens by script, 0.35 for a Latin character and 0
 
 Two orders decide which chunks of the second reading come first: the reranker's, and BM25 over the words of the question that do not name the document, joined by reciprocal rank. The word order also decides which chunks the reranker gets when there are more than it can take. The lookup itself still matches all words of the question, because the ones that name the document are known only once its opening is read. The words cost no query and no model call. `rerank.drilldown.words: false` leaves the order to the reranker.
 
+`rerank.drilldown.wordScore: "coverage"` replaces BM25 (`"bm25"`, the default) with a score that weighs a word by how few of the chunks at hand hold it, lets a repeated word add little and favours a chunk that holds more of the words. It follows the ranking inside a document of AI-Memory-Book (MIT), written anew and without its rules for contracts: no glossary, no section headings, no definitions. Its other steps are not taken over either: word pairs, spelling and windows cut anew from the document. Whether it helps on Spiegel's chunks is not measured, so it is off.
+
 ### Evidence gate
 
 The evidence gate separates strict admission from background context:

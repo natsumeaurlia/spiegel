@@ -222,6 +222,34 @@ export function wordScores(
   );
 }
 /**
+ * Another score by the same words. A word counts by how few of these texts hold it, not by how rare it is in the store, a
+ * repeated one adds little, and a text that holds more of the words is worth more than one that repeats a few.
+ */
+export function coverScores(
+  texts: { id: number; tokens: string }[],
+  words: Map<string, number>,
+) {
+  const read = texts.map(({ id, tokens }) => {
+      const held = new Map<string, number>();
+      for (const w of tokens.split(" "))
+        if (words.has(w)) held.set(w, (held.get(w) ?? 0) + 1);
+      return { id, held };
+    }),
+    df = new Map<string, number>();
+  for (const { held } of read)
+    for (const w of held.keys()) df.set(w, (df.get(w) ?? 0) + 1);
+  return new Map(
+    read.map(({ id, held }) => {
+      let sum = 0;
+      for (const [w, n] of held)
+        sum +=
+          ((1 + Math.log((read.length + 1) / (1 + df.get(w)!))) * 2 * n) /
+          (1 + n);
+      return [id, sum * (1 + 0.22 * held.size)];
+    }),
+  );
+}
+/**
  * Joins two orders of the same items by their ranks. Equal scores share a rank, and an item missing from `other` counts as
  * last there.
  */

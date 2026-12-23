@@ -1394,6 +1394,8 @@ export interface SpiegelConfig {
       tokensByScript?: boolean;
       /** Order the second reading by the words of the question that do not name the document as well as by the reranker. */
       words?: boolean;
+      /** How `words` scores a chunk: BM25 with the weights of the store, or by coverage with weights counted in the document. */
+      wordScore?: "bm25" | "coverage";
     };
     /** The last reading, by `judge` when one is configured. */
     final?: {
