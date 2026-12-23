@@ -678,4 +678,6 @@ The judge orders what it reads well. Most is lost inside the right document befo
 | Untitled chunks are embedded under the opening of their document            | `vector.openingWords: 0`                                       | off    |
 | Coverage in place of BM25 for the word order                                | `rerank.drilldown.wordScore: "bm25"`                           | off    |
 
+The constants of the coverage score come from its authors, who chose them on questions of LegalBench-RAG mini, among them questions this repository keeps out of development. A gain on that benchmark would not be independent evidence for it.
+
 To measure: each switch alone and all together on the development questions, with every answer of the judge a real one; the conversation sets and PrecisionMemBench; the neurons of a recall; and the time of a rerank call with 80 passages (limit 800 ms) and of six judge requests at once. The harness of round 6 embedded the body of a chunk alone, while the engine also puts its context header in front, so `vector.openingWords` needs a harness that embeds what the queue does.

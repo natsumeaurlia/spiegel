@@ -1762,7 +1762,7 @@ test("an untitled chunk is embedded under the opening of its document when asked
           return emb.port.embed(texts, role, opts);
         },
       };
-    const { db, api } = await base({
+    const { h, db, api } = await base({
       embedder: port,
       vectors: vectorStore().port,
       config: {
@@ -1813,6 +1813,7 @@ test("an untitled chunk is embedded under the opening of its document when asked
     await add("機械の賃貸借契約書".repeat(9), 0, {}, { ref: "ja" });
     await add("返却が遅れた場合の料金。", 1, {}, { ref: "ja" });
     expect((await api.jobs.queue({ limit: 40, d1Budget })).failed).toBe(0);
+    if (openingWords) indexed(h, "vector.opening");
     const titleOf = (body: string) =>
       [...seen].find(([text]) => text.endsWith(body))?.[1];
     return {
