@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Spiegel speaks up during a session
+
+- An append with `session: { thoughts: true }` lets Spiegel look in the background for a memory that matters to the work and return it, quoted, with a later append. Off by default. REST has `/api/sessions/:id/thoughts`, MCP `spiegel_session_thoughts`, and the hook `--thoughts`. Migration `0018_thoughts.sql`. How well real models choose has not been measured.
+- A check is a recall by words and at most one call of the decision model, within limits per session and per day and half of the background budget. A failure, a doubt or an empty budget stays silent.
+
 ### Hook output that Claude Code and Codex read
 
 - The hook printed `decision: "allow"` and `context`, which are not in the documented output of either client. It now prints `hookSpecificOutput` with `additionalContext`, `permissionDecision` for guards and `decision: "block"` for missing checks, as both clients document. Wrappers that send an adapter's own event shape get the same output as before.
