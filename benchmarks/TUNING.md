@@ -668,15 +668,19 @@ Five development sets, 872 questions in Japanese. The first three were split int
 
 ### The models stay
 
-| Reranker (mean of five sets, filled) | Judge | found@8 | MRR   | Against its base                                     |
-| ------------------------------------ | ----- | ------- | ----- | ---------------------------------------------------- |
-| `bge-reranker-base`                  | no    | 0.785   | 0.604 | base                                                 |
-| none                                 | no    | 0.741   | 0.576 | -0.044 [-0.072, -0.018], MRR -0.028 [-0.054, -0.000] |
-| `bge-reranker-base`                  | yes   | 0.797   | 0.680 | base, the engine of round 6                          |
-| `bge-reranker-v2-m3`, local          | no    | 0.819   | 0.698 | +0.021 [-0.004, +0.048], MRR +0.018 [-0.011, +0.047] |
-| the judge alone                      | yes   | 0.750   | 0.650 | -0.048 [-0.074, -0.022], MRR -0.030 [-0.052, -0.010] |
+| Reranker (mean of five sets, filled) | Judge | found@8 | MRR   | Against `bge-reranker-base` with the same judge setting |
+| ------------------------------------ | ----- | ------- | ----- | ------------------------------------------------------- |
+| `bge-reranker-base`                  | no    | 0.785   | 0.604 | base                                                    |
+| none                                 | no    | 0.741   | 0.576 | -0.044 [-0.072, -0.018], MRR -0.028 [-0.054, -0.000]    |
+| `bge-reranker-base`                  | yes   | 0.797   | 0.680 | base, the engine of round 6                             |
+| `bge-reranker-v2-m3`, local          | no    | 0.819   | 0.698 | +0.034 [+0.010, +0.058], MRR +0.095 [+0.066, +0.124]    |
+| the judge alone                      | yes   | 0.750   | 0.650 | -0.048 [-0.074, -0.022], MRR -0.030 [-0.052, -0.010]    |
 
-`bge-reranker-base` helps Japanese on the whole. Only on the short passages of `jqara` was the order better without it (MRR +0.048 [-0.001, +0.095]). The judge is what orders Japanese well, and it needs the reranker to choose what it reads. `@cf/baai/bge-reranker-base-v2` could not be compared: on 2026-12-23 Workers AI still answered it with an error (500, code 4009).
+`bge-reranker-base` helps Japanese on the whole. Only on the short passages of `jqara` was the order better without it (MRR +0.048 [-0.001, +0.095]). The judge orders Japanese well, and it needs the reranker to choose what it reads.
+
+`bge-reranker-v2-m3` is the better reranker for Japanese where no judge runs: its MRR is higher on all five sets. An earlier version of this table compared it, without the judge, with `bge-reranker-base` with the judge and called the two level. Against `bge-reranker-base` with the weights kept below, both without the judge, its MRR is still ahead (+0.050 [+0.021, +0.079]) and found@8 is level (-0.002 [-0.034, +0.029]). It was never run with the judge. The model stays because the engine runs with the judge and nothing shows a gain there, not because the other one was measured to be no better.
+
+`@cf/baai/bge-reranker-base-v2` could not be compared: on 2026-12-23 Workers AI still answered it with an error (500, code 4009).
 
 | Embedding (vectors alone, MRR)         | Neurons per million tokens | `jqara` | `xor` | `k8s` | `locomo_ja` |
 | -------------------------------------- | -------------------------: | ------- | ----- | ----- | ----------- |
@@ -689,16 +693,16 @@ Five development sets, 872 questions in Japanese. The first three were split int
 
 ### Kept levers
 
-`languages.ja` (`docs/architecture.md`): `fusion.a.dense` 2, reranker weight 0.55, and the judge as part of the gate (admit at 0.8, find no answer below 0.1).
+`languages.ja` (`docs/architecture.md`): `fusion.a.dense` 2, reranker weight 0.55, and the judge as part of the gate (admit at 0.8, find no answer below 0.04; 0.1 at first, see the review below).
 
 | Without the judge, filled                                     | found@8                 | MRR                     |
 | ------------------------------------------------------------- | ----------------------- | ----------------------- |
 | both weights, exact neighbours                                | +0.035 [+0.011, +0.061] | +0.045 [+0.027, +0.064] |
 | both weights, neighbours with an error like that of Vectorize | +0.022 [+0.004, +0.043] | +0.033 [+0.019, +0.048] |
 
-A heavier dense leg or a lighter reranker was as good with exact neighbours and lost questions of `k8s` and `locomo_ja` with the error.
+The gain over the old weights is measured; that 0.55 is the best reranker weight is not. With exact neighbours 0.4 was slightly ahead of it (found@8 +0.008 [+0.001, +0.017], MRR +0.009 [+0.000, +0.017]). With the error the two are level (-0.010 [-0.023, +0.002], MRR -0.005 [-0.017, +0.005]): 0.4 found 3 questions more on `jqara`, 3 fewer on `k8s` and 2 fewer on `locomo_ja`. A dense weight of 3 is level too (-0.007 [-0.022, +0.006]). No set differs by more than three questions in found@8, and the error was drawn once. 0.55 stays as the smaller step from the default.
 
-The engine with all of it against the engine of round 6, both with the judge:
+The engine as first built, which found no answer below 0.1, against the engine of round 6, both with the judge:
 
 | Set         | Filled: found@8 | Filled: MRR                             | Admitted: found@8                           | Silent without an answer | Silent with one  |
 | ----------- | --------------- | --------------------------------------- | ------------------------------------------- | ------------------------ | ---------------- |
@@ -710,14 +714,43 @@ The engine with all of it against the engine of round 6, both with the judge:
 | **Mean**    | 0.797 to 0.835  | 0.680 to 0.735, +0.055 [+0.030, +0.080] | 0.442 to **0.642**, +0.200 [+0.165, +0.236] |                          |                  |
 
 - **The gate was the weak point.** The engine found the answer and kept it out, because its keyword and reranker evidence is weak across languages and in short spoken turns.
-- **On Japanese passages found by Japanese questions (`jqara`) only the order got better.** The number of answered questions did not move, and 11 more questions with an answer got none while 7 more without one stayed silent.
+- On Japanese passages found by Japanese questions (`jqara`) only the order got better: 11 more questions with an answer got none, while 7 more without one stayed silent. The review below found the cause.
 - With 256 dimensions, as on the free plan, and the error of Vectorize, admitted found@8 went from 0.422 to 0.603 (+0.181 [+0.151, +0.214]); silent without an answer 55 to 69 of 113.
 - Without the judge the abstention is level: 53 and 52 of 113.
 - English and Chinese: 382 development questions of round 6 returned the same memories in the same order with the same text as before.
 
+### After the review
+
+An independent review found that the judge's refusal also withdrew what the judge had not read, that it refused questions of nothing but a time, that one Japanese word made a question Japanese, and that 15 answerable `jqara` questions were silent only because of the threshold of 0.1. The refusal now needs every admitted memory and everything above a read passage to be read, and the threshold is 0.04. All answers of the judge come from the runs above; the fixes changed nothing in what it reads. The second reading of round 6 was set to its values at the time (`within` 40, `passages` 40, `extra` 8, the other switches off), where the engine before the fixes returns the table above exactly.
+
+| `refuse` with the fixes | Admitted found@8, mean | Silent with an answer | of these `jqara` | Silent without an answer |
+| ----------------------- | ---------------------: | --------------------: | ---------------: | -----------------------: |
+| none                    |                  0.650 |            127 of 759 |         4 of 200 |                50 of 113 |
+| 0.03                    |                  0.650 |                   127 |                4 |                       54 |
+| **0.04**                |                  0.650 |                   127 |                4 |                       56 |
+| 0.05                    |                  0.649 |                   128 |                4 |                       57 |
+| 0.07                    |                  0.648 |                   131 |                4 |                       58 |
+| 0.1                     |                  0.646 |                   136 |                8 |                       58 |
+| 0.2                     |                  0.639 |                   144 |               10 |                       66 |
+
+0.04 is the highest step that silences no question with an answer in any of the five sets. 0.03, 0.05 and 0.04 cannot be told apart by these questions, and only three of the sets hold questions without an answer.
+
+| Set         | Admitted: found@8, before to after the fixes | Filled: MRR                             | Silent with an answer | Silent without one |
+| ----------- | -------------------------------------------- | --------------------------------------- | --------------------- | ------------------ |
+| `jqara`     | 0.740 to 0.765, +0.025 [+0.005, +0.050]      | 0.770 to 0.763, -0.008 [-0.018, -0.000] | 19 to 4 of 200        | 12 to 5 of 48      |
+| `xor`       | 0.695 to 0.705, +0.010 [+0.000, +0.025]      | 0.922 to 0.921, -0.002 [-0.004, +0.000] | 48 to 45 of 200       | 39 to 38 of 50     |
+| `k8s`       | 0.600 to 0.600                               | 0.590 to 0.590                          | 4 to 4 of 55          | 13 to 13 of 15     |
+| `locomo_ja` | 0.578 to 0.582, +0.004 [+0.000, +0.013]      | 0.738 to 0.738                          | 60 to 59 of 232       | -                  |
+| `funes_ja`  | 0.597 to 0.597                               | 0.656 to 0.656                          | 16 to 15 of 72        | -                  |
+| **Mean**    | 0.642 to **0.650**, +0.008 [+0.003, +0.014]  | 0.735 to 0.733, -0.002 [-0.004, -0.000] | 147 to 127 of 759     | 64 to 56 of 113    |
+
+- Against the engine of round 6 the admitted found@8 is 0.442 to 0.650 (+0.208 [+0.173, +0.243]), the filled MRR 0.680 to 0.733 (+0.053 [+0.029, +0.078]), silence with an answer 275 to 127 of 759 and without one 53 to 56 of 113. The settings for Japanese answer more questions. They do not make the engine better at saying that it knows nothing.
+- With today's second reading the judge reads other passages for 61 of the 872 questions (49 of `k8s`, 12 of `locomo_ja`), before the fixes as after them. Their answers were never bought, so these questions are not scored with it. The other 811 give the same picture (+0.008 [+0.003, +0.014]).
+- The judge still reads what the gate admitted before anything else. An unread passage with a better score now stops the refusal, but it is not read and cannot be admitted.
+
 ### Telling Japanese from Chinese
 
-All 872 questions were recognized, three of them without kana by the records. None of 900 Chinese sentences of Belebele in either script and none of 1,016 English benchmark questions was taken for Japanese. The list of Chinese characters was completed on the 100 questions of `swe-chat-zh`, so that none of those is mistaken shows a fit and not a test. Of 400 Japanese titles written without kana, 95 were recognized by a character and 301 more by their records.
+All 872 questions were recognized as first built, three of them without kana by the records. After the review 867 are recognized by their characters and five of `k8s` by the records. None of 900 Chinese questions of Belebele in either script and none of 1,016 English benchmark questions was taken for Japanese by its characters. No Belebele question holds a character of the Japanese list, which comes from the character sets, so that result does not rest on a fit. The list of Chinese characters does: 69 of its 77 are the most frequent ones of Belebele itself, and it was completed on the 100 questions of `swe-chat-zh`. A list built the same way on one half of the passages told 98% of the questions in simplified script on the other half by a character and 50% of those in traditional script (882 and 453 of 900). The rest is left to the records. Of 400 Japanese titles written without kana, 95 were recognized by a character and 301 more by their records.
 
 ### Cost
 

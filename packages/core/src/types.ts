@@ -1624,7 +1624,7 @@ export interface LanguageConfig {
   rerankWeight?: Record<string, number>;
   /**
    * By the last part of the judge's name: a passage it gives at least `admit` joins the answer although the gate left it
-   * out, and when it gives every passage less than `refuse` there is no answer.
+   * out, and when it read all that may be the answer and gives every passage less than `refuse` there is none.
    */
   judge?: Record<string, { admit: number; refuse: number }>;
   /**
