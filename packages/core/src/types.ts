@@ -1388,6 +1388,8 @@ export interface SpiegelConfig {
       within?: number;
       /** Read again what `perSource` kept from the first reading of that document. */
       leftOver?: boolean;
+      /** Count the tokens of the second reading by script. Otherwise every character costs 0.75, three times too much in English. */
+      tokensByScript?: boolean;
     };
     /** The last reading, by `judge` when one is configured. */
     final?: {

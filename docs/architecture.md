@@ -64,6 +64,8 @@ The second call is made at the same time as the first and reserves its own budge
 
 The second reading also takes the chunks of that document which a leg or the drilldown found but the limit for one source (`rerank.drilldown.perSource`) kept from the first reading. The lookup skips them because they were found already, so without this they would be read by nobody. They bring no admission of their own along. `rerank.drilldown.leftOver: false` leaves them out.
 
+The second reading counts its tokens by script, 0.35 for a Latin character and 0.6 for a Chinese, Japanese or Korean one, both for `rerank.tokens` and for what it reserves of the day's budget. The first reading counts 0.75 for any character, which is about three times too much in English and stopped the second reading before the document was through. `rerank.drilldown.tokensByScript: false` goes back to that count.
+
 ### Evidence gate
 
 The evidence gate separates strict admission from background context:

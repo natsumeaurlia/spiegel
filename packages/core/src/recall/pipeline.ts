@@ -1469,6 +1469,7 @@ export async function recall(
       words: Map<string, number>,
       chars: (place: number) => number,
       fit: (m: Row) => boolean = () => true,
+      count = (text: string) => Math.ceil(text.length * 0.75),
     ) => {
       const pairs: { id: number; text: string }[] = [];
       let tokens = 0;
@@ -1504,7 +1505,7 @@ export async function recall(
         if (!x.excerpt_windows.length) x.excerpt_windows = windows;
         for (const span of windows) {
           const snippet = text.text.slice(...span),
-            cost = Math.ceil(snippet.length * 0.75);
+            cost = count(snippet);
           if (pairs.length < c.rerank.max && tokens + cost <= c.rerank.tokens) {
             tokens += cost;
             pairs.push({ id: x.id, text: snippet });
@@ -1681,7 +1682,13 @@ export async function recall(
         const again = async () => {
           const r = await reading;
           if (!r) return null;
-          const more = passages(r.chunks, r.words, () => c.rerank.excerptChars);
+          const more = passages(
+            r.chunks,
+            r.words,
+            () => c.rerank.excerptChars,
+            undefined,
+            dd.tokensByScript ? estimateQueryTokens : undefined,
+          );
           if (!more.pairs.length || !hasDeadlineRoom()) return null;
           explain.d1_round_trips++;
           const cost = more.tokens + r.question.length;

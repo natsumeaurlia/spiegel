@@ -87,6 +87,7 @@ export const defaults: SpiegelConfig = {
       maxExtra: 24,
       within: 40,
       leftOver: true,
+      tokensByScript: true,
     },
     final: {
       top: 8,

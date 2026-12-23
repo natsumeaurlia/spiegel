@@ -19,7 +19,7 @@ const owner: Principal = {
 };
 
 /** A store whose reranker likes the passages that hold the most of the question's words. */
-async function boot(within?: number, drilldown = {}) {
+async function boot(within?: number, drilldown = {}, rerank = {}) {
   const calls: { question: string; texts: string[] }[] = [],
     broken = { again: false, slow: 0 };
   const raw = sqlite(new Database(":memory:"));
@@ -43,6 +43,7 @@ async function boot(within?: number, drilldown = {}) {
       },
       rerank: {
         ...defaults.rerank,
+        ...rerank,
         drilldown: {
           ...defaults.rerank.drilldown!,
           ...(within === undefined ? {} : { within }),
@@ -99,6 +100,12 @@ async function boot(within?: number, drilldown = {}) {
   return { api, db, add, ask, calls, broken };
 }
 type Store = Awaited<ReturnType<typeof boot>>;
+const spent = async (x: Store) =>
+  (
+    await x.db.all<{ calls: number; tokens: number }>(
+      "SELECT search_calls calls,search_tokens tokens FROM sp_budget",
+    )
+  )[0]!;
 
 const EN = {
   names: ["Northwind", "Bluebird", "Cedar", "Harbor", "Juniper", "Maple"],
@@ -306,12 +313,6 @@ test("the second reading never costs the first one", async () => {
     plain = await boot(0);
   await shelf(s, EN);
   await shelf(plain, EN);
-  const spent = async (x: Store) =>
-    (
-      await x.db.all<{ calls: number; tokens: number }>(
-        "SELECT search_calls calls,search_tokens tokens FROM sp_budget",
-      )
-    )[0]!;
   const off = await plain.ask(EN.ask),
     one = await spent(plain),
     bodies = off.memories.map((x) => x.body);
@@ -363,4 +364,25 @@ test("a passage the limit for one source kept out is read the second time", asyn
   };
   expect(await read(true)).toEqual({ first: true, read: 1 });
   expect(await read(false)).toEqual({ first: false, read: 0 });
+});
+
+test("the second reading counts its tokens by script and gets further into the document", async () => {
+  const read = async (tokensByScript: boolean) => {
+    const s = await boot(undefined, { tokensByScript }, { tokens: 1500 });
+    await shelf(s, EN);
+    await s.ask(EN.ask);
+    expect(s.calls).toHaveLength(2);
+    const [one, two] = s.calls.map((x) => x.texts.join("").length);
+    return { one, two: two!, tokens: (await spent(s)).tokens };
+  };
+  const flat = await read(false),
+    exact = await read(true);
+  // The first reading is as it was, and both stay within the limit by their own count.
+  expect(exact.one).toBe(flat.one);
+  expect(flat.two * 0.75).toBeLessThanOrEqual(1500);
+  expect(exact.two).toBeGreaterThan(flat.two);
+  expect(exact.two * 0.35).toBeLessThanOrEqual(1500);
+  expect(exact.tokens).toBeLessThan(
+    (exact.one! + exact.two) * 0.75 + 2 * EN.ask.length,
+  );
 });
