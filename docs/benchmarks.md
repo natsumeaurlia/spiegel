@@ -60,7 +60,7 @@ Freeze in `benchmarks/FREEZE.md` (core SHA-256 `ab60fb89aacd` at the run), `@cf/
 
 - By the rule set before the run, the judge improves documents. The gain on the development questions was +0.154.
 - These questions are not those of LegalBench-RAG mini, so neither column can be compared with the mini scores below or with those of other systems. The mini questions did not run again.
-- The judge cost 16.4 neurons a question, so the 10,000 free neurons of a day hold about 370 such recalls together with the reranker. The default search budget is smaller and charges the judge's tokens before they are sent, by an estimate about 1.5 times the real count. It stops the judge after about 40 such recalls a day; the reranker goes on alone.
+- The judge cost 16.4 neurons a question, so the 10,000 free neurons of a day hold about 370 such recalls together with the reranker. The default search budget is smaller and charges the judge's tokens before they are sent, by an estimate about 1.5 times the real count. It stops the judge after about 40 such recalls a day; the reranker goes on alone for about 127 more, where it would do 255 without the judge.
 - On conversations the judge cannot change found@8, because it orders what the gate admitted, so their held-out questions did not run. On the development questions the answer came first more often (`benchmarks/TUNING.md`, round 6).
 
 ## Round 5 held-out and full results
@@ -85,7 +85,7 @@ Freeze in `benchmarks/FREEZE.md` (core SHA-256 `4b6f86f2c065`), `--rerank on`, l
 - The three conversation sets improved on questions never used in development. On `funes-memory` the gain is less than half of the development gain, so the development score was too optimistic there.
 - The held-out interval of LegalBench-RAG reaches below zero, so by the rule set before the run the gain on documents is not established.
 - With fixed chunks the old engine scored 0.504, 0.580 and 0.694 on all questions of the three conversation sets.
-- A recall sent about 19,000 tokens to the reranker on `swe-chat-pt` and 37,000 on LegalBench-RAG, as the engine estimates them. At 283 neurons per million tokens that is 5 and 11 neurons, so the 10,000 free neurons of a day hold about 1,900 and 940 such recalls. The default search budget of 10,000,000 tokens stops earlier, at about 530 and 270.
+- A recall sent about 19,000 tokens to the reranker on `swe-chat-pt` and 37,000 on LegalBench-RAG, as the engine estimates them. At 283 neurons per million tokens that is 5 and 11 neurons, so the 10,000 free neurons of a day hold about 1,900 and 940 such recalls. The default search budget of 10,000,000 tokens stops earlier, at about 530 and 270. The judge of round 6 shares that budget (`docs/deployment.md`).
 - PrecisionMemBench with 35, 337, 3,262 and 25,008 documents (development noise): 60, 59, 58 and 48 of 77 correct with an empty error of 0.12, 0.16, 0.08 and 0.16. The engine of round 4 gave 59, 59, 58 and 48 with the same empty errors.
 - LongMemEval S, LoCoMo and the question answering suites did not run again. The development runs of LoCoMo and LongMemEval are level with the old engine (`benchmarks/TUNING.md`, round 5).
 
