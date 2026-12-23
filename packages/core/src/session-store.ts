@@ -23,6 +23,7 @@ import {
   bodyTokens,
   identTokens,
   identifiers,
+  language,
   queryTerms,
   unique,
 } from "./text";
@@ -136,6 +137,7 @@ export interface SessionSearchRequest {
   query: string;
   scope?: string[];
   sessionId?: string;
+  excludeSessionId?: string;
   role?: SessionMessageInput["role"];
   after?: number | string;
   before?: number | string;
@@ -284,8 +286,18 @@ function cut(text: string, max: number) {
   const end = nl > max / 2 ? nl + 1 : max;
   return /[\uD800-\uDBFF]/.test(text[end - 1]) ? end - 1 : end;
 }
-const tokens = (text: string) =>
-  [...identTokens(identifiers(text)), ...bodyTokens(text)].join(" ");
+/** `bodyTokens` reads 16,000 characters. A long tool output often says what went wrong after them. */
+const tokens = (text: string) => {
+  const lang = language(text),
+    rest: string[] = [];
+  for (let at = 16000; at < text.length; at += 16000)
+    rest.push(...bodyTokens(text.slice(at - 1, at + 16000), lang));
+  return [
+    ...identTokens(identifiers(text)),
+    ...bodyTokens(text, lang),
+    ...rest,
+  ].join(" ");
+};
 const scopeOf = (scope?: string[]) => {
   check(
     scope === undefined ||
@@ -2249,6 +2261,8 @@ export function sessions(d: SpiegelDeps): SessionsApi {
           !!req.query.trim() &&
           req.query.length <= 1024 &&
           (req.sessionId === undefined || validId(req.sessionId)) &&
+          (req.excludeSessionId === undefined ||
+            typeof req.excludeSessionId === "string") &&
           (req.role === undefined || ROLES.includes(req.role)) &&
           (req.contextTurns === undefined || Number.isFinite(req.contextTurns)),
       );
@@ -2273,6 +2287,8 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         sql`(t.expires_at IS NULL OR t.expires_at>${time})`,
       ];
       if (req.sessionId) where.push(sql`s.session_id=${req.sessionId}`);
+      if (req.excludeSessionId)
+        where.push(sql`s.session_id<>${req.excludeSessionId}`);
       if (req.role) where.push(sql`t.role=${req.role}`);
       if (after !== null) where.push(sql`t.created_at>=${after}`);
       if (before !== null) where.push(sql`t.created_at<${before}`);
@@ -2282,7 +2298,8 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         db,
         stmt(
           "session.search",
-          sql`SELECT t.session_pk,t.seq,t.role,t.content,t.tool_calls_json,t.tool_name,t.tool_output,t.created_at,s.session_id,s.scope_key,-bm25(sp_session_turns_fts) score FROM sp_session_turns_fts f CROSS JOIN sp_session_turns t ON t.id=f.rowid CROSS JOIN sp_sessions s ON s.id=t.session_pk WHERE sp_session_turns_fts MATCH ${expr} AND ${and(...where)} ORDER BY score DESC LIMIT ${limit}`,
+          // `ORDER BY f.rank` reads turns best first and stops at the limit. Ordering by `bm25()` reads every match.
+          sql`SELECT t.session_pk,t.seq,t.role,t.content,t.tool_calls_json,t.tool_name,t.tool_output,t.created_at,s.session_id,s.scope_key,-f.rank score FROM sp_session_turns_fts f CROSS JOIN sp_session_turns t ON t.id=f.rowid CROSS JOIN sp_sessions s ON s.id=t.session_pk WHERE sp_session_turns_fts MATCH ${expr} AND ${and(...where)} ORDER BY f.rank LIMIT ${limit}`,
           "visible",
         ),
       );

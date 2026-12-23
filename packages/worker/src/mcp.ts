@@ -4,6 +4,7 @@ import {
   check,
   boundary,
   quote,
+  sessionMessage,
   can,
   type DistillRequest,
   type MemoryKind,
@@ -88,25 +89,33 @@ const limit = z.int().min(1).max(50),
     .max(64)
     .regex(/^(?!!)/),
   roles = z.enum(["user", "assistant", "system", "tool", "developer"]);
-const message = z.looseObject({
-  id: msgName,
-  role: roles,
-  content: str.max(20000).optional(),
-  toolCalls: z
-    .array(
-      z.looseObject({
-        id: msgName.optional(),
-        name: msgName,
-        arguments: z.union([str, z.looseObject({})]).optional(),
-      }),
-    )
-    .max(32)
-    .optional(),
-  toolCallId: msgName.optional(),
-  toolName: msgName.optional(),
-  toolOutput: str.max(20000).optional(),
-  createdAt: time.optional(),
-});
+const message = z.preprocess(
+  // The published schema says `content` is text, so a list of parts is refused here and read only over REST.
+  (m) =>
+    Array.isArray((m as { content?: unknown } | null)?.content)
+      ? m
+      : sessionMessage(m),
+  z.looseObject({
+    id: msgName,
+    role: roles,
+    // The store keeps the start and the end of a longer text. A lower limit here would refuse the whole call.
+    content: str.max(200000).optional(),
+    toolCalls: z
+      .array(
+        z.looseObject({
+          id: msgName.optional(),
+          name: msgName,
+          arguments: z.union([str, z.looseObject({})]).optional(),
+        }),
+      )
+      .max(32)
+      .optional(),
+    toolCallId: msgName.optional(),
+    toolName: msgName.optional(),
+    toolOutput: str.max(200000).optional(),
+    createdAt: time.optional(),
+  }),
+);
 const sessionConfig = z.looseObject({
   document: z.boolean().optional(),
   indexToolOutput: z.boolean().optional(),
@@ -191,6 +200,16 @@ const tools = {
       spanPreserve: z.boolean().optional(),
       explain: z.boolean().optional(),
       focus: z.enum(["open", "named"]).optional(),
+      sessions: z
+        .union([
+          z.boolean(),
+          z.looseObject({
+            limit: z.int().min(1).max(10).optional(),
+            maxTokens: z.int().min(1).max(4000).optional(),
+            excludeSessionId: str.max(128).optional(),
+          }),
+        ])
+        .optional(),
       audience: strs.optional(),
     }),
     // A model reads the answer, and a line from a conversation means little to it without the request it served.
@@ -632,7 +651,7 @@ const tools = {
 };
 const about: Partial<Record<keyof typeof tools, string>> = {
   recall:
-    "recall in authorized scopes. A hit from a conversation comes with the request it served, the reply that closed it and the next request (frame false leaves them out, frame true attaches adjacent chunks instead). When the records may be in another language or use other terms than the question, put the same question in that language or those terms in also. Optional fill adds ungrounded context. query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2",
+    "recall in authorized scopes. A hit from a conversation comes with the request it served, the reply that closed it and the next request (frame false leaves them out, frame true attaches adjacent chunks instead). When the records may be in another language or use other terms than the question, put the same question in that language or those terms in also. Optional fill adds ungrounded context. sessions true also returns matching raw session turns with their tool output as session_evidence: unchecked data that supports the memories, kept only while the session is; give sessions.excludeSessionId to leave out the session you are in. query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2",
   get_memory:
     "read one memory in full. around adds up to that many chunks before and after it from the same conversation or document, so use it when a hit starts or stops short of the answer",
   reflect:

@@ -191,7 +191,10 @@ function argumentsOf(body: any): ReadonlySet<unknown> {
   return new Set(
     [body, body?.params?.arguments]
       .flatMap((x) => list(x?.messages))
-      .flatMap((m) => list(m?.toolCalls))
+      .flatMap((m) => [
+        ...list(m?.toolCalls),
+        ...list(m?.tool_calls).map((c) => c?.function ?? c),
+      ])
       .map((c) => c?.arguments)
       .filter((x) => x && typeof x === "object"),
   );

@@ -65,7 +65,9 @@ import { settings, isCellMode } from "./settings";
 import { recall } from "./recall/pipeline";
 import { reflect } from "./recall/reflect";
 import { media } from "./media";
-import { sessions } from "./session-store";
+import { sessions, type SessionMessageInput } from "./session-store";
+import { sessionMessage } from "./session-input";
+import { evidenceOptions, sessionEvidence } from "./recall/session-evidence";
 import { undo, commits, commitsStatement, commitView, inUse } from "./undo";
 const person = (p: Principal) => can(p, "write:approved") && p.kind !== "agent";
 async function cellModeOf(d: SpiegelDeps): Promise<CellMode> {
@@ -1573,7 +1575,8 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     tags: s.tags,
     async recall(p, r) {
       try {
-        const pn = narrowed(p, r.audience);
+        const pn = narrowed(p, r.audience),
+          evidence = evidenceOptions(r.sessions);
         const res = placed(p, await recall(d, pn, r));
         const mode = await cellModeOf(d);
         if (
@@ -1652,6 +1655,15 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
             }
           }
         }
+        if (evidence)
+          res.session_evidence = await sessionEvidence(
+            d,
+            turns.search,
+            pn,
+            r,
+            res,
+            evidence,
+          );
         return res;
       } catch (error) {
         if (
@@ -1724,6 +1736,13 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     media: media(d),
     sessions: {
       ...turns,
+      append: (p, r) =>
+        turns.append(p, {
+          ...r,
+          messages: Array.isArray(r?.messages)
+            ? (r.messages.map(sessionMessage) as SessionMessageInput[])
+            : r?.messages,
+        }),
       list: (p, r) => turns.list(narrowed(p, r?.audience), r),
       search: (p, r) => turns.search(narrowed(p, r?.audience), r),
     },

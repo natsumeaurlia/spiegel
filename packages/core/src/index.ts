@@ -88,6 +88,7 @@ export { extractAtomicFacts } from "./extract";
 export { consolidateProfiles } from "./profiles";
 export { media, detectImageMime } from "./media";
 export * from "./session-store";
+export { sessionMessage } from "./session-input";
 export { detectInstructionInjection } from "./poisoning";
 export { salienceScore } from "./decisions";
 export {
