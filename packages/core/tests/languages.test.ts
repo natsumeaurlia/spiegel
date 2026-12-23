@@ -180,7 +180,8 @@ test("in Japanese the judge lets in what the gate left out", async () => {
 test("in Japanese a judge that finds no answer keeps the recall silent", async () => {
   const query = "倉庫の床の掃除を頼む業者の料金はいくら？",
     logit = () => 3;
-  const open = await boot(notes, () => 0.3, { logit }),
+  // Little is not nothing: at a tenth it left many questions with an answer silent.
+  const open = await boot(notes, () => 0.05, { logit }),
     shut = await boot(notes, () => 0.03, { logit });
   expect((await open.ask(query)).memories.length).toBeGreaterThan(0);
   const r = await shut.ask(query, { fill: 3 });

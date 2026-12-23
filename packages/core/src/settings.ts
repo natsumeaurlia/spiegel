@@ -149,7 +149,7 @@ export const defaults: SpiegelConfig = {
     ja: {
       dense: 2,
       rerankWeight: { "bge-reranker-base": 0.55 },
-      judge: { "clef-flash": { admit: 0.8, refuse: 0.1 } },
+      judge: { "clef-flash": { admit: 0.8, refuse: 0.04 } },
     },
   },
   fts5vocab: true,
