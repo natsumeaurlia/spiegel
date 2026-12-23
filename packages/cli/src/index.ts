@@ -84,6 +84,7 @@ export async function main(args: string[]) {
       exchange: flag,
       also: repeat,
       "frame-tokens": string,
+      "context-tokens": string,
       explain: flag,
       topic: string,
       tokens: string,
@@ -363,7 +364,12 @@ export async function main(args: string[]) {
     return id;
   };
   const count = (
-    k: "limit" | "context-turns" | "max-tokens" | "max-subqueries",
+    k:
+      | "limit"
+      | "context-tokens"
+      | "context-turns"
+      | "max-tokens"
+      | "max-subqueries",
   ) => (v[k] ? Number(v[k]) : undefined);
   /** `-` is standard input, so a long output needs no shell quoting. */
   const given = async (x?: string) => (x === "-" ? text(process.stdin) : x);
@@ -540,6 +546,7 @@ export async function main(args: string[]) {
           frameTokens: v["frame-tokens"]
             ? Number(v["frame-tokens"])
             : undefined,
+          contextTokens: count("context-tokens"),
           sessions:
             v["exclude-session"] !== undefined
               ? { excludeSessionId: session(v["exclude-session"]) }

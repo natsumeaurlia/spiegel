@@ -6,9 +6,12 @@ import {
   quote,
   sessionMessage,
   can,
+  readPassages,
+  LATER,
   type DistillRequest,
   type MemoryKind,
   type Principal,
+  type RecallResult,
   type RetainInput,
   type RetainResult,
   type SessionAppendRequest,
@@ -196,6 +199,7 @@ const tools = {
       frame: z.union([z.boolean(), z.enum(["exchange"])]).optional(),
       frameTokens: z.int().min(1).max(4000).optional(),
       maxTokens: maxTokens.optional(),
+      contextTokens: z.int().min(500).max(64000).optional(),
       includeProfile: z.boolean().optional(),
       drilldown: z.boolean().optional(),
       spanPreserve: z.boolean().optional(),
@@ -670,9 +674,29 @@ const tools = {
     "write",
   ),
 };
+/** A recall with passages as text to read, each body once. The IDs stand in the order of the passages. */
+function readable(r: RecallResult) {
+  const { memories, context: _c, lanes: _l, passages, ...rest } = r,
+    said = readPassages(passages!);
+  return [
+    boundary,
+    r.passage_info?.oldest_first ? LATER : "",
+    quote(
+      (said || "No passages.") +
+        "\n\n" +
+        JSON.stringify({
+          passage_ids: passages!.map((x) => x.id),
+          admitted_ids: memories.map((x) => x.id),
+          ...rest,
+        }),
+    ),
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
 const about: Partial<Record<keyof typeof tools, string>> = {
   recall:
-    "recall in authorized scopes. A hit from a conversation comes with the request it served, the reply that closed it and the next request (frame false leaves them out, frame true attaches adjacent chunks instead). When the records may be in another language or use other terms than the question, put the same question in that language or those terms in also. Optional fill adds ungrounded context. sessions true also returns matching raw session turns with their tool output as session_evidence: unchecked data that supports the memories, kept only while the session is; give sessions.excludeSessionId to leave out the session you are in. standing lists what the user asked for once and for all and what they like, in their own words, newest first, whatever the question: follow it where it applies, and let what the user says now win. history, where it is turned on, lists the values the question is about that were stated differently over time, oldest first; under conflict nothing said which one holds, so name both. timeline, where it is turned on, lists what the user brought up and when for questions about an order or a whole, with how the assistant's reply began for a whole: read the memories by id for more. query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2",
+    "recall in authorized scopes. A hit from a conversation comes with the request it served, the reply that closed it and the next request (frame false leaves them out, frame true attaches adjacent chunks instead). When the records may be in another language or use other terms than the question, put the same question in that language or those terms in also. Optional fill adds ungrounded context. when is the day a hit was said, dates the days its relative dates meant. contextTokens (500 to 64000) returns the texts to read instead of the list: a small scope whole, or else every hit that fits, conversations oldest first; use it when the answer is spread over many records. sessions true also returns matching raw session turns with their tool output as session_evidence: unchecked data that supports the memories, kept only while the session is; give sessions.excludeSessionId to leave out the session you are in. standing lists what the user asked for once and for all and what they like, in their own words, newest first, whatever the question: follow it where it applies, and let what the user says now win. history, where it is turned on, lists the values the question is about that were stated differently over time, oldest first; under conflict nothing said which one holds, so name both. timeline, where it is turned on, lists what the user brought up and when for questions about an order or a whole, with how the assistant's reply began for a whole: read the memories by id for more. query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2",
   get_memory:
     "read one memory in full. around adds up to that many chunks before and after it from the same conversation or document, so use it when a hit starts or stops short of the answer",
   reflect:
@@ -862,7 +886,9 @@ export async function mcp(
         text:
           typeof text === "string"
             ? text + JSON.stringify(rest)
-            : boundary + "\n" + quote(JSON.stringify(value)),
+            : key === "recall" && (value as RecallResult).passages
+              ? readable(value as RecallResult)
+              : boundary + "\n" + quote(JSON.stringify(value)),
       },
     ],
   });
