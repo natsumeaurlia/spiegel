@@ -1770,11 +1770,22 @@ export async function recall(
             drilled.delete(x.id);
             x.rule = "R7";
           }
+        // It can only say that there is no answer when it read all that may be one: whatever the gate admitted, digests and
+        // cards included, and whatever stands above a passage it did read.
+        const least = Math.min(
+            ...lead.filter((x) => texts.has(x.id)).map((x) => x.score),
+          ),
+          all = candidates.every(
+            (x) =>
+              texts.has(x.id) ||
+              isProfileCardRow(x.m) ||
+              (!x.rule && (drilled.has(x.id) || tooLow(x) || x.score <= least)),
+          );
         // A tag names the memory and a memory with every word of the question speaks for itself, so those stay.
-        if (Math.max(...chances) < trust.refuse) {
+        if (all && Math.max(...chances) < trust.refuse) {
           for (const x of candidates)
             if (x.rule !== "R1" && x.cov < 0.95) x.rule = null;
-          refused = !candidates.some((x) => x.rule);
+          refused = true;
         }
       }
       // A place goes to a passage of the same kind by the same writer only. So a note beside a document cannot take it
@@ -1991,7 +2002,7 @@ export async function recall(
           compiledPlan,
           list
             .filter((x) => !view(x.m).injection_warning)
-            .map((x) => (refused ? { ...x, floorDrop: true } : x)),
+            .map((x) => (refused && !x.rule ? { ...x, floorDrop: true } : x)),
           { asOf, includeSuperseded: req.include?.superseded },
         ),
         { weights: c.rrf.w, rrfK: 60, calibration: vnextCal },

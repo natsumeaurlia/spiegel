@@ -28,11 +28,13 @@ async function boot(
     logit = () => -3,
     judge = "@cf/cloudflare/clef-flash",
     settings = {},
+    at,
   }: {
     config?: SpiegelDeps["config"];
     logit?: (text: string) => number;
     judge?: string;
     settings?: object;
+    at?: number;
   } = {},
 ) {
   const asked: string[][] = [],
@@ -69,7 +71,12 @@ async function boot(
     ...settings,
   });
   for (const [i, body] of bodies.entries())
-    await api.retain(owner, { scope: "space", body, source: { ref: "n" + i } });
+    await api.retain(owner, {
+      scope: "space",
+      body,
+      source: { ref: "n" + i },
+      ...(at ? { mentionedAt: at } : {}),
+    });
   const ask = (query: string, more = {}) =>
     api.recall(owner, { query, scope: ["space"], explain: true, ...more });
   return { db, ask, asked };
@@ -83,6 +90,10 @@ const notes = [
   "コーヒー豆は駅前の店で買っている。",
   "業者の連絡先は受付の掃除当番表にある。",
 ];
+const others = Array.from(
+  { length: 60 },
+  (_, i) => `棚${i}の点検は${i + 1}号室の係が行う。`,
+);
 
 test("a question is Japanese by its characters, and undecided when they could be Chinese", () => {
   for (const q of [
@@ -170,14 +181,14 @@ test("in Japanese a judge that finds no answer keeps the recall silent", async (
   const query = "倉庫の床の掃除を頼む業者の料金はいくら？",
     logit = () => 3;
   const open = await boot(notes, () => 0.3, { logit }),
-    shut = await boot(notes, () => 0.05, { logit });
+    shut = await boot(notes, () => 0.03, { logit });
   expect((await open.ask(query)).memories.length).toBeGreaterThan(0);
   const r = await shut.ask(query, { fill: 3 });
   expect(r.memories).toEqual([]);
   expect(r.status).not.toBe("grounded");
   // What was found is still there for a caller that asks for it.
   expect(r.context!.length).toBeGreaterThan(0);
-  const off = await boot(notes, () => 0.05, {
+  const off = await boot(notes, () => 0.03, {
     logit,
     config: { languages: {} },
   });
@@ -308,4 +319,59 @@ test("a question in another language over Japanese memories changes only when th
     language: "ja",
     judged: [bodies[0]!],
   });
+});
+
+test("in Japanese the judge finds no answer only when it read all that may be one", async () => {
+  const query = "倉庫の床の掃除を頼む業者の料金はいくら？",
+    digest = "倉庫の床の掃除を頼む業者の料金は月三万円と決めた。",
+    refuse = () => 0.03;
+  // No model reads a digest or a card.
+  for (const origin of ["digest", "dream"]) {
+    const s = await boot([...notes, ...others, digest], refuse, {
+      logit: () => 3,
+    });
+    await s.db.run(
+      "INSERT INTO sp_digest_members(digest_id,memory_id,memory_version) SELECT d.id,m.id,m.version FROM sp_memories d,sp_memories m WHERE d.body=? AND m.body=?",
+      [digest, notes[1]!],
+    );
+    await s.db.run("UPDATE sp_memories SET origin=? WHERE body=?", [
+      origin,
+      digest,
+    ]);
+    const r = await s.ask(query);
+    expect(s.asked.flat().join()).not.toContain("三万円");
+    expect(r.memories.map((m) => m.body)).toContain(digest);
+  }
+  // Nor does the judge read more than the eight best.
+  const many = Array.from(
+      { length: 11 },
+      (_, i) => `倉庫の床の掃除は業者${i}に頼む。洗剤と手袋の料金は別に払う。`,
+    ),
+    s = await boot([...notes, ...many], refuse, { logit: () => 3 }),
+    r = await s.ask(query, { limit: 20 });
+  expect(s.asked[0]).toHaveLength(8);
+  expect(r.memories.length).toBeGreaterThan(8);
+  // Those the gate admitted are read first. One that stands above them may be left over.
+  const best = "料金の支払いは毎月の末日に行う。",
+    { rerank } = defaults,
+    above = async (logit: number) => {
+      const o = await boot(
+          [...notes, ...others, ...many.slice(0, 2), best],
+          refuse,
+          {
+            logit: (x) => (x.includes(best) ? logit : -5),
+            config: {
+              rerank: { ...rerank, final: { ...rerank.final!, top: 2 } },
+            },
+          },
+        ),
+        a = await o.ask("倉庫の床の掃除と洗剤と手袋の料金はいくら？");
+      expect(o.asked.flat().join().includes(best)).toBe(false);
+      expect(
+        a.explain!.results.find((x) => x.rerank_logit === logit)!.rule,
+      ).toBeNull();
+      return a.memories.length;
+    };
+  expect(await above(1.7)).toBeGreaterThan(0);
+  expect(await above(-9)).toBe(0);
 });
