@@ -1267,7 +1267,12 @@ export async function recall(
           !terms.body.some((x) => x !== u && u.startsWith(x)),
       ).length >= 2;
     if (!names.size || !asksMore) return;
-    const chunks = candidates.filter(
+    // What the limit for one source kept from the first reading is read here, but keeps no place it was not given.
+    const first = new Set(candidates),
+      left = dd.leftOver
+        ? items.filter((x) => !first.has(x)).map((x) => ({ ...x, rule: null }))
+        : [];
+    const chunks = [...candidates, ...left].filter(
       (x) =>
         x.m.scope_key === lead.scope_key &&
         x.m.source_ref === lead.source_ref &&
@@ -1398,14 +1403,19 @@ export async function recall(
       }
     for (const [i, x] of taking.entries()) {
       if (!known.has(x)) {
-        drilled.add(x.id);
         x.rerank_logit = logits.get(x.id)!;
-        items.push(x);
-        candidates.push(x);
+        join(x);
       }
       x.score = places[i] ?? last;
       x.rule ??= "R6";
     }
+  };
+  /** A passage of the second reading joins the candidates, in place of its own copy that the first one left out. */
+  const join = (x: (typeof candidates)[number]) => {
+    const at = items.findIndex((y) => y.id === x.id);
+    drilled.add(x.id);
+    items.splice(at < 0 ? items.length : at, 1, x);
+    candidates.push(x);
   };
   const staged = (x: (typeof candidates)[number]) => ({
     id: x.id,
@@ -1615,10 +1625,8 @@ export async function recall(
         const { score, admitted } = settled.get(x.id)!;
         if (!known.has(x)) {
           if (!admitted) continue;
-          drilled.add(x.id);
           x.rerank_logit = second!.logits.get(x.id)!;
-          items.push(x);
-          candidates.push(x);
+          join(x);
         }
         if (admitted && !x.rule) {
           const at = leaving.findIndex((y) => owner(y.m) === owner(x.m)),

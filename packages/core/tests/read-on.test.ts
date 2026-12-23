@@ -19,7 +19,7 @@ const owner: Principal = {
 };
 
 /** A store whose reranker likes the passages that hold the most of the question's words. */
-async function boot(within?: number) {
+async function boot(within?: number, drilldown = {}) {
   const calls: { question: string; texts: string[] }[] = [],
     broken = { again: false, slow: 0 };
   const raw = sqlite(new Database(":memory:"));
@@ -43,9 +43,11 @@ async function boot(within?: number) {
       },
       rerank: {
         ...defaults.rerank,
-        ...(within === undefined
-          ? {}
-          : { drilldown: { ...defaults.rerank.drilldown!, within } }),
+        drilldown: {
+          ...defaults.rerank.drilldown!,
+          ...(within === undefined ? {} : { within }),
+          ...drilldown,
+        },
       },
     },
     reranker: {
@@ -338,4 +340,27 @@ test("the second reading never costs the first one", async () => {
   expect(s.calls).toHaveLength(2);
   expect(after.calls - before.calls).toBe(one.calls + 1);
   expect(after.tokens - before.tokens).toBeGreaterThan(one.tokens);
+});
+
+test("a passage the limit for one source kept out is read the second time", async () => {
+  // The answer is found, but far behind the pages that repeat the name, because it stands in a long text.
+  const answer = EN.answer + " The rest is wording about shelves.".repeat(30);
+  const read = async (leftOver: boolean) => {
+    const s = await boot(undefined, { leftOver, perSource: 4 }),
+      [name] = EN.names;
+    await shelf(s, { ...EN, answer: "Nothing is written here." });
+    const id = await s.add(answer, name!, 80),
+      res = await s.ask(EN.ask, { explain: true }),
+      seen = res.explain!.results.map((x) => x.id);
+    expect(s.calls).toHaveLength(2);
+    expect(s.calls[0]!.texts.join()).not.toContain(EN.answer);
+    // Found by a leg, so the lookup in the document does not bring it a second time.
+    expect(seen.filter((x) => x === id)).toHaveLength(1);
+    return {
+      first: res.memories[0]!.id === id,
+      read: s.calls[1]!.texts.filter((x) => x.includes(EN.answer)).length,
+    };
+  };
+  expect(await read(true)).toEqual({ first: true, read: 1 });
+  expect(await read(false)).toEqual({ first: false, read: 0 });
 });

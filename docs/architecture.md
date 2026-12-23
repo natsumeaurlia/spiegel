@@ -62,6 +62,8 @@ A question often names a document and then asks for something in it, and every c
 
 The second call is made at the same time as the first and reserves its own budget. When it fails, runs late or finds no budget, the first order stands. The document gets the places its chunks won in the first reading, two at least. The best chunk of the second reading takes the first of them, the best chunk of the first reading stays right behind it, and the rest follow the second order. A document with no admitted chunk stays out. Conversations have no opening that names them and are left alone. `within: 0` turns the step off.
 
+The second reading also takes the chunks of that document which a leg or the drilldown found but the limit for one source (`rerank.drilldown.perSource`) kept from the first reading. The lookup skips them because they were found already, so without this they would be read by nobody. They bring no admission of their own along. `rerank.drilldown.leftOver: false` leaves them out.
+
 ### Evidence gate
 
 The evidence gate separates strict admission from background context:

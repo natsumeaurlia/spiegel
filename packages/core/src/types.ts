@@ -1386,6 +1386,8 @@ export interface SpiegelConfig {
       maxExtra: number;
       /** How many more chunks of the leading document to read before choosing among them. 0 turns that off. */
       within?: number;
+      /** Read again what `perSource` kept from the first reading of that document. */
+      leftOver?: boolean;
     };
     /** The last reading, by `judge` when one is configured. */
     final?: {
