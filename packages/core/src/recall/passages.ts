@@ -226,7 +226,7 @@ async function beside(
 ): Promise<{ rows: Beside[]; all: boolean }> {
   const time = now(d),
     scopes = r.scope ?? keys(p),
-    size = sql`(SELECT sum(tokens) tokens FROM sp_scope_stats WHERE scope_key IN ${ids(scopes)})`,
+    size = sql`(SELECT sum(tokens) FROM sp_scope_stats WHERE scope_key IN ${ids(scopes)})`,
     // Index terms count a little fewer than a reader's tokens (1.07 to 1.24 in the stores measured).
     fits = whole ? room : 0,
     allowed = and(
@@ -239,17 +239,18 @@ async function beside(
     fields = raw(
       `m.id,m.scope_key,${sourceTypeOf("m").sql} source_type,m.source_ref,m.source_seq,m.title,m.body,m.canonical_name,m.aliases,m.mentioned_at,m.occurred_start,m.authority,m.proposed_by,(SELECT r.tags_json FROM sp_memory_revisions r WHERE r.memory_id=m.id AND r.version=m.version) tags_json,(SELECT c.context_header FROM sp_memory_context c WHERE c.memory_id=m.id) context_header,(SELECT e.part FROM sp_memory_exchange e WHERE e.memory_id=m.id) part`,
     );
+  // An empty list of scopes or hits ends the statement before it reads a record.
   const [every, next] = await d.db.batch([
     stmt(
       "recall.passages.whole",
-      sql`SELECT ${fields} FROM ${size} g CROSS JOIN sp_memories m WHERE g.tokens<=${fits} AND m.scope_key IN ${ids(scopes)} AND ${allowed} ORDER BY m.id LIMIT ${ROWS + 1}`,
+      sql`SELECT ${fields} FROM sp_memories m WHERE m.scope_key IN (SELECT value FROM json_each(${JSON.stringify(scopes)}) WHERE ${size}<=${fits}) AND ${allowed} LIMIT ${ROWS + 1}`,
       "visible",
     ),
     ...(near && hits.length
       ? [
           stmt(
             "recall.passages.near",
-            sql`SELECT ${fields} FROM ${size} g CROSS JOIN (SELECT DISTINCT n.id FROM json_each(${JSON.stringify(hits.map((x) => x.id))}) j CROSS JOIN sp_memories s ON s.id=j.value CROSS JOIN sp_memories n ON n.scope_key=s.scope_key AND n.source_ref=s.source_ref AND n.source_seq BETWEEN s.source_seq-${near} AND s.source_seq+${near}) x CROSS JOIN sp_memories m ON m.id=x.id WHERE coalesce(g.tokens,9e15)>${fits} AND ${allowed} LIMIT ${ROWS}`,
+            sql`SELECT ${fields} FROM sp_memories m WHERE m.id IN (SELECT n.id FROM json_each(${JSON.stringify(hits.map((x) => x.id))}) j CROSS JOIN sp_memories s ON s.id=j.value CROSS JOIN sp_memories n ON n.scope_key=s.scope_key AND n.source_ref=s.source_ref AND n.source_seq BETWEEN s.source_seq-${near} AND s.source_seq+${near} WHERE coalesce(${size},9e15)>${fits}) AND ${allowed} LIMIT ${ROWS}`,
             "visible",
           ),
         ]
