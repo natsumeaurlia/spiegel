@@ -147,6 +147,10 @@ test("REST carries a thought from one append to the next within the D1 calls a f
     (await f.call("sessions/s1/thoughts", f.token, { ackedThought: 1 }))[1]
       .thoughts,
   ).toEqual([]);
+  // One token serves many users, and each request names what its user may see.
+  expect(
+    (await f.call("sessions/s1/thoughts?audience=other", f.token))[0],
+  ).toBe(404);
   expect((await f.call("sessions/none/thoughts", f.token))[0]).toBe(404);
   expect((await f.call("sessions/s1/thoughts", "wrong"))[0]).toBe(401);
   expect((await append([say("m3", "x")], { ackedThought: "1" }))[0]).toBe(400);
@@ -180,6 +184,14 @@ test("MCP passes the choice, the acknowledgement and the known memories on", asy
   expect(await tool("session_thoughts", { sessionId: "s1" })).toContain(
     "port 6543",
   );
+  expect(
+    await tool("append_session", {
+      ...base,
+      messages: [say("m1b", "go on")],
+      audience: ["other"],
+    }),
+  ).toContain('"thoughts":[]');
+  await f.settle();
   const known = await tool("append_session", {
     ...base,
     messages: [say("m2", "go on")],
@@ -189,9 +201,9 @@ test("MCP passes the choice, the acknowledgement and the known memories on", asy
   expect(
     await tool("session_thoughts", { sessionId: "s1", ackedThought: 1 }),
   ).toContain('"thoughts":[]');
-  expect(f.raw.query("SELECT acked FROM sp_session_thinking").all()).toEqual([
-    { acked: 1 },
-  ]);
+  expect(
+    f.raw.query("SELECT seq,known FROM sp_session_thoughts").all(),
+  ).toEqual([{ seq: 1, known: 1 }]);
 });
 
 test("an opted-in Claude Code hook receives a thought once, and one that did not opt in sends no turns", async () => {
@@ -269,8 +281,8 @@ test("an opted-in Claude Code hook receives a thought once, and one that did not
     // The next event acknowledges it, and it does not come again.
     expect(await hook(read, on)).toEqual({});
     expect(
-      f.raw.query("SELECT acked,last_thought FROM sp_session_thinking").all(),
-    ).toEqual([{ acked: 1, last_thought: 1 }]);
+      f.raw.query("SELECT seq,known FROM sp_session_thoughts").all(),
+    ).toEqual([{ seq: 1, known: 1 }]);
     // A subagent's turns are stored, and no thought is given to it.
     expect(
       await hook({ ...read, agent_id: "sub", tool_use_id: "t9" }, on),

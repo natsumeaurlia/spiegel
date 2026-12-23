@@ -4,7 +4,6 @@ CREATE TABLE IF NOT EXISTS sp_session_thinking (
   session_pk INTEGER PRIMARY KEY REFERENCES sp_sessions(id) ON DELETE CASCADE,
   enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
   last_thought INTEGER NOT NULL DEFAULT 0,
-  acked INTEGER NOT NULL DEFAULT 0,
   checked_seq INTEGER NOT NULL DEFAULT 0,
   checked_at INTEGER NOT NULL DEFAULT 0,
   holder TEXT,

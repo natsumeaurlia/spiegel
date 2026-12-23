@@ -206,9 +206,9 @@ test("a relevant memory comes with a later append, quoted word for word, and onc
   expect((await f.append([f.say("ok")], { ackedThought: 0 })).thoughts).toEqual(
     [],
   );
-  expect(f.query("SELECT acked,last_thought FROM sp_session_thinking")).toEqual(
-    [{ acked: 1, last_thought: 1 }],
-  );
+  expect(f.query("SELECT seq,known FROM sp_session_thoughts")).toEqual([
+    { seq: 1, known: 1 },
+  ]);
   expect(f.calls.model).toHaveLength(1);
 });
 
@@ -220,8 +220,8 @@ test("a read takes the acknowledgement as well, never past the last thought", as
     (await f.api.sessions.thoughts(owner, "s1", { ackedThought: 99 }))!
       .thoughts,
   ).toEqual([]);
-  expect(f.query("SELECT acked FROM sp_session_thinking")).toEqual([
-    { acked: 1 },
+  expect(f.query("SELECT seq,known FROM sp_session_thoughts")).toEqual([
+    { seq: 1, known: 1 },
   ]);
   const reader = { ...agent, grants: ["read"] };
   await expect(
@@ -232,6 +232,8 @@ test("a read takes the acknowledgement as well, never past the last thought", as
     { ackedThought: 1.5 },
     { knownMemories: ["1"] as unknown as number[] },
     { knownMemories: Array(101).fill(1) },
+    { holdThoughts: 1 as unknown as boolean },
+    { audience: "space" as unknown as string[] },
     { session: { thoughts: 1 as unknown as boolean } },
   ])
     await expect(f.append([f.say("x")], bad)).rejects.toThrow("INVALID_INPUT");
@@ -379,6 +381,119 @@ test("what a suspended writer said reaches neither the search nor the model", as
   expect(f.calls.model[0]).not.toContain("zebra");
 });
 
+/** A thought about a memory in "team", which only the owner of the two writers can see. */
+async function hidden() {
+  const f = await fixture();
+  const { memories } = await f.api.retain(owner, {
+    scope: "team",
+    body: "The warehouse scanner needs firmware nine before the barcode import.",
+  });
+  f.clock.now += 1000;
+  return {
+    ...f,
+    id: memories[0].id,
+    ask: () =>
+      f.append([
+        f.say("Fix the barcode import of the warehouse scanner firmware"),
+      ]),
+    waiting: async (p: Principal) =>
+      (await f.api.sessions.thoughts(p, "s1"))!.thoughts.map((t) => t.seq),
+  };
+}
+
+test("an acknowledgement takes only thoughts that its sender can see", async () => {
+  const f = await hidden();
+  await f.ask();
+  expect(await f.settle()).toEqual(["thought"]);
+  await f.append([f.say(ASK)], {}, agent);
+  expect(await f.settle()).toEqual(["thought"]);
+  expect(await f.waiting(agent)).toEqual([2]);
+  expect(await f.waiting(owner)).toEqual([1, 2]);
+  await f.append([f.say("ok")], { ackedThought: 2 }, agent);
+  await f.settle();
+  expect(await f.waiting(agent)).toEqual([]);
+  expect(await f.waiting(owner)).toEqual([1]);
+  await f.api.sessions.thoughts(agent, "s1", { ackedThought: 2 });
+  expect(await f.waiting(owner)).toEqual([1]);
+});
+
+test("a memory its sender cannot see is not taken as known, and one that is known is not written again", async () => {
+  const f = await hidden();
+  const knownMemories = [f.id, f.ids[0]];
+  await f.append([f.say("ok")], { knownMemories }, agent);
+  expect(f.query("SELECT memory_id,known FROM sp_session_thoughts")).toEqual([
+    { memory_id: f.ids[0], known: 1 },
+  ]);
+  const again = [f.say("ok")];
+  await f.append(again, { knownMemories }, agent);
+  await f.settle();
+  const changes = () => f.query("SELECT total_changes() n")[0].n;
+  const before = changes();
+  // The messages are stored already, so nothing is left to write.
+  await f.append(again, { knownMemories }, agent);
+  expect(changes()).toBe(before);
+  await f.ask();
+  expect(await f.settle()).toEqual(["thought"]);
+});
+
+test("a writer without the right to read gets no memory from a session", async () => {
+  const f = await fixture();
+  await f.append([f.say(ASK)]);
+  await f.settle();
+  const recorder = { ...agent, grants: ["write"] };
+  expect(await f.append([f.say("log")], {}, recorder)).toMatchObject({
+    thoughts: [],
+    checking: false,
+  });
+  expect(f.work).toHaveLength(0);
+  await expect(f.api.sessions.thoughts(recorder, "s1")).rejects.toThrow(
+    "FORBIDDEN",
+  );
+  // The place was not used up.
+  expect((await f.append([f.say("go on")])).thoughts).toHaveLength(1);
+});
+
+test("a held thought waits for the append that can show it", async () => {
+  const f = await fixture();
+  await f.append([f.say(ASK)]);
+  await f.settle();
+  expect(
+    await f.append([f.say("sub", "assistant")], { holdThoughts: true }),
+  ).toMatchObject({ thoughts: [] });
+  expect((await f.append([f.say("go on")])).thoughts).toHaveLength(1);
+});
+
+test("an audience narrows what a thought is chosen from and who gets it, not where the turns go", async () => {
+  const restrict = async () => {
+    const f = await fixture();
+    f.raw.run(
+      "INSERT INTO sp_memory_sources(memory_id,source_type,source_ref,visibility_key) VALUES(?,'document','x','team')",
+      [f.ids[0]],
+    );
+    return f;
+  };
+  const chosen = await restrict();
+  await chosen.append([chosen.say(ASK)], { audience: ["space"] });
+  expect(await chosen.settle()).toEqual(["nothing_found"]);
+
+  const f = await restrict();
+  await f.append([f.say(ASK)]);
+  expect(await f.settle()).toEqual(["thought"]);
+  const narrow = { audience: ["space"] };
+  expect(await f.append([f.say("go on")], narrow)).toMatchObject({
+    inserted: 1,
+    thoughts: [],
+  });
+  expect(
+    (await f.api.sessions.thoughts(owner, "s1", narrow))!.thoughts,
+  ).toEqual([]);
+  expect(await f.append([f.say("on")], { audience: [] })).toMatchObject({
+    inserted: 1,
+    thoughts: [],
+  });
+  expect((await f.append([f.say("next")])).thoughts).toHaveLength(1);
+});
+
 test("without consent, budget or a working model it stays silent", async () => {
   const off = await fixture();
   off.raw.run("UPDATE sp_settings SET consent_at=NULL");
@@ -519,7 +634,7 @@ test("the request leads the check however much tool work followed it, for an age
   f.calls.model.length = 0;
   f.query("DELETE FROM sp_session_thoughts");
   f.query(
-    "UPDATE sp_session_thinking SET last_thought=0,acked=0,checked_seq=0,checked_at=0",
+    "UPDATE sp_session_thinking SET last_thought=0,checked_seq=0,checked_at=0",
   );
   await f.append(
     [f.say("", "assistant", { toolCalls: [{ name: "Read" }] })],

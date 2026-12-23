@@ -541,6 +541,7 @@ app.get(
   json(async (api, p, _, c) => {
     const r = await api.sessions.thoughts(p, c.var.sid, {
       scope: c.req.queries("scope"),
+      audience: c.req.queries("audience"),
     });
     check(r, "NOT_FOUND");
     return r;

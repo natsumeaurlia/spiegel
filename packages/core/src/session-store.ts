@@ -18,7 +18,7 @@ import {
   stmt,
   write,
 } from "./driver";
-import { can, internal, keys, safeTerms, scrub } from "./policy";
+import { can, internal, keys, narrowed, safeTerms, scrub } from "./policy";
 import {
   bodyTokens,
   identTokens,
@@ -87,6 +87,10 @@ export interface SessionAppendRequest {
   ackedThought?: number;
   /** Memories the agent already has in front of it, up to 100. No thought is made of them. */
   knownMemories?: number[];
+  /** True when nobody would show a thought to the agent now, as for a subagent. It then waits for a later append. */
+  holdThoughts?: boolean;
+  /** Same as `RecallRequest.audience`, for the thoughts. It does not limit where the turns are stored. */
+  audience?: string[];
 }
 export interface SessionAppendResult {
   sessionId: string;
@@ -231,13 +235,13 @@ export interface SessionsApi {
   thoughts(
     p: Principal,
     sessionId: string,
-    opts?: { scope?: string[]; ackedThought?: number },
+    opts?: { scope?: string[]; ackedThought?: number; audience?: string[] },
   ): Promise<SessionThoughtsResult | null>;
   /** Checks a session for a thought now. Hosts with `waitUntil` need not call it: an append starts the check. */
   think(
     p: Principal,
     sessionId: string,
-    opts?: { scope?: string[] },
+    opts?: { scope?: string[]; audience?: string[] },
   ): Promise<ThoughtOutcome>;
 }
 export interface SessionScanTurn {
@@ -1776,7 +1780,8 @@ export function sessions(d: SpiegelDeps): SessionsApi {
     );
     const config = configOf(req.session),
       input = req.messages.map(messageOf),
-      noted = thoughtInput(req);
+      noted = thoughtInput(req),
+      reader = narrowed(p, req.audience);
     const decision = await d.scope.writable(p, req.scope, {
       scope: req.scope,
       body: "session",
@@ -2174,7 +2179,8 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         retained: 0,
         ...(anyTruncated ? { truncated: true } : {}),
       };
-      if (!fresh.length) return followSession(d, p, s, req, noted, result, []);
+      if (!fresh.length)
+        return followSession(d, reader, s, req, noted, result, []);
       const callerActive = sql`NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended')`;
       // Each sequence number is taken from the row this batch just advanced, so concurrent appends never share one. The
       // guard holds only after that: the row then stands at least this many turns past what was read above.
@@ -2265,7 +2271,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         }
       return followSession(
         d,
-        p,
+        reader,
         s,
         req,
         noted,
@@ -2456,6 +2462,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
     async thoughts(p, sessionId, opts = {}) {
       const { acked } = thoughtInput(opts);
       if (p.kind === "link") return null;
+      check(can(p, "read"), "FORBIDDEN");
       if (acked) writer(p);
       const s = await find(p, sessionId, opts.scope);
       return s ? readThoughts(d, p, s, acked) : null;

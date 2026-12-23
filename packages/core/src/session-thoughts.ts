@@ -88,6 +88,7 @@ interface ThoughtTurn {
 export interface ThoughtInput {
   acked: number;
   known: number[];
+  hold: boolean;
 }
 
 const LEASE_MS = 60_000;
@@ -133,16 +134,23 @@ export const thinkingOf = (alias: string) =>
 export function thoughtInput(req: {
   ackedThought?: number;
   knownMemories?: number[];
+  holdThoughts?: boolean;
 }): ThoughtInput {
   const positive = (x: unknown) => Number.isSafeInteger(x) && Number(x) >= 0;
   check(
     (req.ackedThought === undefined || positive(req.ackedThought)) &&
+      (req.holdThoughts === undefined ||
+        typeof req.holdThoughts === "boolean") &&
       (req.knownMemories === undefined ||
         (Array.isArray(req.knownMemories) &&
           req.knownMemories.length <= 100 &&
           req.knownMemories.every(positive))),
   );
-  return { acked: req.ackedThought ?? 0, known: req.knownMemories ?? [] };
+  return {
+    acked: req.ackedThought ?? 0,
+    known: req.knownMemories ?? [],
+    hold: req.holdThoughts ?? false,
+  };
 }
 
 /** A memory may be told now: this reader sees it, it is in force and it still reads as it did when it was chosen. */
@@ -163,7 +171,7 @@ const waiting = (
   extra: SqlFragment = raw("1"),
 ) =>
   sql`sp_session_thoughts k CROSS JOIN sp_memories m ON m.id=k.memory_id WHERE ${and(
-    sql`k.session_pk=${pk} AND k.seq>(SELECT th.acked FROM sp_session_thinking th WHERE th.session_pk=${pk} AND th.enabled=1) AND k.known=0`,
+    sql`k.session_pk=${pk} AND k.seq IS NOT NULL AND k.known=0 AND EXISTS(SELECT 1 FROM sp_session_thinking th WHERE th.session_pk=${pk} AND th.enabled=1)`,
     sql`k.created_at>${time - STALE_MS} AND m.version=k.memory_version`,
     extra,
     tellable(d, p, time),
@@ -217,10 +225,17 @@ function thoughtOf(r: Told): SessionThought | null {
 const thoughtsOf = (rows: unknown[]) =>
   (rows as Told[]).flatMap((r) => thoughtOf(r) ?? []);
 
-const ackStatement = (pk: number, acked: number) =>
+/** Several people may write to one session, so a reader confirms only thoughts about memories it can see. */
+const ackStatement = (
+  d: SpiegelDeps,
+  p: Principal,
+  pk: number,
+  acked: number,
+  time: number,
+) =>
   put(
     "thought.ack",
-    sql`UPDATE sp_session_thinking SET acked=min(${acked},last_thought) WHERE session_pk=${pk} AND acked<min(${acked},last_thought)`,
+    sql`UPDATE sp_session_thoughts SET known=1 WHERE session_pk=${pk} AND known=0 AND seq<=${acked} AND memory_id IN (SELECT m.id FROM sp_session_thoughts k CROSS JOIN sp_memories m ON m.id=k.memory_id WHERE k.session_pk=${pk} AND k.seq IS NOT NULL AND ${visible(d, p, "m", "visible", time)})`,
   );
 
 /**
@@ -255,28 +270,33 @@ export async function followSession(
       await d.db.batch(ss);
       return result;
     }
-    if (input.acked) ss.push(ackStatement(s.id, input.acked));
+    if (input.acked) ss.push(ackStatement(d, p, s.id, input.acked, time));
     if (input.known.length)
       ss.push(
         put(
           "thought.known",
-          sql`INSERT INTO sp_session_thoughts(session_pk,memory_id,known) SELECT s.id,m.id,1 FROM json_each(${JSON.stringify(unique(input.known))}) j CROSS JOIN sp_memories m ON m.id=j.value CROSS JOIN sp_sessions s ON s.id=${s.id} WHERE 1 ON CONFLICT(session_pk,memory_id) DO UPDATE SET known=1`,
+          sql`INSERT INTO sp_session_thoughts(session_pk,memory_id,known) SELECT s.id,m.id,1 FROM json_each(${JSON.stringify(unique(input.known))}) j CROSS JOIN sp_memories m ON m.id=j.value CROSS JOIN sp_sessions s ON s.id=${s.id} WHERE ${visible(d, p, "m", "visible", time)} ON CONFLICT(session_pk,memory_id) DO UPDATE SET known=1 WHERE known=0`,
         ),
       );
-    ss.push(
-      put(
-        "thought.offer",
-        sql`UPDATE sp_session_thoughts SET offer=${offer},offered_at=${time} WHERE session_pk=${s.id} AND memory_id IN (SELECT k.memory_id FROM ${waiting(d, p, s.id, time, sql`k.offered_at<=${time - OFFER_MS}`)})`,
-      ),
-      told(waiting(d, p, s.id, time, sql`k.offer=${offer}`)),
-    );
-    const thoughts = thoughtsOf((await d.db.batch(ss)).at(-1)!.rows);
+    // Writing to a session does not give the right to read memories.
+    const hands = !input.hold && can(p, "read");
+    if (hands)
+      ss.push(
+        put(
+          "thought.offer",
+          sql`UPDATE sp_session_thoughts SET offer=${offer},offered_at=${time} WHERE session_pk=${s.id} AND memory_id IN (SELECT k.memory_id FROM ${waiting(d, p, s.id, time, sql`k.offered_at<=${time - OFFER_MS}`)})`,
+        ),
+        told(waiting(d, p, s.id, time, sql`k.offer=${offer}`)),
+      );
+    const res = ss.length ? await d.db.batch(ss) : [];
+    const thoughts = hands ? thoughtsOf(res.at(-1)!.rows) : [];
     const asked = fresh.some(
       (m) => m.role === "user" && enough(spoken(m.content)),
     );
     // A flush already spent much of what one Worker request may ask of D1. A later append makes up for the check.
     const due =
       !!d.waitUntil &&
+      can(p, "read") &&
       !thoughts.length &&
       !result.flushed &&
       fresh.length > 0 &&
@@ -306,7 +326,7 @@ export async function readThoughts(
 ): Promise<SessionThoughtsResult> {
   const time = now(d);
   const res = await d.db.batch([
-    ...(acked ? [ackStatement(s.id, acked)] : []),
+    ...(acked ? [ackStatement(d, p, s.id, acked, time)] : []),
     stmt(
       "thought.checking",
       sql`SELECT 1 n FROM sp_session_thinking WHERE session_pk=${s.id} AND enabled=1 AND lease_until>${time}`,

@@ -55,6 +55,7 @@ import {
   type Row,
   safeTerms,
   scrub,
+  narrowed,
 } from "./policy";
 import { detectInstructionInjection, runnable } from "./poisoning";
 import { jobs, reindex } from "./queue";
@@ -1498,16 +1499,6 @@ function kept<T extends { ids: Partial<Record<string, number>> }>(
     );
   return Object.keys(ids).length ? { ...out, ids } : undefined;
 }
-function narrowed(p: Principal, audience?: string[]): Principal {
-  if (audience === undefined) return p;
-  check(
-    Array.isArray(audience) && audience.every((k) => typeof k === "string"),
-  );
-  return {
-    ...p,
-    scopeKeys: (p.scopeKeys ?? []).filter((k) => audience.includes(k)),
-  };
-}
 /** Raw scores weigh a word by how often it occurs in every scope. Only the owner reads them all, so others get places. */
 function placed<
   T extends Pick<RecallResult, "memories" | "context"> & Partial<RecallResult>,
@@ -1768,6 +1759,8 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
         }),
       list: (p, r) => turns.list(narrowed(p, r?.audience), r),
       search: (p, r) => turns.search(narrowed(p, r?.audience), r),
+      thoughts: (p, id, o) => turns.thoughts(narrowed(p, o?.audience), id, o),
+      think: (p, id, o) => turns.think(narrowed(p, o?.audience), id, o),
     },
     graph: (p, r) => graph(d, narrowed(p, r?.audience), r),
     review: (p, r) => review(d, p, r),
