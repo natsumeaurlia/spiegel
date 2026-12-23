@@ -1576,8 +1576,9 @@ export async function recall(
     explain.query.language = language = "ja";
     c = { ...c, rerank: inLanguage(c, language, d.reranker?.model).rerank };
   }
+  // A question of nothing but a time ("昨日何をした？") is answered by the dates, and the judge is told none.
   const trust =
-    language && d.judge
+    language && d.judge && !timeOnly
       ? c.languages?.[language]?.judge?.[calibrationKey(d.judge.model)]
       : undefined;
   if (

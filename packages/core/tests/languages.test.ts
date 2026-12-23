@@ -375,3 +375,15 @@ test("in Japanese the judge finds no answer only when it read all that may be on
   expect(await above(1.7)).toBeGreaterThan(0);
   expect(await above(-9)).toBe(0);
 });
+
+test("a question of nothing but a time is answered by the dates and not by the judge", async () => {
+  const s = await boot(notes, () => 0.03, {
+    logit: () => 3,
+    at: Date.now() - 86400000,
+  });
+  for (const q of ["昨日何をした？", "昨日やったこと"]) {
+    const r = await s.ask(q);
+    expect(r.explain!.query.language).toBe("ja");
+    expect(r.memories.length).toBeGreaterThan(0);
+  }
+});
