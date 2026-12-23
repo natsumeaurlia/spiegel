@@ -623,6 +623,22 @@ test("Clef reads a few passages a request, those of one document together", asyn
         "Does passage p2 contain information that helps answer the query?",
     },
   });
+  // Six connections are all a Worker has, so a longer list makes the requests larger and not more.
+  for (const [n, requests, largest] of [
+    [24, 6, 4],
+    [25, 5, 5],
+    [40, 6, 7],
+  ] as const) {
+    calls.length = 0;
+    const many = Array.from({ length: n }, (_, i) => ({ text: String(i) }));
+    expect(await judge(byText).read("why?", many)).toEqual(
+      many.map((x) => Number(x.text) / 100),
+    );
+    expect(calls).toHaveLength(requests);
+    expect(
+      Math.max(...calls.map((x) => Object.keys(x.input.state.passages).length)),
+    ).toBe(largest);
+  }
   // Some answers are no answer, and a caller in a hurry does not wait the usual time.
   const half = judge((input) => {
       if (input.state.passages.p3) throw new Error("busy");

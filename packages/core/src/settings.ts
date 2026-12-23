@@ -93,7 +93,7 @@ export const defaults: SpiegelConfig = {
     },
     final: {
       top: 8,
-      extra: 8,
+      extra: 16,
       beside: true,
       weight: 0.7,
       openingChars: 400,

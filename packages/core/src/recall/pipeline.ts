@@ -1571,8 +1571,14 @@ export async function recall(
           .slice(0, f.extra),
         line = unique([...lead, ...more]),
         texts = new Map<number, string>();
-      for (const x of passages(line, weights, () => c.rerank.excerptChars, safe)
-        .pairs)
+      for (const x of passages(
+        line,
+        weights,
+        () => c.rerank.excerptChars,
+        safe,
+        // By script, 24 full excerpts fit the limit, so none is left out for its length.
+        estimateQueryTokens,
+      ).pairs)
         if (!texts.has(x.id)) texts.set(x.id, x.text);
       const read = line.filter((x) => texts.has(x.id));
       if (read.length < 2) return;
