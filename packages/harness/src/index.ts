@@ -2,6 +2,7 @@ export * from "./protocol";
 export * from "./guard";
 export * from "./step";
 export * from "./session";
+export * from "./thoughts";
 export * from "./hook-output";
 export * as claudeCodeAdapter from "./adapters/claude-code";
 export * as codexAdapter from "./adapters/codex";

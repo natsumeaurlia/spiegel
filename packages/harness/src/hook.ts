@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { parseArgs } from "node:util";
 import {
   EVENT_BUDGETS,
+  clipChars,
   type HarnessCache,
   type HarnessDirective,
   type HarnessEnvelope,
@@ -11,6 +12,14 @@ import {
 } from "./protocol";
 import { initialState, step } from "./step";
 import { sessionBatch, sessionIdOf } from "./session";
+import {
+  addThoughts,
+  notesOf,
+  readThoughts,
+  shownMemories,
+  thoughtRoom,
+  withNotes,
+} from "./thoughts";
 import { hookOutput, isClientEvent } from "./hook-output";
 import * as claudeCode from "./adapters/claude-code";
 import * as codex from "./adapters/codex";
@@ -102,6 +111,7 @@ async function run() {
       state: { type: "string" },
       "session-scope": { type: "string" },
       "search-only": { type: "boolean" },
+      thoughts: { type: "boolean" },
       "deadline-ms": { type: "string" },
     },
   });
@@ -149,12 +159,24 @@ async function run() {
   // Nothing of the conversation is stored unless a scope is named for it.
   const sessionScope =
     v["session-scope"] ?? process.env.SPIEGEL_SESSION_SCOPE ?? "";
+  // Thoughts answer the stored turns, and the state file keeps which were handed over.
+  const wanted =
+    v.thoughts || ["1", "true"].includes(process.env.SPIEGEL_THOUGHTS ?? "");
+  if (wanted && !(sessionScope && v.state))
+    process.stderr.write(
+      "spiegel: --thoughts needs --session-scope and --state\n",
+    );
+  // A subagent's turns are stored as before, but a thought is for the agent the session is with.
+  const follow = !!(wanted && sessionScope && v.state && !envelope.subagent);
+  const notes = notesOf(state, envelope.sessionId),
+    shown = follow ? shownMemories(envelope) : [],
+    known = [...new Set([...notes.known, ...shown])].slice(-100);
   const record = async (continues = false) => {
     const batch =
       sessionScope && baseUrl && token
         ? sessionBatch(envelope, { continues })
         : null;
-    if (!batch) return;
+    if (!batch) return null;
     const saved = await fetchJson(
       `${baseUrl!.replace(/\/+$/, "")}/api/sessions/${sessionIdOf(envelope)}/append`,
       token!,
@@ -163,13 +185,20 @@ async function run() {
         body: {
           scope: sessionScope,
           ...batch,
-          session: { document: !v["search-only"] },
+          session: {
+            document: !v["search-only"],
+            ...(follow ? { thoughts: true } : {}),
+          },
+          ...(follow
+            ? { ackedThought: notes.acked, knownMemories: known }
+            : {}),
         },
       },
       serverDeadlineMs,
     );
     // The agent goes on either way; the line shows in the client's hook log.
     if (!saved) process.stderr.write("spiegel: session turn not stored\n");
+    return saved;
   };
   // The request is sent beside its recall, so both fit the same deadline.
   const early = envelope.kind === "prompt" ? record() : undefined;
@@ -215,6 +244,9 @@ async function run() {
           )
           .filter(Boolean)
           .join("\n");
+        if (follow)
+          for (const m of data.memories as ({ id?: unknown } | null)[])
+            if (Number.isSafeInteger(m?.id)) shown.push(Number(m!.id));
         cache.recall = {
           turnId: envelope.turnId ?? `t_${nowMs}`,
           recallId: `rc_${nowMs}`,
@@ -240,7 +272,28 @@ async function run() {
     cache.unavailable = true;
   }
 
-  const out = step(state, envelope, cache);
+  let out;
+  if (follow) {
+    let reply = await early;
+    const thoughts = () => readThoughts(reply?.thoughts, notes.acked);
+    // The first thought gets its room before the recall takes all of it.
+    const first = thoughts().filter((t) => !shown.includes(t.memoryId));
+    if (cache.recall && first.length)
+      cache.recall.text = clipChars(
+        cache.recall.text,
+        budget.maxChars - 64 - thoughtRoom(first),
+      );
+    out = step(state, envelope, cache);
+    if (!early) reply = await record(!!out.directive.continueTurn);
+    // What this recall showed came too late for the request beside it, so the next one tells it.
+    const untold = reply ? (early ? shown : []) : [...known, ...shown];
+    if (untold.length || notes.known.length || notes.acked)
+      out.state = withNotes(out.state, envelope.sessionId, {
+        acked: notes.acked,
+        known: [...new Set(untold)].slice(-100),
+      });
+    out = addThoughts(out, envelope, thoughts(), shown);
+  } else out = step(state, envelope, cache);
   await saveState(v.state, out.state);
   const printed =
     (adapter === ADAPTERS.codex || adapter === ADAPTERS["claude-code"]) &&
@@ -255,7 +308,7 @@ async function run() {
         )
       : adapter.fromDirective(out.directive);
   if (printed) process.stdout.write(JSON.stringify(printed) + "\n");
-  await (early ?? record(!!out.directive.continueTurn));
+  if (!follow) await (early ?? record(!!out.directive.continueTurn));
 }
 
 run().catch(() => {

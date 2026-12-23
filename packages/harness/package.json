@@ -10,7 +10,8 @@
     ".": "./src/index.ts",
     "./protocol": "./src/protocol.ts",
     "./guard": "./src/guard.ts",
-    "./step": "./src/step.ts"
+    "./step": "./src/step.ts",
+    "./thoughts": "./src/thoughts.ts"
   },
   "scripts": {
     "build": "bun build src/hook.ts --outfile dist/hook.mjs --target node"

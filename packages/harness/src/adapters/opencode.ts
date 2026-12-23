@@ -19,6 +19,7 @@ export interface OpenCodeHookInput {
   callID?: string;
   args?: unknown;
   reply?: string;
+  subagent?: boolean;
   executed?: string[];
   destructive?: boolean;
   pendingChecks?: string[];
@@ -64,6 +65,7 @@ export function toEnvelope(
     ...(raw.callID !== undefined ? { toolCallId: raw.callID } : {}),
     ...(raw.args !== undefined ? { toolInput: raw.args } : {}),
     ...(raw.reply !== undefined ? { reply: raw.reply } : {}),
+    ...(raw.subagent !== undefined ? { subagent: raw.subagent } : {}),
     adapter: "opencode",
   };
 }

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   UNAVAILABLE_RECALL_LINE,
+  addThoughts,
   canExportSkillFile,
   claudeCodeAdapter,
   codexAdapter,
@@ -13,10 +14,13 @@ import {
   initialState,
   isExternalCopy,
   neutralizeSpiegelTags,
+  notesOf,
   opencodeAdapter,
+  readThoughts,
   replayGuardsOnCommits,
   sessionBatch,
   sessionIdOf,
+  shownMemories,
   step,
   stripSpiegelTags,
   wrapContext,
@@ -707,3 +711,97 @@ test("the hook prints exactly what Claude Code and Codex read, for every event",
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("thoughts reach the agent through every adapter, within the event's size, and are kept for the acknowledgement", () => {
+  const thought = (seq: number, text = "note " + seq) => ({
+    seq,
+    memoryId: seq,
+    text,
+  });
+  const prompts = [
+    claudeCodeAdapter.toEnvelope(
+      { hook_event_name: "UserPromptSubmit", session_id: "s", prompt: "ask" },
+      1,
+    ),
+    codexAdapter.toEnvelope(
+      { event: "turn.prompt", sessionId: "s", input: "ask" },
+      1,
+    ),
+    opencodeAdapter.toEnvelope(
+      { type: "prompt", session: "s", text: "ask" },
+      1,
+    ),
+    hermesAdapter.toEnvelope(
+      { hook: "user_message", sid: "s", message: "ask" },
+      1,
+    ),
+  ];
+  for (const envelope of prompts) {
+    const plain = step(initialState(), envelope, { unavailable: true });
+    expect(addThoughts(plain, envelope, [])).toBe(plain);
+    const out = addThoughts(plain, envelope, [
+      thought(3),
+      thought(4),
+      thought(5, "x".repeat(5000)),
+    ]);
+    expect(out.directive.inject).toContain('<spiegel-context recall="th_4">');
+    expect(out.directive.inject).not.toContain("th_5");
+    // The failed recall is still reported.
+    expect(out.directive.unverified).toBe(true);
+    expect(notesOf(out.state, "s").acked).toBe(4);
+    expect(notesOf(out.state, "other").acked).toBe(0);
+  }
+  const tools = [
+    claudeCodeAdapter.toEnvelope(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s",
+        tool_name: "mcp__spiegel__spiegel_recall",
+        tool_response: [
+          { type: "text", text: '<memory>{"memories":[{"id":12},{"id":7}]}' },
+        ],
+      },
+      1,
+    ),
+    codexAdapter.toEnvelope(
+      {
+        event: "tool.after_read",
+        sessionId: "s",
+        tool: "spiegel_recall",
+        output: '{"id":12},{"id":7}',
+      },
+      1,
+    ),
+    claudeCodeAdapter.toEnvelope(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s",
+        tool_name: "mcp__spiegel__spiegel_recall",
+        tool_response: { memories: [{ id: 12, body: "a" }, { id: 7 }] },
+      },
+      1,
+    ),
+  ];
+  for (const envelope of tools)
+    expect(shownMemories(envelope)).toEqual([12, 7]);
+  expect(readThoughts([thought(2), thought(1), { seq: 9 }, null], 1)).toEqual([
+    thought(2),
+  ]);
+  expect(readThoughts("no", 0)).toEqual([]);
+  const end = claudeCodeAdapter.toEnvelope(
+    {
+      hook_event_name: "Stop",
+      session_id: "s",
+      last_assistant_message:
+        '<spiegel-context recall="th_1">old</spiegel-context>All done',
+    },
+    1,
+  );
+  // What the recall beside it already showed is taken as told.
+  const plain = step(initialState(), prompts[0], { unavailable: true });
+  const same = addThoughts(plain, prompts[0], [thought(6)], [6]);
+  expect(same.directive).toEqual(plain.directive);
+  expect(notesOf(same.state, "s").acked).toBe(6);
+  const over = step(initialState(), end);
+  expect(addThoughts(over, end, [thought(1)])).toBe(over);
+});

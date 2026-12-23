@@ -19,6 +19,7 @@ export interface HermesHookInput {
   toolCallId?: string;
   toolArgs?: unknown;
   finalMessage?: string;
+  subagent?: boolean;
   priorCommands?: string[];
   irreversibleAction?: boolean;
   openChecks?: string[];
@@ -66,6 +67,7 @@ export function toEnvelope(
     ...(raw.toolCallId !== undefined ? { toolCallId: raw.toolCallId } : {}),
     ...(raw.toolArgs !== undefined ? { toolInput: raw.toolArgs } : {}),
     ...(raw.finalMessage !== undefined ? { reply: raw.finalMessage } : {}),
+    ...(raw.subagent !== undefined ? { subagent: raw.subagent } : {}),
     adapter: "hermes",
   };
 }
