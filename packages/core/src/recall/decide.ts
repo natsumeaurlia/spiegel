@@ -121,12 +121,16 @@ export function decide(
       )
     : null;
 
+  // The judge admits (R7) what the reranker scored low, so where it did, logits neither swap nor prune.
+  const byJudge = (c: ScoredCand) => c.existingRule === "R7";
+
   // Anchor swap: if a non-admitted candidate leads by >= 3 logits AND covers a facet, swap to it.
   if (
     anchor &&
     best &&
     best !== anchor &&
     anchorSwap &&
+    !ok.some(byJudge) &&
     rerankRan &&
     best.logit !== null &&
     anchor.logit !== null &&
@@ -181,6 +185,7 @@ export function decide(
       !facetPrune ||
       !rerankRan ||
       c === anchor ||
+      byJudge(c) ||
       anchor.logit === null ||
       c.logit === null
     ) {

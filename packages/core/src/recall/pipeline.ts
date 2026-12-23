@@ -39,6 +39,7 @@ import { now, scopeClause, clean } from "../store";
 import { detectInstructionInjection } from "../poisoning";
 import { tagPlan } from "../tags";
 import {
+  holdsHan,
   isJapanese,
   mostlyJapanese,
   normTag,
@@ -1005,7 +1006,9 @@ export async function recall(
       };
     });
     const [best] = [...readings].sort((a, b) => a.lnE - b.lnE || b.cov - a.cov);
-    return { words, readings, ...best! };
+    // Another wording may fit better. That does not undo that the memory holds every word of the question.
+    const full = Math.max(readings[0]!.cov, best!.cov) >= 0.95;
+    return { words, readings, full, ...best! };
   };
   // A match far rarer than chance with a clear lead over the next one leaves dense nothing to add.
   const settled = () => {
@@ -1036,10 +1039,15 @@ export async function recall(
       }
     }
   }
-  // What the records that hold its words are written in tells a question without kana from a Chinese one.
+  // What the records that hold its words are written in tells a question without kana from a Chinese one. A record that
+  // only shares a Latin name with it says nothing about that.
   let language =
     (japanese ??
-    mostlyJapanese([...lexical.values()].map((x) => x.body_tokens ?? "")))
+    mostlyJapanese(
+      [...lexical.values()]
+        .map((x) => x.body_tokens ?? "")
+        .filter(holdsHan(wordings[0]!)),
+    ))
       ? "ja"
       : null;
   explain.query.language = language;
@@ -1152,7 +1160,7 @@ export async function recall(
   const build = (x: Detail) => {
     const m = rows.get(x.id);
     if (!m) return [];
-    const { words, shared, cov, ask, lnE: chance, readings } = measure(m);
+    const { words, shared, cov, full, ask, lnE: chance, readings } = measure(m);
     const leg = (l: string) => x.legs.find((y) => y.leg === l);
     const rank = leg("dense")?.rank ?? Infinity,
       moderate = rank <= gap.moderate;
@@ -1257,7 +1265,7 @@ export async function recall(
           ? 0.6
           : 1;
     x.score *= x.decay * x.lifecycle_factor;
-    return [{ ...x, words, m, cov }];
+    return [{ ...x, words, m, cov, full }];
   };
   const items = ranked.flatMap(build);
   // A drilled chunk inherits its source's best fused score, scaled by how much of the query it holds.
@@ -1588,8 +1596,9 @@ export async function recall(
     explain.query.language = language = "ja";
     c = { ...c, rerank: inLanguage(c, language, d.reranker?.model).rerank };
   }
+  // A question of nothing but a time ("昨日何をした？") is answered by the dates, and the judge is told none.
   const trust =
-    language && d.judge
+    language && d.judge && !timeOnly
       ? c.languages?.[language]?.judge?.[calibrationKey(d.judge.model)]
       : undefined;
   if (
@@ -1783,11 +1792,22 @@ export async function recall(
             drilled.delete(x.id);
             x.rule = "R7";
           }
+        // It can only say that there is no answer when it read all that may be one: whatever the gate admitted, digests and
+        // cards included, and whatever stands above a passage it did read.
+        const least = Math.min(
+            ...lead.filter((x) => texts.has(x.id)).map((x) => x.score),
+          ),
+          all = candidates.every(
+            (x) =>
+              texts.has(x.id) ||
+              isProfileCardRow(x.m) ||
+              (!x.rule && (drilled.has(x.id) || tooLow(x) || x.score <= least)),
+          );
         // A tag names the memory and a memory with every word of the question speaks for itself, so those stay.
-        if (Math.max(...chances) < trust.refuse) {
+        if (all && Math.max(...chances) < trust.refuse) {
           for (const x of candidates)
-            if (x.rule !== "R1" && x.cov < 0.95) x.rule = null;
-          refused = !candidates.some((x) => x.rule);
+            if (x.rule !== "R1" && !x.full) x.rule = null;
+          refused = true;
         }
       }
       // A place goes to a passage of the same kind by the same writer only. So a note beside a document cannot take it
@@ -2005,7 +2025,7 @@ export async function recall(
           compiledPlan,
           list
             .filter((x) => !view(x.m).injection_warning)
-            .map((x) => (refused ? { ...x, floorDrop: true } : x)),
+            .map((x) => (refused && !x.rule ? { ...x, floorDrop: true } : x)),
           { asOf, includeSuperseded: req.include?.superseded },
         ),
         { weights: c.rrf.w, rrfK: 60, calibration: vnextCal },
@@ -2041,7 +2061,7 @@ export async function recall(
   mark("rerank");
   if (req.explain)
     explain.results = items.map(
-      ({ m: _memory, words: _words, cov: _cov, ...x }) => x,
+      ({ m: _memory, words: _words, cov: _cov, full: _full, ...x }) => x,
     );
   // Drilled chunks the gate did not admit never surface: they were pulled in only for the reranker.
   const pass = candidates

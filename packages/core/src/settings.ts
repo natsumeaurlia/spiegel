@@ -149,7 +149,7 @@ export const defaults: SpiegelConfig = {
     ja: {
       dense: 2,
       rerankWeight: { "bge-reranker-base": 0.55 },
-      judge: { "clef-flash": { admit: 0.8, refuse: 0.1 } },
+      judge: { "clef-flash": { admit: 0.8, refuse: 0.04 } },
     },
   },
   fts5vocab: true,
@@ -328,6 +328,17 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
       : undefined),
     ...d.config?.learning,
   };
+  // Without a language its values are off. A part of a language's values leaves the others at their defaults.
+  const chosen =
+    d.config?.languages ??
+    (stored.languages as SpiegelConfig["languages"]) ??
+    defaults.languages!;
+  const languages = Object.fromEntries(
+    Object.entries(chosen).map(([k, v]) => [
+      k,
+      { ...defaults.languages![k], ...v },
+    ]),
+  );
   const auto_approve_agent_writes =
     typeof stored.autoApproveAgentWrites === "boolean"
       ? stored.autoApproveAgentWrites
@@ -347,6 +358,7 @@ export function unpack(r: SettingsRow, d: SpiegelDeps) {
       runtime,
       retrieval,
       learning,
+      languages,
       brief: nested(defaults.brief, stored.brief, d.config?.brief),
       autoApproveAgentWrites: auto_approve_agent_writes,
     } as SpiegelConfig,

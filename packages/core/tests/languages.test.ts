@@ -28,11 +28,13 @@ async function boot(
     logit = () => -3,
     judge = "@cf/cloudflare/clef-flash",
     settings = {},
+    at,
   }: {
     config?: SpiegelDeps["config"];
     logit?: (text: string) => number;
     judge?: string;
     settings?: object;
+    at?: number;
   } = {},
 ) {
   const asked: string[][] = [],
@@ -69,7 +71,12 @@ async function boot(
     ...settings,
   });
   for (const [i, body] of bodies.entries())
-    await api.retain(owner, { scope: "space", body, source: { ref: "n" + i } });
+    await api.retain(owner, {
+      scope: "space",
+      body,
+      source: { ref: "n" + i },
+      ...(at ? { mentionedAt: at } : {}),
+    });
   const ask = (query: string, more = {}) =>
     api.recall(owner, { query, scope: ["space"], explain: true, ...more });
   return { db, ask, asked };
@@ -83,6 +90,10 @@ const notes = [
   "コーヒー豆は駅前の店で買っている。",
   "業者の連絡先は受付の掃除当番表にある。",
 ];
+const others = Array.from(
+  { length: 60 },
+  (_, i) => `棚${i}の点検は${i + 1}号室の係が行う。`,
+);
 
 test("a question is Japanese by its characters, and undecided when they could be Chinese", () => {
   for (const q of [
@@ -169,15 +180,16 @@ test("in Japanese the judge lets in what the gate left out", async () => {
 test("in Japanese a judge that finds no answer keeps the recall silent", async () => {
   const query = "倉庫の床の掃除を頼む業者の料金はいくら？",
     logit = () => 3;
-  const open = await boot(notes, () => 0.3, { logit }),
-    shut = await boot(notes, () => 0.05, { logit });
+  // Little is not nothing: at a tenth it left many questions with an answer silent.
+  const open = await boot(notes, () => 0.05, { logit }),
+    shut = await boot(notes, () => 0.03, { logit });
   expect((await open.ask(query)).memories.length).toBeGreaterThan(0);
   const r = await shut.ask(query, { fill: 3 });
   expect(r.memories).toEqual([]);
   expect(r.status).not.toBe("grounded");
   // What was found is still there for a caller that asks for it.
   expect(r.context!.length).toBeGreaterThan(0);
-  const off = await boot(notes, () => 0.05, {
+  const off = await boot(notes, () => 0.03, {
     logit,
     config: { languages: {} },
   });
@@ -308,4 +320,168 @@ test("a question in another language over Japanese memories changes only when th
     language: "ja",
     judged: [bodies[0]!],
   });
+});
+
+test("in Japanese the judge finds no answer only when it read all that may be one", async () => {
+  const query = "倉庫の床の掃除を頼む業者の料金はいくら？",
+    digest = "倉庫の床の掃除を頼む業者の料金は月三万円と決めた。",
+    refuse = () => 0.03;
+  // No model reads a digest or a card.
+  for (const origin of ["digest", "dream"]) {
+    const s = await boot([...notes, ...others, digest], refuse, {
+      logit: () => 3,
+    });
+    await s.db.run(
+      "INSERT INTO sp_digest_members(digest_id,memory_id,memory_version) SELECT d.id,m.id,m.version FROM sp_memories d,sp_memories m WHERE d.body=? AND m.body=?",
+      [digest, notes[1]!],
+    );
+    await s.db.run("UPDATE sp_memories SET origin=? WHERE body=?", [
+      origin,
+      digest,
+    ]);
+    const r = await s.ask(query);
+    expect(s.asked.flat().join()).not.toContain("三万円");
+    expect(r.memories.map((m) => m.body)).toContain(digest);
+  }
+  // Nor does the judge read more than the eight best.
+  const many = Array.from(
+      { length: 11 },
+      (_, i) => `倉庫の床の掃除は業者${i}に頼む。洗剤と手袋の料金は別に払う。`,
+    ),
+    s = await boot([...notes, ...many], refuse, { logit: () => 3 }),
+    r = await s.ask(query, { limit: 20 });
+  expect(s.asked[0]).toHaveLength(8);
+  expect(r.memories.length).toBeGreaterThan(8);
+  // Those the gate admitted are read first. One that stands above them may be left over.
+  const best = "料金の支払いは毎月の末日に行う。",
+    { rerank } = defaults,
+    above = async (logit: number) => {
+      const o = await boot(
+          [...notes, ...others, ...many.slice(0, 2), best],
+          refuse,
+          {
+            logit: (x) => (x.includes(best) ? logit : -5),
+            config: {
+              rerank: { ...rerank, final: { ...rerank.final!, top: 2 } },
+            },
+          },
+        ),
+        a = await o.ask("倉庫の床の掃除と洗剤と手袋の料金はいくら？");
+      expect(o.asked.flat().join().includes(best)).toBe(false);
+      expect(
+        a.explain!.results.find((x) => x.rerank_logit === logit)!.rule,
+      ).toBeNull();
+      return a.memories.length;
+    };
+  expect(await above(1.7)).toBeGreaterThan(0);
+  expect(await above(-9)).toBe(0);
+});
+
+test("a question of nothing but a time is answered by the dates and not by the judge", async () => {
+  const s = await boot(notes, () => 0.03, {
+    logit: () => 3,
+    at: Date.now() - 86400000,
+  });
+  for (const q of ["昨日何をした？", "昨日やったこと"]) {
+    const r = await s.ask(q);
+    expect(r.explain!.query.language).toBe("ja");
+    expect(r.memories.length).toBeGreaterThan(0);
+  }
+});
+
+test("another wording does not undo that a memory holds every word of the question", async () => {
+  const body = "倉庫の床は業者が掃除する。水曜の清掃車と洗剤の在庫も確認する。",
+    s = await boot([...notes, ...others, body], () => 0.03, {
+      logit: () => 3,
+    });
+  for (const more of [{}, { also: ["清掃車 洗剤 在庫 水曜 補充 発注"] }])
+    expect(
+      (await s.ask("倉庫 業者 掃除", more)).memories.map((m) => m.body),
+    ).toContain(body);
+});
+
+test("a Japanese word in a question does not make it Japanese", async () => {
+  for (const q of [
+    "What does the トヨタ supplier API return?",
+    "How do I get to 渋谷 office?",
+    "What did 田中 decide about the budget?",
+    "What does ありがとう mean?",
+    "why does the deploy fail ¯\\_(ツ)_/¯",
+    "Qual é o orçamento da 田中",
+    "김 부장이 大阪 출장에서 뭐라고 했어",
+    "请问「ありがとう」是什么意思",
+    "鲜の每日的价格是多少",
+  ])
+    expect(isJapanese(q)).toBe(false);
+  for (const q of [
+    "「What is the plan」という文書はどこ？",
+    "docker compose up の使い方",
+    "sign in できない",
+    "「这个」という中国語の意味は？",
+    "『ありがとう』",
+  ])
+    expect(isJapanese(q)).toBe(true);
+  // Without hiragana a name and a keyword look the same.
+  for (const q of ["Kubernetes ローリングアップデート", "渋谷 office"])
+    expect(isJapanese(q)).toBeNull();
+  const bodies = [
+      ...notes,
+      "業者には三万円を支払う。",
+      "業者は来月から変わる。",
+    ],
+    ask = async (config: SpiegelDeps["config"]) => {
+      const s = await boot(bodies, () => 0.03, { config, logit: () => 3 }),
+        r = await s.ask("What did the 業者 say about the budget?");
+      return [r.explain!.query.language, r.memories.map((m) => m.body)];
+    };
+  expect(await ask({})).toEqual(await ask({ languages: {} }));
+  expect((await ask({}))[1]!.length).toBeGreaterThan(0);
+});
+
+test("records that only share a Latin name have no vote on the language of a question", async () => {
+  const s = await boot(
+    [
+      "認証方法は鍵とパスワードの二つにする。",
+      "認証方法の変更は総務に知らせる。",
+      ...["limits", "errors", "pages", "keys", "hosts"].map(
+        (x) => `The API documents its ${x} in the handbook.`,
+      ),
+    ],
+    () => 0.5,
+    { logit: () => 2 },
+  );
+  for (const q of ["API 認証方法", "認証方法"])
+    expect((await s.ask(q)).explain!.query.language).toBe("ja");
+});
+
+test("what the judge lets in is the evidence, and not a passage the reranker liked better", async () => {
+  const s = await boot(notes, (x) => (x.includes("金庫") ? 0.93 : 0.12), {
+      logit: (x) => (x.includes("金庫") ? -9 : -3),
+    }),
+    r = await s.ask("予備のキーの保管場所と倉庫の入り方を教えて");
+  expect(r.memories.map((m) => m.body)).toEqual([notes[0]!]);
+  expect(r.lanes!.evidence.map((x) => x.id)).toEqual(
+    r.memories.map((m) => m.id),
+  );
+});
+
+test("a part of a language's values leaves the others at their defaults", async () => {
+  const query = "予備のキーの保管場所と倉庫の入り方を教えて",
+    answer = (x: string) => (x.includes("金庫") ? 0.93 : 0.3),
+    part = { languages: { ja: { passages: true } } };
+  const host = await boot(notes, answer, { logit: () => -9, config: part }),
+    stored = await boot(notes, answer, { logit: () => -9 });
+  await stored.db.run(
+    "UPDATE sp_settings SET config_json=json_set(config_json,'$.languages',json(?))",
+    [JSON.stringify(part.languages)],
+  );
+  for (const s of [host, stored])
+    expect((await s.ask(query)).memories.map((m) => m.evidence)).toEqual([
+      "judge",
+    ]);
+  const off = await boot(notes, answer, {
+    logit: () => -9,
+    config: { languages: { ja: { judge: {} } } },
+  });
+  expect((await off.ask(query)).memories).toEqual([]);
 });
