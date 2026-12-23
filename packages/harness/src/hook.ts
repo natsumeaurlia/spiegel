@@ -10,6 +10,7 @@ import {
   type HarnessState,
 } from "./protocol";
 import { initialState, step } from "./step";
+import { sessionBatch, sessionIdOf } from "./session";
 import * as claudeCode from "./adapters/claude-code";
 import * as codex from "./adapters/codex";
 import * as opencode from "./adapters/opencode";
@@ -98,6 +99,8 @@ async function run() {
       url: { type: "string" },
       token: { type: "string" },
       state: { type: "string" },
+      "session-scope": { type: "string" },
+      "search-only": { type: "boolean" },
       "deadline-ms": { type: "string" },
     },
   });
@@ -141,6 +144,34 @@ async function run() {
   const token = v.token ?? process.env.SPIEGEL_TOKEN;
   const state = await loadState(v.state);
   const cache: HarnessCache = {};
+
+  // Nothing of the conversation is stored unless a scope is named for it.
+  const sessionScope =
+    v["session-scope"] ?? process.env.SPIEGEL_SESSION_SCOPE ?? "";
+  const record = async (continues = false) => {
+    const batch =
+      sessionScope && baseUrl && token
+        ? sessionBatch(envelope, { continues })
+        : null;
+    if (!batch) return;
+    const saved = await fetchJson(
+      `${baseUrl!.replace(/\/+$/, "")}/api/sessions/${sessionIdOf(envelope)}/append`,
+      token!,
+      {
+        method: "POST",
+        body: {
+          scope: sessionScope,
+          ...batch,
+          session: { document: !v["search-only"] },
+        },
+      },
+      serverDeadlineMs,
+    );
+    // The agent goes on either way; the line shows in the client's hook log.
+    if (!saved) process.stderr.write("spiegel: session turn not stored\n");
+  };
+  // The request is sent beside its recall, so both fit the same deadline.
+  const early = envelope.kind === "prompt" ? record() : undefined;
 
   if (!budget.localOnly && baseUrl && token) {
     const cleanBase = baseUrl.replace(/\/+$/, "");
@@ -213,6 +244,7 @@ async function run() {
   process.stdout.write(
     JSON.stringify(adapter.fromDirective(out.directive)) + "\n",
   );
+  await (early ?? record(!!out.directive.continueTurn));
 }
 
 run().catch(() => {

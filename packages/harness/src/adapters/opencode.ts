@@ -3,6 +3,7 @@ import type {
   HarnessEnvelope,
   HarnessEventKind,
 } from "../protocol";
+import { textOf } from "../session";
 
 export interface OpenCodeHookInput {
   type: string;
@@ -13,7 +14,11 @@ export interface OpenCodeHookInput {
   shell?: string;
   diff?: string;
   idents?: string[];
-  body?: string;
+  body?: unknown;
+  tool?: string;
+  callID?: string;
+  args?: unknown;
+  reply?: string;
   executed?: string[];
   destructive?: boolean;
   pendingChecks?: string[];
@@ -46,7 +51,7 @@ export function toEnvelope(
     ...(raw.shell !== undefined ? { command: raw.shell } : {}),
     ...(raw.diff !== undefined ? { diff: raw.diff } : {}),
     ...(raw.idents !== undefined ? { identifiers: raw.idents } : {}),
-    ...(raw.body !== undefined ? { externalText: raw.body } : {}),
+    ...(raw.body !== undefined ? { externalText: textOf(raw.body) } : {}),
     ...(raw.executed !== undefined ? { ranCommands: raw.executed } : {}),
     ...(raw.destructive !== undefined
       ? { isIrreversible: raw.destructive }
@@ -55,6 +60,10 @@ export function toEnvelope(
       ? { missingChecks: raw.pendingChecks }
       : {}),
     ...(raw.correction !== undefined ? { correction: raw.correction } : {}),
+    ...(raw.tool !== undefined ? { toolName: raw.tool } : {}),
+    ...(raw.callID !== undefined ? { toolCallId: raw.callID } : {}),
+    ...(raw.args !== undefined ? { toolInput: raw.args } : {}),
+    ...(raw.reply !== undefined ? { reply: raw.reply } : {}),
     adapter: "opencode",
   };
 }

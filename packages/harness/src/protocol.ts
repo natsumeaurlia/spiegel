@@ -126,6 +126,12 @@ export interface HarnessEnvelope {
   ranCommands?: string[];
   identifiers?: string[];
   externalText?: string;
+  /** The tool whose output `externalText` is, with its call. */
+  toolName?: string;
+  toolCallId?: string;
+  toolInput?: unknown;
+  /** What the agent said last in the turn. */
+  reply?: string;
   isIrreversible?: boolean;
   missingChecks?: string[];
   correction?: CorrectionPayload;

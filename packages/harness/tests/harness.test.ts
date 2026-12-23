@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -15,6 +15,8 @@ import {
   neutralizeSpiegelTags,
   opencodeAdapter,
   replayGuardsOnCommits,
+  sessionBatch,
+  sessionIdOf,
   step,
   stripSpiegelTags,
   wrapContext,
@@ -410,4 +412,176 @@ test("Node hook.mjs --health exits 0 and degrades cleanly within deadline when w
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("every adapter gives the session its tool call and the output", () => {
+  const now = 1_700_000_000_000,
+    call = { command: "bun run deploy" },
+    output = { stdout: "line one\nE_KESTREL_42 refused", exitCode: 1 };
+  const envelopes = [
+    claudeCodeAdapter.toEnvelope(
+      {
+        hook_event_name: "PostToolUse",
+        session_id: "s1",
+        tool_name: "Bash",
+        tool_use_id: "call-1",
+        tool_input: call,
+        tool_response: output,
+      },
+      now,
+    ),
+    codexAdapter.toEnvelope(
+      {
+        event: "tool.after_read",
+        sessionId: "s1",
+        tool: "Bash",
+        callId: "call-1",
+        args: call,
+        output,
+      },
+      now,
+    ),
+    opencodeAdapter.toEnvelope(
+      {
+        type: "after_read",
+        session: "s1",
+        tool: "Bash",
+        callID: "call-1",
+        args: call,
+        body: output,
+      },
+      now,
+    ),
+    hermesAdapter.toEnvelope(
+      {
+        hook: "post_read",
+        sid: "s1",
+        toolName: "Bash",
+        toolCallId: "call-1",
+        toolArgs: call,
+        readText: output,
+      },
+      now,
+    ),
+  ];
+  const batches = envelopes.map((e) => sessionBatch(e)!);
+  for (const b of batches) expect(b).toEqual(batches[0]);
+  const [asked, result] = batches[0].messages;
+  expect(asked).toMatchObject({
+    role: "assistant",
+    toolCalls: [{ name: "Bash", arguments: JSON.stringify(call) }],
+  });
+  expect(result).toMatchObject({
+    role: "tool",
+    toolName: "Bash",
+    toolCallId: asked.toolCalls![0].id,
+    toolOutput: "stdout: line one\nE_KESTREL_42 refused\nexitCode: 1",
+  });
+  // An event delivered again later is the same message.
+  expect(
+    sessionBatch({ ...envelopes[0], nowMs: now + 9 })!.messages.map(
+      (m) => m.id,
+    ),
+  ).toEqual(batches[0].messages.map((m) => m.id));
+  // The parts that judge copied text take the output object too.
+  expect(step(initialState(), envelopes[0]).state.externalTexts[0]).toContain(
+    "E_KESTREL_42",
+  );
+
+  const failed = claudeCodeAdapter.toEnvelope(
+    {
+      hook_event_name: "PostToolUseFailure",
+      session_id: "s1",
+      tool_name: "Bash",
+      tool_use_id: "call-2",
+      tool_input: call,
+      error: "exit code 2",
+    },
+    now,
+  );
+  expect(sessionBatch(failed)!.messages[1].toolOutput).toBe(
+    "error: exit code 2",
+  );
+  const own = { ...envelopes[0], toolName: "mcp__spiegel__spiegel_recall" };
+  expect(sessionBatch(own)!.messages).toHaveLength(1);
+  const long = { ...envelopes[0], externalText: "row\n".repeat(60_000) };
+  const kept = sessionBatch(long)!.messages[1].toolOutput!;
+  expect(kept.length).toBeLessThan(200_000);
+  expect(kept.endsWith("row\n[...]")).toBe(true);
+});
+
+test("the hook stores turns only when a scope is named", async () => {
+  const sent: { path: string; body: any }[] = [];
+  using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(r) {
+      sent.push({ path: new URL(r.url).pathname, body: await r.json() });
+      return Response.json({ memories: [] });
+    },
+  });
+  const hook = (event: object, ...args: string[]) =>
+    new Promise<{ code: number | null; out: string }>((done) => {
+      const child = spawn("node", [
+        HOOK_MJS,
+        "--url",
+        server.url.origin,
+        "--token",
+        "t",
+        ...args,
+      ]);
+      let out = "";
+      child.stdout.on("data", (x) => (out += x));
+      child.on("close", (code) => done({ code, out }));
+      child.stdin.end(JSON.stringify({ session_id: "s1", ...event }));
+    });
+  const tool = {
+    hook_event_name: "PostToolUse",
+    tool_name: "Bash",
+    tool_use_id: "call-1",
+    tool_input: { command: "ls" },
+    tool_response: { stdout: "kestrel.log" },
+  };
+  await hook(tool);
+  expect(sent).toEqual([]);
+
+  const scope = ["--session-scope", "space"];
+  await hook(
+    { hook_event_name: "UserPromptSubmit", prompt_id: "p1", prompt: "list it" },
+    ...scope,
+  );
+  await hook(tool, ...scope);
+  const stop = {
+    hook_event_name: "Stop",
+    prompt_id: "p1",
+    last_assistant_message: "One log file.",
+  };
+  await hook({ ...stop, missing_checks: ["run tests"] }, ...scope);
+  const last = await hook(stop, ...scope, "--search-only");
+  expect(last.code).toBe(0);
+  expect(JSON.parse(last.out).decision).toBe("allow");
+  const appends = sent.filter((x) => x.path.endsWith("/append"));
+  const id = sessionIdOf({
+    kind: "prompt",
+    nowMs: 0,
+    sessionId: "s1",
+    adapter: "claude-code",
+  });
+  expect(new Set(appends.map((x) => x.path))).toEqual(
+    new Set([`/api/sessions/${id}/append`]),
+  );
+  expect(
+    appends.map((x) => [
+      x.body.scope,
+      x.body.messages.map((m: any) => m.role).join(),
+      x.body.turnEnd,
+      x.body.session.document,
+    ]),
+  ).toEqual([
+    ["space", "user", undefined, true],
+    ["space", "assistant,tool", undefined, true],
+    ["space", "assistant", false, true],
+    ["space", "assistant", true, false],
+  ]);
+  expect(appends[1].body.messages[1].toolOutput).toBe("stdout: kestrel.log");
 });

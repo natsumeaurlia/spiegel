@@ -3,6 +3,7 @@ import type {
   HarnessEnvelope,
   HarnessEventKind,
 } from "../protocol";
+import { textOf } from "../session";
 
 export interface HermesHookInput {
   hook: string;
@@ -13,7 +14,11 @@ export interface HermesHookInput {
   commandLine?: string;
   unifiedDiff?: string;
   refs?: string[];
-  readText?: string;
+  readText?: unknown;
+  toolName?: string;
+  toolCallId?: string;
+  toolArgs?: unknown;
+  finalMessage?: string;
   priorCommands?: string[];
   irreversibleAction?: boolean;
   openChecks?: string[];
@@ -46,7 +51,9 @@ export function toEnvelope(
     ...(raw.commandLine !== undefined ? { command: raw.commandLine } : {}),
     ...(raw.unifiedDiff !== undefined ? { diff: raw.unifiedDiff } : {}),
     ...(raw.refs !== undefined ? { identifiers: raw.refs } : {}),
-    ...(raw.readText !== undefined ? { externalText: raw.readText } : {}),
+    ...(raw.readText !== undefined
+      ? { externalText: textOf(raw.readText) }
+      : {}),
     ...(raw.priorCommands !== undefined
       ? { ranCommands: raw.priorCommands }
       : {}),
@@ -55,6 +62,10 @@ export function toEnvelope(
       : {}),
     ...(raw.openChecks !== undefined ? { missingChecks: raw.openChecks } : {}),
     ...(raw.correction !== undefined ? { correction: raw.correction } : {}),
+    ...(raw.toolName !== undefined ? { toolName: raw.toolName } : {}),
+    ...(raw.toolCallId !== undefined ? { toolCallId: raw.toolCallId } : {}),
+    ...(raw.toolArgs !== undefined ? { toolInput: raw.toolArgs } : {}),
+    ...(raw.finalMessage !== undefined ? { reply: raw.finalMessage } : {}),
     adapter: "hermes",
   };
 }

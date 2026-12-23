@@ -3,11 +3,14 @@ import type {
   HarnessEnvelope,
   HarnessEventKind,
 } from "../protocol";
+import { textOf } from "../session";
 
 export interface ClaudeCodeHookInput {
   hook_event_name: string;
   session_id: string;
   turn_id?: string;
+  /** Claude Code's name for the turn; Codex sends `turn_id`. */
+  prompt_id?: string;
   prompt?: string;
   tool_name?: string;
   tool_input?: {
@@ -16,7 +19,12 @@ export interface ClaudeCodeHookInput {
     diff?: string;
     identifiers?: string[];
   };
-  tool_response?: string;
+  tool_use_id?: string;
+  /** Text, or the tool's own output object. */
+  tool_response?: unknown;
+  /** Why the call failed, on PostToolUseFailure. */
+  error?: string;
+  last_assistant_message?: string;
   ran_commands?: string[];
   is_irreversible?: boolean;
   missing_checks?: string[];
@@ -29,6 +37,7 @@ const EVENT_MAP: Record<string, HarnessEventKind> = {
   SubagentStart: "subagent_start",
   UserPromptSubmit: "prompt",
   PostToolUse: "post_read",
+  PostToolUseFailure: "post_read",
   PreToolUse: "pre_command",
   PreEdit: "pre_edit",
   PreIrreversible: "pre_irreversible",
@@ -49,7 +58,9 @@ export function toEnvelope(
     kind: mapped,
     nowMs,
     sessionId: raw.session_id,
-    ...(raw.turn_id !== undefined ? { turnId: raw.turn_id } : {}),
+    ...((raw.turn_id ?? raw.prompt_id) !== undefined
+      ? { turnId: raw.turn_id ?? raw.prompt_id }
+      : {}),
     ...(raw.prompt !== undefined ? { prompt: raw.prompt } : {}),
     ...(raw.tool_input?.file_path !== undefined
       ? { filePath: raw.tool_input.file_path }
@@ -64,8 +75,10 @@ export function toEnvelope(
       ? { identifiers: raw.tool_input.identifiers }
       : {}),
     ...(raw.tool_response !== undefined
-      ? { externalText: raw.tool_response }
-      : {}),
+      ? { externalText: textOf(raw.tool_response) }
+      : raw.error !== undefined
+        ? { externalText: "error: " + textOf(raw.error) }
+        : {}),
     ...(raw.ran_commands !== undefined
       ? { ranCommands: raw.ran_commands }
       : {}),
@@ -76,6 +89,12 @@ export function toEnvelope(
       ? { missingChecks: raw.missing_checks }
       : {}),
     ...(raw.correction !== undefined ? { correction: raw.correction } : {}),
+    ...(raw.tool_name !== undefined ? { toolName: raw.tool_name } : {}),
+    ...(raw.tool_use_id !== undefined ? { toolCallId: raw.tool_use_id } : {}),
+    ...(raw.tool_input !== undefined ? { toolInput: raw.tool_input } : {}),
+    ...(raw.last_assistant_message !== undefined
+      ? { reply: raw.last_assistant_message }
+      : {}),
     adapter: "claude-code",
   };
 }

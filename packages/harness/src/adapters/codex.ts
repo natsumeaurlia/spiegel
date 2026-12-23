@@ -3,6 +3,7 @@ import type {
   HarnessEnvelope,
   HarnessEventKind,
 } from "../protocol";
+import { textOf } from "../session";
 
 export interface CodexHookInput {
   event: string;
@@ -13,7 +14,11 @@ export interface CodexHookInput {
   cmd?: string;
   patch?: string;
   symbols?: string[];
-  output?: string;
+  output?: unknown;
+  tool?: string;
+  callId?: string;
+  args?: unknown;
+  reply?: string;
   history?: string[];
   irreversible?: boolean;
   checks?: string[];
@@ -46,13 +51,17 @@ export function toEnvelope(
     ...(raw.cmd !== undefined ? { command: raw.cmd } : {}),
     ...(raw.patch !== undefined ? { diff: raw.patch } : {}),
     ...(raw.symbols !== undefined ? { identifiers: raw.symbols } : {}),
-    ...(raw.output !== undefined ? { externalText: raw.output } : {}),
+    ...(raw.output !== undefined ? { externalText: textOf(raw.output) } : {}),
     ...(raw.history !== undefined ? { ranCommands: raw.history } : {}),
     ...(raw.irreversible !== undefined
       ? { isIrreversible: raw.irreversible }
       : {}),
     ...(raw.checks !== undefined ? { missingChecks: raw.checks } : {}),
     ...(raw.correction !== undefined ? { correction: raw.correction } : {}),
+    ...(raw.tool !== undefined ? { toolName: raw.tool } : {}),
+    ...(raw.callId !== undefined ? { toolCallId: raw.callId } : {}),
+    ...(raw.args !== undefined ? { toolInput: raw.args } : {}),
+    ...(raw.reply !== undefined ? { reply: raw.reply } : {}),
     adapter: "codex",
   };
 }
