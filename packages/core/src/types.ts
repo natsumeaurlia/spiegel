@@ -1467,6 +1467,11 @@ export interface VectorConfig {
   lazyDense: boolean;
   /** `coarse` keeps one public and one internal Vectorize namespace; D1 still applies every visibility rule. */
   partitionMode: "scope" | "coarse";
+  /**
+   * Words of its document's opening that stand in for the title when a chunk without one is embedded. 0 leaves it without.
+   * Stored vectors keep the text they were made of until the memory is embedded again.
+   */
+  openingWords?: number;
 }
 
 export interface RecallExplain {

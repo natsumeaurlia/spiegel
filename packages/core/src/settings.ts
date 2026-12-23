@@ -157,6 +157,7 @@ export const defaults: SpiegelConfig = {
     purgeInactive: false,
     lazyDense: false,
     partitionMode: "scope",
+    openingWords: 0,
   },
   retrieval: {
     vnextDecide: true,

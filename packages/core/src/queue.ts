@@ -9,7 +9,7 @@ import type {
   PrivacyTerms,
 } from "./types";
 import { sql, stmt, raw, read, write, day, bounded, check } from "./driver";
-import { columns, type Row, safeTerms, scrub } from "./policy";
+import { columns, type Row, safeTerms, scrub, view } from "./policy";
 import { now, indexStatements } from "./store";
 import {
   settingsStatement,
@@ -21,6 +21,7 @@ import {
   type SettingsRow,
 } from "./settings";
 import { extractLabels } from "./text";
+import { safeSpan } from "./recall/ranking";
 import { settleAccepting, nightly } from "./dreaming";
 import {
   extractAtomicFactsBatch,
@@ -68,6 +69,37 @@ async function remove(d: SpiegelDeps, r: Removal) {
 const covered = sql`EXISTS(SELECT 1 FROM sp_memory_state x WHERE x.memory_id=p.id AND x.extracted_version=p.version) AND NOT EXISTS(SELECT 1 FROM sp_media_assets a WHERE a.memory_id=p.id) AND EXISTS(SELECT 1 FROM sp_edges e CROSS JOIN sp_memories f ON f.id=e.src_id WHERE e.dst_id=p.id AND e.dst_version=p.version AND e.relation='derived_from' AND f.status='approved' AND f.vector_id IS NOT NULL)`;
 const validAiParents = (memoryId: number, time: number) =>
   sql`(EXISTS(SELECT 1 FROM sp_digest_members dm WHERE dm.digest_id=${memoryId}) AND NOT EXISTS(SELECT 1 FROM sp_digest_members dm LEFT JOIN sp_memories pm ON pm.id=dm.memory_id WHERE dm.digest_id=${memoryId} AND ((pm.id IS NULL OR pm.status<>'approved' OR pm.privacy_state NOT IN ('clean','redacted') OR pm.lifecycle<>'current') OR (pm.version<>dm.memory_version OR pm.expires_at<=${time} OR pm.valid_until<=${time} OR EXISTS(SELECT 1 FROM sp_principals sp WHERE sp.ref IN (pm.owner_ref,iif(pm.authority='observed',pm.proposed_by,NULL)) AND sp.state='suspended')))))`;
+/** Whether the vector of a chunk could say more with the opening of its document for a title. */
+const lacksTitle = (m: Row, s: Settings) =>
+  !!s.config.vector?.openingWords &&
+  !m.title?.trim() &&
+  !!m.source_ref &&
+  !m.source_ref.startsWith("session:") &&
+  (m.source_seq ?? 0) > 0;
+/**
+ * How the document of an untitled chunk begins, as its own writer put it. Only an opening that may leave the store by
+ * itself, and that every reader of the chunk's scope can see as well, is used.
+ */
+async function openingOf(d: SpiegelDeps, m: Row, s: Settings) {
+  const [first] = await read<Row>(
+    d.db,
+    stmt(
+      "vector.opening",
+      sql`SELECT ${columns} FROM sp_memories m WHERE m.scope_key=${m.scope_key} AND m.source_ref=${m.source_ref} AND m.source_seq=0 AND m.status='approved' AND NOT EXISTS(SELECT 1 FROM sp_memory_sources a WHERE a.memory_id=m.id AND a.visibility_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sp_memory_sources b WHERE b.memory_id=${m.id} AND b.visibility_key=a.visibility_key)) AND m.is_internal<=${m.is_internal} AND m.proposed_by IS ${m.proposed_by} AND m.authority=${m.authority} AND m.origin NOT IN ('ai','digest','dream') AND (m.expires_at IS NULL OR m.expires_at>${now(d)}) ORDER BY m.id LIMIT 1`,
+    ),
+  );
+  if (!first || view(first).injection_warning) return "";
+  const most = s.config.vector!.openingWords!,
+    text = (await d.privacy.outbound(first, s))?.body ?? "",
+    [word = "", ...more] = text.trim().split(/\s+/).slice(0, most);
+  // Japanese and Chinese have no spaces, so the characters are limited too.
+  let title = word.slice(...safeSpan(word, 0, 8 * most));
+  for (const x of more) {
+    if (title.length + 1 + x.length > 8 * most) break;
+    title += " " + x;
+  }
+  return title;
+}
 export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
   const target = await d.privacy.outbound(m, s);
   const startTime = now(d);
@@ -255,6 +287,8 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
         h && h.state !== "held" && h.text.trim()
           ? h.text.trim() + "\n" + target.body
           : target.body;
+      const title =
+        target.title || (lacksTitle(m, s) ? await openingOf(d, m, s) : "");
       await send(
         "vector",
         "vector_id",
@@ -262,7 +296,7 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
         async () => {
           const [values] = await timed(
             d.embedder!.embed([embedText], "document", {
-              titles: [target.title],
+              titles: [title],
             }),
             8000,
           );
@@ -280,7 +314,7 @@ export async function syncCopies(d: SpiegelDeps, m: Row, s: Settings) {
           );
           sent = values;
         },
-        body.length,
+        body.length + title.length - target.title.length,
       );
     }
     if (sent && s.config.knn?.enabled !== false)
@@ -512,13 +546,15 @@ export function jobs(d: SpiegelDeps): JobsApi {
             const amOn = !!(qd.agentMemory && s.agent_memory_enabled);
             const blobHappy = blobOn ? 2 : 0;
             const dropCost = dropOn ? 1 : 0;
+            const titleCost = vecOn && lacksTitle(m, s) ? 1 : 0;
             const vecHappy = vecOn
               ? 4 +
+                titleCost +
                 (s.config.knn?.enabled !== false ? 1 : 0) +
                 (m.origin === "ai" && v?.skipExtractedParent ? 1 : 0)
               : 0;
             const blobAbort = blobOn ? 3 : 0;
-            const vecAbort = blobHappy + dropCost + (vecOn ? 5 : 0);
+            const vecAbort = blobHappy + dropCost + (vecOn ? 5 + titleCost : 0);
             const fullPath = blobHappy + dropCost + vecHappy + (amOn ? 4 : 0);
             return prefix + Math.max(blobAbort, vecAbort, fullPath);
           };
