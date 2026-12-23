@@ -406,7 +406,9 @@ export interface RecallRequest {
   fill?: boolean | number;
   /**
    * `true` attaches adjacent chunks from the same source as `frame: { before, after }` on top hits. `"exchange"` returns one
-   * hit per exchange of a conversation, with the request it served, the reply that closed it and the next request.
+   * hit per exchange of a conversation, with the request it served, the reply that closed it and the next request. With
+   * `maxTokens`, either one also opens the document that leads the search: its hits grow into passages, whole where the
+   * document fits.
    */
   frame?: boolean | "exchange";
   /**
@@ -680,6 +682,13 @@ export interface RetrievalConfig {
   highlights: boolean;
   /** Enable deterministic Gear-2 bridge-term + freshness/refutation reflect. */
   gear2Reflect: boolean;
+  /**
+   * With `frame` and `maxTokens`, the document that leads the search is returned as up to this many passages that use the
+   * budget. 0 leaves its hits as single chunks.
+   */
+  passages?: number;
+  /** Most tokens a reply grows to that way, however large `maxTokens` is. */
+  passageTokens?: number;
   /** Optional default retrieval deadline in milliseconds. */
   deadlineMs?: number;
 }
@@ -905,6 +914,20 @@ export interface RecalledMemory extends MemoryView {
     before?: string;
     after?: string;
     ids: { before?: number; after?: number };
+    /**
+     * Set when the texts hold more than one neighbour, as `maxTokens` gives a long document. Every memory that is joined
+     * in, in the order of the document: `start` and `end` are UTF-16 offsets into the text of its `side`, and `ids` names
+     * the two next to the hit. A hit of its own that ended up inside keeps its `score` and `evidence` here.
+     */
+    chunks?: {
+      id: number;
+      source_seq: number;
+      side: "before" | "after";
+      start: number;
+      end: number;
+      score?: number;
+      evidence?: RecalledMemory["evidence"];
+    }[];
   };
   /** The request this hit served, the reply that closed it and the next request, each cut to a few hundred characters. */
   exchange?: {

@@ -202,6 +202,7 @@ function speakerLines(text: string) {
     names.reduce((a, [, k]) => a + k, 0) >= Math.max(all * 0.8, lines * 0.4);
   const quoted = names.map(([n]) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   return {
+    chat,
     split: new RegExp(
       `(?=^(?:${chat ? quoted.join("|") : LABEL})\\s*[:：])`,
       chat ? "gmu" : "gimu",
@@ -224,6 +225,9 @@ export function transcriptTurns(text: string): ExchangeTurn[] | null {
     ? turns
     : null;
 }
+/** Whether a text is a conversation between people or with a model, whatever its source says. */
+export const isTalk = (text: string) =>
+  speakerLines(text).chat || transcriptTurns(text) !== null;
 /** The person's own words at the head of a chunk that opens an exchange. */
 export const requestIn = (body: string) =>
   body.split(new RegExp(`\\n(?=(?:${LABEL})\\s*[:：]|\\[tool: )`, "iu"))[0];

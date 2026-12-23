@@ -265,6 +265,7 @@ try {
       "stats.store": "SEARCH m USING",
       "stats.backfill": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.frame": "SEARCH s USING INTEGER PRIMARY KEY",
+      "recall.passages": "SEARCH m USING INDEX idx_sp_memories_",
       "recall.exchange": "SEARCH x USING COVERING INDEX idx_sp_memory_exchange",
       "recall.drilldown": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.opening": "SEARCH m USING INDEX idx_sp_memories_",

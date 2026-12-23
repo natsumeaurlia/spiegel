@@ -180,6 +180,8 @@ export const defaults: SpiegelConfig = {
     nearBest: false,
     highlights: false,
     gear2Reflect: true,
+    passages: 5,
+    passageTokens: 4096,
   },
   learning: {
     slowPathEnabled: false,

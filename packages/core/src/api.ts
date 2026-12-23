@@ -1,4 +1,5 @@
 import type {
+  RecalledMemory,
   SpiegelDeps,
   Principal,
   Authority,
@@ -1498,6 +1499,23 @@ function kept<T extends { ids: Partial<Record<string, number>> }>(
     );
   return Object.keys(ids).length ? { ...out, ids } : undefined;
 }
+/** A text joined from several memories goes as a whole when one of them may not be shown. */
+function keptFrame(
+  frame: NonNullable<RecalledMemory["frame"]>,
+  keep: (id: number) => boolean,
+) {
+  if (!frame.chunks) return kept(frame, keep);
+  const lost = new Set(
+      frame.chunks.filter((x) => !keep(x.id)).map((x) => x.side),
+    ),
+    out = kept(
+      frame,
+      (id) => id > 0 && !lost.has(id === frame.ids.before ? "before" : "after"),
+    );
+  return (
+    out && { ...out, chunks: frame.chunks.filter((x) => !lost.has(x.side)) }
+  );
+}
 function narrowed(p: Principal, audience?: string[]): Principal {
   if (audience === undefined) return p;
   check(
@@ -1610,6 +1628,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
               // What is shown beside a hit answers to the same gate as the hit.
               ...rows.flatMap((m) => [
                 ...Object.values(m.frame?.ids ?? {}),
+                ...(m.frame?.chunks ?? []).map((x) => x.id),
                 ...Object.values(m.exchange?.ids ?? {}),
                 ...m.supporting.map((x) => x.id),
               ]),
@@ -1666,7 +1685,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
               );
             for (const m of rows) {
               m.supporting = m.supporting.filter((x) => keep(x.id));
-              if (m.frame) m.frame = kept(m.frame, keep);
+              if (m.frame) m.frame = keptFrame(m.frame, keep);
               if (m.exchange) m.exchange = kept(m.exchange, keep);
               if (!m.frame) delete m.frame;
               if (!m.exchange) delete m.exchange;

@@ -830,3 +830,39 @@ The judge orders what it reads well. Most is lost inside the right document befo
 The constants of the coverage score come from its authors, who chose them on questions of LegalBench-RAG mini, among them questions this repository keeps out of development. A gain on that benchmark would not be independent evidence for it.
 
 To measure: each switch alone and all together on the development questions, with every answer of the judge a real one; the conversation sets and PrecisionMemBench; the neurons of a recall; and the time of a rerank call with 80 passages (limit 800 ms) and of six judge requests at once. The harness of round 6 embedded the body of a chunk alone, while the engine also puts its context header in front, so `vector.openingWords` needs a harness that embeds what the queue does.
+
+#### The budget filled from the leading document
+
+A recall with `frame` and `maxTokens` used to return passages of about 300 tokens with their neighbours and left part of the budget unused. Now the document that leads the search comes as up to five longer passages, or whole when it fits (`retrieval.passages`). Measured on the 280 development questions of LegalBench-RAG with `limit: 5`, `maxTokens: 4096` and the published scorer, which keeps the first five hits within 4,096 tokens of its own count. The range is the paired 95% interval.
+
+| Setting                                                                                    | Off (tokens)  | On (tokens)   | Difference              | Better, worse |
+| ------------------------------------------------------------------------------------------ | ------------- | ------------- | ----------------------- | ------------- |
+| Values of round 6, every answer of the judge a real one                                    | 0.569 (1,890) | 0.635 (3,029) | +0.066 (0.041 to 0.095) | 36, 2         |
+| The same, `maxTokens` and `passageTokens` 4,600; 15 questions lose a passage to the scorer | 0.569 (1,890) | 0.645 (3,301) | +0.076 (0.048 to 0.106) | not counted   |
+| Values of today, without the judge                                                         | 0.414 (1,906) | 0.529 (2,993) | +0.115 (0.082 to 0.151) | 48, 4         |
+
+- The rows with and without the judge must not be compared. Values of today with the judge are not measured, because its answers for the new second reading do not exist yet.
+- Round 6 scored 0.584 with a request that sent no `maxTokens`. Against that the first row gains 0.051 (0.027 to 0.077).
+- The document must be the one that leads the search, which is the right one for 86.4% of the questions. The document of the first hit is right for 76.8%, and filling the reply from it gains nothing (0.569 against 0.584).
+- Giving all five places to that document scored 0.661 in a replay outside the engine. The engine keeps the other documents at their places, so that a wrong leader does not take the whole reply.
+- Replies to 232 English and 232 Japanese questions of LoCoMo and 72 of funes, three requests each, are identical to those before the change.
+- One more query for a document: 9,269 rows read against 9,007 with 78,789 chunks on local D1. The step takes 0.7 ms of CPU at the median and 2.1 ms at most in Bun on a server, the time of the database left out. It was not measured on a Worker.
+
+#### Rejected: the document found by its name
+
+Tried as a replay on the same questions: one search row for each document, its opening weighted five times, asked with the words of the question and added to the sums of the search. "Right" is the share of questions whose document is chosen; the recall comes on top of the filled reply of the replay (0.661).
+
+| Words asked with                                 | Right | Recall@5 difference      | Better, worse |
+| ------------------------------------------------ | ----: | ------------------------ | ------------- |
+| Today's leader                                   | 0.864 |                          |               |
+| Title search alone, whole question               | 0.850 | not counted              |               |
+| Joined, whole question, weight 0.5               | 0.886 | +0.018 (-0.004 to 0.039) | 7, 2          |
+| Joined, whole question, weight 2                 | 0.879 | +0.011 (-0.014 to 0.036) | 8, 5          |
+| Joined, words with capitals and numbers only     | 0.889 | +0.021 (0.004 to 0.043)  | 7, 1          |
+| The same, question in lower case                 |       | 0.000                    | 0, 0          |
+| Joined, only the text before ";" of the question | 0.900 | +0.032 (0.014 to 0.054)  | 9, 0          |
+
+- The clear gain needs the ";" that the benchmark puts after the name of the document. Nobody writes questions that way.
+- The whole question works in any language, but its interval holds zero, and the weight chosen on one half of the questions lost on the other (4 better, 5 worse).
+- Capitals help here because 80% of those words stand before the ";". The rule does nothing for a question in lower case or in Japanese, and it was the best of about forty variants tried on the same questions.
+- So there is no title table and no migration for it.

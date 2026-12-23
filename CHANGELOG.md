@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### A long document fills the reply
+
+- With `frame` and `maxTokens`, recall returns the document that leads the search as up to five longer passages that use the budget, or whole when it fits. `frame.chunks` names every memory that was joined in. The order, the scores and whether there is an answer do not change, conversations stay as they are, and no model is called. `retrieval.passages: 0` turns it off.
+
 ### Spiegel speaks up during a session
 
 - An append with `session: { thoughts: true }` lets Spiegel look in the background for a memory that matters to the work and return it, quoted, with a later append. Off by default. REST has `/api/sessions/:id/thoughts`, MCP `spiegel_session_thoughts`, and the hook `--thoughts`. Migration `0018_thoughts.sql`. How well real models choose has not been measured.
