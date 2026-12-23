@@ -214,7 +214,12 @@ export interface SessionsApi {
     sessionId: string,
     opts?: SessionGetRequest,
   ): Promise<SessionGetResult | null>;
-  search(p: Principal, req: SessionSearchRequest): Promise<SessionSearchResult>;
+  /** With `matches`, only so many of the best matches in the index are looked at, whoever they belong to. */
+  search(
+    p: Principal,
+    req: SessionSearchRequest,
+    opts?: { matches?: number },
+  ): Promise<SessionSearchResult>;
   flush(
     p: Principal,
     sessionId: string,
@@ -2327,7 +2332,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         nextAfterSeq: rows.length > limit ? rows[limit - 1].seq : null,
       };
     },
-    async search(p, req) {
+    async search(p, req, opts = {}) {
       check(
         !!req &&
           typeof req.query === "string" &&
@@ -2353,15 +2358,22 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       const expr = q.state === "held" ? "" : matchExpr(q.text);
       if (!expr) return empty;
       const time = now(d);
+      const readable = ids(keys(p).filter((k) => !scope || scope.includes(k)));
+      // The index holds every scope. What the turn itself can settle is asked first, so that a turn of others costs one
+      // row more and not its session and writers too.
       const where = [
+        sql`t.scope_key IN ${readable}`,
+        ...(req.excludeSessionId
+          ? [
+              sql`t.session_pk NOT IN (SELECT x.id FROM sp_sessions x WHERE x.scope_key IN ${readable} AND x.session_id=${req.excludeSessionId})`,
+            ]
+          : []),
         access(d, p, scope),
         shown,
         turnNotSuspended,
         sql`(t.expires_at IS NULL OR t.expires_at>${time})`,
       ];
       if (req.sessionId) where.push(sql`s.session_id=${req.sessionId}`);
-      if (req.excludeSessionId)
-        where.push(sql`s.session_id<>${req.excludeSessionId}`);
       if (req.role) where.push(sql`t.role=${req.role}`);
       if (after !== null) where.push(sql`t.created_at>=${after}`);
       if (before !== null) where.push(sql`t.created_at<${before}`);
@@ -2371,8 +2383,9 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         db,
         stmt(
           "session.search",
-          // `ORDER BY f.rank` reads turns best first and stops at the limit. Ordering by `bm25()` reads every match.
-          sql`SELECT t.session_pk,t.seq,t.role,t.content,t.tool_calls_json,t.tool_name,t.tool_output,t.created_at,s.session_id,s.scope_key,-f.rank score FROM sp_session_turns_fts f CROSS JOIN sp_session_turns t ON t.id=f.rowid CROSS JOIN sp_sessions s ON s.id=t.session_pk WHERE sp_session_turns_fts MATCH ${expr} AND ${and(...where)} ORDER BY f.rank LIMIT ${limit}`,
+          // `ORDER BY f.rank` reads turns best first and stops at the limit, once enough of them are the caller's to
+          // read. Ordering by `bm25()` reads every match.
+          sql`SELECT t.session_pk,t.seq,t.role,t.content,t.tool_calls_json,t.tool_name,t.tool_output,t.created_at,s.session_id,s.scope_key,-f.rank score FROM ${opts.matches ? sql`(SELECT x.rowid,x.rank FROM sp_session_turns_fts x WHERE sp_session_turns_fts MATCH ${expr} ORDER BY x.rank LIMIT ${opts.matches})` : raw("sp_session_turns_fts")} f CROSS JOIN sp_session_turns t ON t.id=f.rowid CROSS JOIN sp_sessions s ON s.id=t.session_pk WHERE ${opts.matches ? raw("1") : sql`sp_session_turns_fts MATCH ${expr}`} AND ${and(...where)} ORDER BY f.rank LIMIT ${limit}`,
           "visible",
         ),
       );
