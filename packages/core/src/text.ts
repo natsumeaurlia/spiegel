@@ -47,15 +47,31 @@ const japaneseHan =
   /[込働峠畑枠匂栃榊円気図対続駅広沢県発変団圧営塩桜価絵検験権効剤済歳実処総蔵帯択単鉄徳読悩脳売拝払仏戻訳薬両労録涙壊拡覚楽観帰亀拠挙勲経継渓顕砕雑桟従渋獣縦粛焼奨剰畳譲醸髄斉摂専戦銭繊痩聴庁逓転闘弐廃抜穂黙様謡覧竜猟塁霊齢歴]/;
 /** Common characters of Chinese questions that Japanese does not write. */
 const chineseHan =
-  /[哪这为时发们么对项过该种你动现說进经开间尔关每确达查亚还卡说场应內员长认类样许两罗处实份约车结让联马步问统务带纪產运选获响兰您电组变计另战妳吗嗎怎麼們谁啥]/;
-/** Whether a question is Japanese; `null` when its characters could as well be Chinese. */
+  /[哪这为时发们么对项过该种你动现說进经开间尔关每确达查亚还卡说场应內员长认类样许两罗处实份约车结让联马步问统务带纪產运选获响兰您电组变计另战妳吗嗎怎麼們谁啥]/g;
+/**
+ * Whether a question is Japanese; `null` when its characters do not tell. The sentence decides and not a word in it: a
+ * question in another language may name 渋谷 or quote ありがとう.
+ */
 export function isJapanese(query: string) {
-  const q = query.normalize("NFKC");
-  // Not the range of the block: Chinese and English borrow its middle dot (・) for foreign names.
-  if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(q)) return true;
-  if (chineseHan.test(q)) return false;
-  if (japaneseHan.test(q)) return true;
-  return /\p{Script=Han}/u.test(q) ? null : false;
+  const q = query.normalize("NFKC"),
+    // Scripts and not blocks: Chinese and English borrow the middle dot (・) for foreign names.
+    cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u,
+    bare = q.replace(/「[^」]*」|『[^』]*』|“[^”]*”|"[^"]*"/g, " "),
+    frame = /\p{L}/u.test(bare) ? bare : q,
+    count = (re: RegExp) => frame.match(re)?.length ?? 0,
+    latin = frame.toLowerCase().match(/\p{Script=Latin}+/gu) ?? [];
+  if (!cjk.test(q)) return false;
+  // Runs of hiragana carry the grammar of Japanese. Against them stand the function words of English and Portuguese,
+  // words with an accent, Korean words, and characters only Chinese writes, which weigh more than a の between them.
+  const own = count(/\p{Script=Hiragana}+/gu),
+    other =
+      latin.filter((w) => en.has(w) || pt.has(w) || /[^a-z]/.test(w)).length +
+      count(/\p{Script=Hangul}+/gu) +
+      2 * count(chineseHan);
+  if (other > own) return false;
+  if (own) return true;
+  if (latin.length) return null;
+  return /\p{Script=Katakana}/u.test(q) || japaneseHan.test(q) ? true : null;
 }
 /** Whether most of these index terms, one string for each memory, come from Japanese text. */
 export const mostlyJapanese = (terms: string[]) =>

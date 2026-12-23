@@ -398,3 +398,41 @@ test("another wording does not undo that a memory holds every word of the questi
       (await s.ask("倉庫 業者 掃除", more)).memories.map((m) => m.body),
     ).toContain(body);
 });
+
+test("a Japanese word in a question does not make it Japanese", async () => {
+  for (const q of [
+    "What does the トヨタ supplier API return?",
+    "How do I get to 渋谷 office?",
+    "What did 田中 decide about the budget?",
+    "What does ありがとう mean?",
+    "why does the deploy fail ¯\\_(ツ)_/¯",
+    "Qual é o orçamento da 田中",
+    "김 부장이 大阪 출장에서 뭐라고 했어",
+    "请问「ありがとう」是什么意思",
+    "鲜の每日的价格是多少",
+  ])
+    expect(isJapanese(q)).toBe(false);
+  for (const q of [
+    "「What is the plan」という文書はどこ？",
+    "docker compose up の使い方",
+    "sign in できない",
+    "「这个」という中国語の意味は？",
+    "『ありがとう』",
+  ])
+    expect(isJapanese(q)).toBe(true);
+  // Without hiragana a name and a keyword look the same.
+  for (const q of ["Kubernetes ローリングアップデート", "渋谷 office"])
+    expect(isJapanese(q)).toBeNull();
+  const bodies = [
+      ...notes,
+      "業者には三万円を支払う。",
+      "業者は来月から変わる。",
+    ],
+    ask = async (config: SpiegelDeps["config"]) => {
+      const s = await boot(bodies, () => 0.03, { config, logit: () => 3 }),
+        r = await s.ask("What did the 業者 say about the budget?");
+      return [r.explain!.query.language, r.memories.map((m) => m.body)];
+    };
+  expect(await ask({})).toEqual(await ask({ languages: {} }));
+  expect((await ask({}))[1]!.length).toBeGreaterThan(0);
+});
