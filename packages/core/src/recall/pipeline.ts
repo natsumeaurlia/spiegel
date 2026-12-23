@@ -84,6 +84,12 @@ import {
   standingStatements,
   type StandingFound,
 } from "./standing";
+import {
+  historyBudget,
+  historyItems,
+  historyStatements,
+  type Said,
+} from "./history";
 const PROFILE_DF_CAP = 2000;
 const PROFILE_ROW_LIMIT = 60000;
 const ARMS = ["ident", "dense", "imprint", "graph", "tag", "body_strict"];
@@ -396,6 +402,20 @@ export async function recall(
         (a, b) => req.scope!.indexOf(a) - req.scope!.indexOf(b),
       )
     : scopeKeys;
+  const until = asOf === null ? time : Math.min(asOf, time);
+  // What the user asked for once and for all comes with every recall, whatever the question.
+  const standing =
+    req.standing === false ||
+    d.config?.standing?.enabled === false ||
+    !scopeKeys.length
+      ? []
+      : standingStatements(d, p, scopeKeys, time, until);
+  const history =
+    req.history === false ||
+    d.config?.values?.enabled === false ||
+    !scopeKeys.length
+      ? []
+      : historyStatements(d, p, scopeKeys, time, until, asked);
   const base = [
     settingsStatement(),
     stmt(
@@ -412,20 +432,11 @@ export async function recall(
       sql`SELECT k.value k FROM json_each(${JSON.stringify(d.embedder && d.vectors && outside ? order : [])}) k WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE m.scope_key=k.value AND m.vector_id IS NOT NULL AND m.status='approved') LIMIT 100`,
     ),
     ...plan.statements,
-    // What the user asked for once and for all comes with every recall, whatever the question.
-    ...(req.standing === false ||
-    d.config?.standing?.enabled === false ||
-    !scopeKeys.length
-      ? []
-      : standingStatements(
-          d,
-          p,
-          scopeKeys,
-          time,
-          asOf === null ? time : Math.min(asOf, time),
-        )),
+    ...standing,
+    ...history,
   ];
-  const standingAt = 4 + plan.statements.length;
+  const standingAt = 4 + plan.statements.length,
+    historyAt = standingAt + standing.length;
   // "絵はどこ" leaves one short noun, which the index holds only at the start of longer terms. It is written "絵*".
   const openers = unique(
     wordings.flatMap((x) =>
@@ -474,7 +485,7 @@ export async function recall(
   const vectored = new Set((batch[3].rows as { k: string }[]).map((x) => x.k));
   const tags = plan.resolve(batch.slice(4, standingAt).map((x) => x.rows));
   explain.tags = tags.info;
-  if (base.length > standingAt && c.standing?.enabled !== false) {
+  if (standing.length && c.standing?.enabled !== false) {
     const { items, tokens, omitted } = standingItems(
       p,
       batch[standingAt].rows as StandingFound[],
@@ -486,6 +497,19 @@ export async function recall(
       out.standing = items;
       if (omitted) out.standing_omitted = omitted;
       spent = tokens;
+    }
+  }
+  if (history.length && c.values?.enabled) {
+    const { items, tokens, omitted } = historyItems(
+      p,
+      batch[historyAt].rows as Said[],
+      asked,
+      historyBudget(c.values, cap),
+    );
+    if (items.length) {
+      out.history = items;
+      if (omitted) out.history_omitted = omitted;
+      spent += tokens;
     }
   }
   const fallback = async () => {

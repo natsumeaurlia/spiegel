@@ -360,5 +360,8 @@ export const standingSchema = [
   "CREATE TABLE IF NOT EXISTS sp_standing (\n  memory_id INTEGER NOT NULL REFERENCES sp_memories(id) ON DELETE CASCADE,\n  n INTEGER NOT NULL,\n  version INTEGER NOT NULL,\n  scope_key TEXT NOT NULL,\n  said_at INTEGER NOT NULL,\n  kind TEXT NOT NULL CHECK (kind IN ('instruction', 'preference')),\n  op TEXT NOT NULL CHECK (op IN ('set', 'withdraw')),\n  at INTEGER NOT NULL,\n  len INTEGER NOT NULL,\n  found_by TEXT NOT NULL CHECK (found_by IN ('rules', 'model')),\n  PRIMARY KEY (memory_id, n)\n) WITHOUT ROWID;",
   "CREATE INDEX IF NOT EXISTS idx_sp_standing ON sp_standing(scope_key, kind, said_at);",
   "CREATE TRIGGER IF NOT EXISTS sp_standing_scope AFTER UPDATE OF scope_key ON sp_memories\nWHEN OLD.scope_key <> NEW.scope_key\nBEGIN\n  UPDATE sp_standing SET scope_key = NEW.scope_key WHERE memory_id = NEW.id;\nEND;",
+  "CREATE TABLE IF NOT EXISTS sp_ledger (\n  scope_key TEXT NOT NULL,\n  kind TEXT NOT NULL CHECK (kind IN ('value', 'topic')),\n  term TEXT NOT NULL,\n  said_at INTEGER NOT NULL,\n  memory_id INTEGER NOT NULL REFERENCES sp_memories(id) ON DELETE CASCADE,\n  version INTEGER NOT NULL,\n  at INTEGER NOT NULL,\n  len INTEGER NOT NULL,\n  PRIMARY KEY (scope_key, kind, term, said_at, memory_id, at)\n) WITHOUT ROWID;",
+  "CREATE INDEX IF NOT EXISTS idx_sp_ledger_memory ON sp_ledger(memory_id);",
+  "CREATE TRIGGER IF NOT EXISTS sp_ledger_scope AFTER UPDATE OF scope_key ON sp_memories\nWHEN OLD.scope_key <> NEW.scope_key\nBEGIN\n  UPDATE sp_ledger SET scope_key = NEW.scope_key WHERE memory_id = NEW.id;\nEND;",
   "INSERT OR IGNORE INTO sp_migrations (name) VALUES ('0019_standing');",
 ];

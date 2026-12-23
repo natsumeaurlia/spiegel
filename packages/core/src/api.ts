@@ -595,6 +595,7 @@ export async function brief(
             referenceTime: r.referenceTime,
             timeZone: r.timeZone,
             standing: false,
+            history: false,
           },
         )
       ).memories,
@@ -1609,6 +1610,9 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
                 ...m.supporting.map((x) => x.id),
               ]),
               ...(res.standing ?? []).map((x) => x.id),
+              ...(res.history ?? []).flatMap((x) =>
+                x.statements.map((s) => s.id),
+              ),
             ]);
           const mapped = d.cell.mappedMemoryIds
             ? await d.cell.mappedMemoryIds(allIds)
@@ -1642,6 +1646,11 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
             res.open_questions = res.open_questions.filter((m) => keep(m.id));
             if (res.standing)
               res.standing = res.standing.filter((x) => keep(x.id));
+            // A history with a statement missing would say something else.
+            if (res.history)
+              res.history = res.history.filter((x) =>
+                x.statements.every((s) => keep(s.id)),
+              );
             for (const m of rows) {
               m.supporting = m.supporting.filter((x) => keep(x.id));
               if (m.frame) m.frame = kept(m.frame, keep);

@@ -192,6 +192,26 @@ async function run() {
           )
           .filter(Boolean)
           .join("\n");
+        // Values stated differently over time, where the server keeps them.
+        const history = (Array.isArray(data.history) ? data.history : [])
+          .flatMap((x) => {
+            const h = x as {
+              state?: unknown;
+              statements?: { text?: unknown; said_at?: unknown }[];
+            };
+            return Array.isArray(h?.statements)
+              ? [
+                  `- ${h.state === "conflict" ? "contradictory" : "changed"}: ` +
+                    h.statements
+                      .map(
+                        (s) =>
+                          `(${new Date(Number(s.said_at) || 0).toISOString().slice(0, 10)}) ${String(s.text)}`,
+                      )
+                      .join(" -> "),
+                ]
+              : [];
+          })
+          .join("\n");
         cache.recall = {
           turnId: envelope.turnId ?? `t_${nowMs}`,
           recallId: `rc_${nowMs}`,
@@ -200,7 +220,11 @@ async function run() {
               ? "What the user asked for earlier, newest first:\n" +
                 standing +
                 "\n\n"
-              : "") + (text || "(no matching memories)"),
+              : "") +
+            (history
+              ? "Said differently over time, oldest first:\n" + history + "\n\n"
+              : "") +
+            (text || "(no matching memories)"),
         };
       } else {
         cache.unavailable = true;

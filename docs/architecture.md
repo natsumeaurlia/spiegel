@@ -114,11 +114,21 @@ A request such as "from now on, answer in metric units" shares no words with the
 
 The rules are precise and miss much: on conversations they had never seen, 57 of 64 entries were right and 54 of 162 wishes were found (45% of explicitly worded ones). Round 7 of `benchmarks/TUNING.md` has the numbers.
 
-### Planned: value history and topic timeline
+### Value history
 
-Neither is built. Both would follow the same pattern, places in stored texts and nothing reworded.
+Off by default (`values.enabled`), since its gain on questions is not measured. `values.ts` reads sentences that state a value ("the launch is on March 15", "we moved the launch to April 2", `予算が50万円から80万円に増えました`) or a doing ("I have never written a Terraform module", "I wrote one"), under the rules above for whose words count. Questions, suppositions, wishes and sentences that do not name their subject state nothing.
 
-- **Value history** (`sp_values`: scope, subject, attribute, place of the value, time, memory and version). A value enters from extracted facts that carry a `canonical_name` and from rule matches such as `X is now Y` or `XをYに変更`. Read time orders the values of a subject and attribute; two values without a word of change between them are marked as a contradiction instead of a change. A recall whose hits name a subject would add its history, at most 200 tokens. Expected cost: about 2 to 3 rows written per value, one more statement in an existing batch per recall, no model call beyond extraction, which has to be on.
+`sp_ledger` keeps the place of each sentence once for each of at most five words of its subject. A recall looks up the four longest words of the question, at most 40 entries each, in the batch it sends anyway. Subject and value are read again from the sentence, so nothing is stored that was not said. Statements with the same subject and the same type of value form a history when more than one value was stated. `history` returns it oldest first, each statement with its memory and day:
+
+- `changed`: the later sentences say that something changed, or something never done before was done later.
+- `conflict`: both claim to hold and neither speaks of a change, or something was called never done after it had been done.
+
+A statement leaves with its source, as an entry of `standing` does. The field takes at most `values.tokens` (200) and 10% of `maxTokens`; `history: false` in a request leaves it out. Two sentences that name a subject in different words are not brought together, and values without a number, date or word of change ("the database is MySQL") are not kept.
+
+Turning it on, here or for the topics, lets the five-minute sweep read the stored memories again from the newest on.
+
+### Planned: topic timeline
+
 - **Topic timeline** (`sp_topics`: scope, session, topic label, first and last exchange, day). The label comes from the first user request of an exchange group, so order questions can be answered without a model. Summaries need one background call per closed session (about 1,500 tokens in and 150 out: 4 neurons on `granite-4.0-h-micro`, 18 on `gemma-4-26b-a4b-it`) whose lines must each point to an exchange. It would be delivered only for the query shapes `timeline` and `set`, at most 600 tokens, and dropped for all others.
 
 ## Nightly review

@@ -406,7 +406,7 @@ const read = (s: string) =>
         : null;
 
 /** The sentences of a text that are the writer's own, with their places. `s` has quotations blanked out. */
-function* ownSentences(text: string) {
+export function* ownSentences(text: string) {
   if (
     /^\s*(?:\[Request interrupted|Caveat:|# AGENTS\.md|This session is being continued)/.test(
       text,
@@ -533,17 +533,27 @@ export function readStanding(text: string): SaidStanding {
   };
 }
 /** Where each quote stands in a body, in the characters SQLite counts. One that privacy masking changed has no place. */
-export function placeStanding(body: string, quotes: StandingQuote[]) {
+export function placeQuotes<T extends { text: string }>(
+  body: string,
+  quotes: T[],
+) {
   const from = new Map<string, number>();
-  return quotes.flatMap(({ kind, op, text }) => {
-    const i = body.indexOf(text, from.get(text) ?? 0);
+  return quotes.flatMap((q) => {
+    const i = body.indexOf(q.text, from.get(q.text) ?? 0);
     if (i < 0) return [];
-    from.set(text, i + text.length);
+    from.set(q.text, i + q.text.length);
     return [
-      { kind, op, at: [...body.slice(0, i)].length, len: [...text].length },
+      { ...q, at: [...body.slice(0, i)].length, len: [...q.text].length },
     ];
   });
 }
+export const placeStanding = (body: string, quotes: StandingQuote[]) =>
+  placeQuotes(body, quotes).map(({ kind, op, at, len }) => ({
+    kind,
+    op,
+    at,
+    len,
+  }));
 /** Turns of a chunk that a session flush rendered; it moves a label inside a turn off the start of its line. */
 const RENDERED = /^(?=(?:user|assistant|system|tool|developer): |\[tool: )/gmu;
 /**

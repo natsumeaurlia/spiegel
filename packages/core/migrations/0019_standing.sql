@@ -21,4 +21,23 @@ WHEN OLD.scope_key <> NEW.scope_key
 BEGIN
   UPDATE sp_standing SET scope_key = NEW.scope_key WHERE memory_id = NEW.id;
 END;
+-- What people said about values and topics, by the words it is looked up with: places in stored texts, as above. One row
+-- for each word of an entry. `kind` keeps the two uses apart, and both are written only while their setting is on.
+CREATE TABLE IF NOT EXISTS sp_ledger (
+  scope_key TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('value', 'topic')),
+  term TEXT NOT NULL,
+  said_at INTEGER NOT NULL,
+  memory_id INTEGER NOT NULL REFERENCES sp_memories(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  at INTEGER NOT NULL,
+  len INTEGER NOT NULL,
+  PRIMARY KEY (scope_key, kind, term, said_at, memory_id, at)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_sp_ledger_memory ON sp_ledger(memory_id);
+CREATE TRIGGER IF NOT EXISTS sp_ledger_scope AFTER UPDATE OF scope_key ON sp_memories
+WHEN OLD.scope_key <> NEW.scope_key
+BEGIN
+  UPDATE sp_ledger SET scope_key = NEW.scope_key WHERE memory_id = NEW.id;
+END;
 INSERT OR IGNORE INTO sp_migrations (name) VALUES ('0019_standing');

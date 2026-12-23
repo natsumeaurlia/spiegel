@@ -420,6 +420,8 @@ export interface RecallRequest {
   includeProfile?: boolean;
   /** `false` leaves out `standing`, the instructions and preferences that otherwise come with every recall. */
   standing?: boolean;
+  /** `false` leaves out `history` where `values.enabled` turned it on. */
+  history?: boolean;
   /** Enable 2-stage within-source chunk drilldown before reranking (default true). */
   drilldown?: boolean;
   /** Preserve verbatim bodies without truncation when enforcing token budgets. */
@@ -453,6 +455,8 @@ export interface ReflectRequest {
   includeProfile?: boolean;
   /** `false` leaves out `standing`. */
   standing?: boolean;
+  /** `false` leaves out `history`. */
+  history?: boolean;
   audience?: string[];
   explain?: boolean;
 }
@@ -461,6 +465,8 @@ export interface ReflectResult {
   /** As in `RecallResult`. */
   standing?: StandingItem[];
   standing_omitted?: number;
+  history?: HistoryItem[];
+  history_omitted?: number;
   context?: RecalledMemory[];
   subqueries: string[];
   missing_aspects: string[];
@@ -642,6 +648,24 @@ export interface StandingItem {
   by?: string;
 }
 
+/** What people said a value was, one after the other, or what somebody said they did and never did. */
+export interface HistoryItem {
+  scope: string;
+  /**
+   * `changed`: the later statements say that something changed, or something not done before was done later. `conflict`:
+   * two statements do not fit together and none of them says that anything changed.
+   */
+  state: "changed" | "conflict";
+  /** Oldest first, each in the words of the memory it was said in. */
+  statements: {
+    id: number;
+    version: number;
+    text: string;
+    said_at: number;
+    by?: string;
+  }[];
+}
+
 export interface RecallResult {
   memories: RecalledMemory[];
   /**
@@ -651,6 +675,9 @@ export interface RecallResult {
   standing?: StandingItem[];
   /** How many more hold but did not fit the field's budget. */
   standing_omitted?: number;
+  /** Values the question is about that were stated differently over time. Only while `values.enabled` is on. */
+  history?: HistoryItem[];
+  history_omitted?: number;
   /** Non-admitted candidates returned when `fill` is requested; excluded from `grounded` and `match_confidence`. */
   context?: RecalledMemory[];
   open_questions: RecalledMemory[];
@@ -1439,6 +1466,12 @@ export interface SpiegelConfig {
     tokens?: number;
     /** Let the model place the sentences the rules leave open. Needs AI and consent, and spends the learning budget. */
     model?: boolean;
+  };
+  /** Old and new values of what a question is about, with contradictions marked. Off by default. */
+  values?: {
+    enabled?: boolean;
+    /** Most tokens it may take of one recall, and never more than 10% of `maxTokens`. */
+    tokens?: number;
   };
   decay: Record<string, number>;
   time: {

@@ -79,10 +79,12 @@ import {
 import { parseTimeIntent } from "./time";
 import {
   personText,
+  placeQuotes,
   placeStanding,
-  readStanding,
   type SaidStanding,
 } from "./standing";
+import { readSaid, type Said } from "./said";
+import { valueTerms } from "./values";
 import { redactSourceRef } from "./redact";
 export const now = (d: SpiegelDeps) => (d.clock ?? Date.now)();
 export const scopeClause = (scope?: string[]) =>
@@ -133,6 +135,57 @@ export const storeStanding = (
       ]
     : [];
 };
+/** Whether a ledger that is off by default is on: by the host, or else in the stored configuration. */
+export const ledgerOn = (d: SpiegelDeps, name: "values") => {
+  const own = d.config?.[name]?.enabled;
+  return own === undefined
+    ? sql`EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND json_extract(config_json,${"$." + name + ".enabled"})=1)`
+    : raw(own ? "1" : "0");
+};
+/** Keeps the places of sentences by the words they are looked up with. */
+const storeLedger = (
+  d: SpiegelDeps,
+  where: SqlFragment,
+  body: string,
+  name: "values",
+  rows: { text: string; terms: string[] }[],
+) => {
+  if (!rows.length || d.config?.[name]?.enabled === false) return [];
+  const places = placeQuotes(body, rows).flatMap(({ at, len, terms }) =>
+    terms.map((term) => ({ term, at, len })),
+  );
+  return places.length
+    ? [
+        put(
+          "ledger.store",
+          sql`INSERT OR IGNORE INTO sp_ledger(scope_key,kind,term,said_at,memory_id,version,at,len) SELECT m.scope_key,'value',j.value->>'term',coalesce(m.mentioned_at,m.created_at),m.id,m.version,j.value->>'at',j.value->>'len' FROM sp_memories m CROSS JOIN json_each(${JSON.stringify(places)}) j WHERE ${where} AND ${ledgerOn(d, name)}`,
+        ),
+      ]
+    : [];
+};
+export const storeValues = (
+  d: SpiegelDeps,
+  where: SqlFragment,
+  body: string,
+  said: Said,
+) =>
+  storeLedger(
+    d,
+    where,
+    body,
+    "values",
+    said.values.map((text) => ({ text, terms: valueTerms(text) })),
+  );
+/** Everything read from a person's words in one text. */
+const storeSaid = (
+  d: SpiegelDeps,
+  where: SqlFragment,
+  body: string,
+  said: Said,
+) => [
+  ...storeStanding(where, body, said),
+  ...storeValues(d, where, body, said),
+];
 /** The rules left sentences open, and the owner lets a model read them. */
 const enqueueStanding = (
   d: SpiegelDeps,
@@ -148,11 +201,13 @@ const enqueueStanding = (
         ),
       ];
 /** A rule or preference is delivered whole, so its sentences are not kept a second time. */
-export const mergeSaid = (texts: string[], kind: string): SaidStanding => {
-  const each = directs(kind) ? [] : texts.map(readStanding);
+export const mergeSaid = (texts: string[], kind: string): Said => {
+  const each = texts.map(readSaid),
+    whole = directs(kind);
   return {
-    quotes: each.flatMap((x) => x.quotes),
-    open: each.some((x) => x.open),
+    quotes: whole ? [] : each.flatMap((x) => x.quotes),
+    open: !whole && each.some((x) => x.open),
+    values: each.flatMap((x) => x.values),
   };
 };
 const MARK = /^\[m\d+ v\d+\] /gm;
@@ -599,8 +654,8 @@ export interface RetainInternal {
   requireAutoApprove?: boolean;
   actorIndependentKey?: boolean;
   extraGuard?: SqlFragment;
-  /** What a person asked for in this text, found where the speakers were still known. */
-  standing?: SaidStanding;
+  /** What a person said in this text, found where the speakers were still known. */
+  said?: Said;
   extraStatements?: (fresh: SqlFragment) => Statement[];
   afterReceipt?: (fresh: SqlFragment, existing: SqlFragment) => Statement[];
   onAfterResults?: (results: BatchResult[]) => void;
@@ -988,9 +1043,9 @@ export function store(d: SpiegelDeps) {
     }
     // An injected or held text asks for nothing, and only a person's own words count as their wish.
     const said =
-      injection || state === "held" || inert || directs(f.kind)
+      injection || state === "held" || inert
         ? null
-        : (derived?.standing ??
+        : (derived?.said ??
           (derived && !derived.exchange?.thread
             ? null
             : mergeSaid(
@@ -1003,7 +1058,7 @@ export function store(d: SpiegelDeps) {
                 }),
                 f.kind,
               )));
-    if (said) ss.push(...storeStanding(fresh, f.body, said));
+    if (said) ss.push(...storeSaid(d, fresh, f.body, said));
     if (derived?.extraStatements) ss.push(...derived.extraStatements(fresh));
     if (observed)
       ss.push(
@@ -1231,7 +1286,7 @@ export function store(d: SpiegelDeps) {
     );
     const said =
       hasInj || state === "held"
-        ? { quotes: [], open: false }
+        ? { quotes: [], open: false, values: [] }
         : mergeSaid(
             personText({
               ...old,
@@ -1270,7 +1325,11 @@ export function store(d: SpiegelDeps) {
         "standing.clear",
         sql`DELETE FROM sp_standing WHERE memory_id=${id} AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where})`,
       ),
-      ...storeStanding(where, f.body, said),
+      put(
+        "ledger.clear",
+        sql`DELETE FROM sp_ledger WHERE memory_id=${id} AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where})`,
+      ),
+      ...storeSaid(d, where, f.body, said),
       ...enqueueStanding(d, where, said),
       ...indexStatements(
         d,

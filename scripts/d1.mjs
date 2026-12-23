@@ -266,6 +266,7 @@ try {
       "recall.profile_cards": "SEARCH ",
       "recall.standing": "SEARCH sp_standing USING INDEX idx_sp_standing",
       "recall.standing_rules": "SEARCH m USING INDEX idx_sp_memories_reviewed",
+      "recall.history": "SEARCH sp_ledger USING PRIMARY KEY",
       "standing.backfill.next": "SEARCH m USING INTEGER PRIMARY KEY",
       "session.search": "SEARCH t USING INTEGER PRIMARY KEY",
       "session.flush_due": "SEARCH s USING INDEX idx_sp_sessions_flush",
@@ -367,6 +368,12 @@ try {
         return true;
       // The at most 120 entries that recall.standing picks through its index.
       if (name === "recall.standing" && detail === "SCAN w") return true;
+      // At most 40 entries for each of four words, picked through the primary key.
+      if (
+        name === "recall.history" &&
+        /^SCAN (?:w|\(subquery-\d+\))$/.test(detail)
+      )
+        return true;
       if (isConstantFalse(sql)) return true;
       return false;
     };
@@ -389,7 +396,7 @@ try {
       );
       if (watched[name]) {
         const steps = details.filter((x) =>
-          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|t|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_standing|sp_memory_stats|sp_scope_stats|sp_sessions|sp_session_turns) /.test(
+          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|t|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_standing|sp_ledger|sp_memory_stats|sp_scope_stats|sp_sessions|sp_session_turns) /.test(
             x,
           ),
         );
