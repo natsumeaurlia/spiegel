@@ -68,6 +68,7 @@ import { media } from "./media";
 import { sessions, type SessionMessageInput } from "./session-store";
 import { sessionMessage } from "./session-input";
 import { evidenceOptions, sessionEvidence } from "./recall/session-evidence";
+import { dated, passageRoom, passages, widened } from "./recall/passages";
 import { undo, commits, commitsStatement, commitView, inUse } from "./undo";
 const person = (p: Principal) => can(p, "write:approved") && p.kind !== "agent";
 async function cellModeOf(d: SpiegelDeps): Promise<CellMode> {
@@ -1579,8 +1580,12 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     async recall(p, r) {
       try {
         const pn = narrowed(p, r.audience),
-          evidence = evidenceOptions(r.sessions);
-        const res = placed(p, await recall(d, pn, r));
+          evidence = evidenceOptions(r.sessions),
+          room = passageRoom(r.contextTokens);
+        const res = placed(
+          p,
+          await recall(d, pn, room === null ? r : widened(r, room)),
+        );
         const mode = await cellModeOf(d);
         if (
           d.cell &&
@@ -1678,6 +1683,8 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
             }
           }
         }
+        dated(d, r, res);
+        if (room !== null) passages(d, r, res, room);
         if (evidence)
           res.session_evidence = await sessionEvidence(
             d,

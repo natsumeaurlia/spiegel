@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Recall says when, who and which day
+
+- Every memory a recall returns now carries `when` (the day it was said, in the reader's time zone), `speakers` (for conversations) and `dates`: what "yesterday", "three weeks ago", 「先週の金曜日」 or 「先月の20日」 meant on that day. The body keeps its own words. Vague words ("recently", "a few days ago", 「数日前」) get no date. English and Japanese. `time.notes: false` turns it off.
+- `contextTokens` on a recall (500 to 32,000) also returns `passages`: the texts to read, none twice, with pieces of conversations oldest first and documents in the order of the ranking. `readPassages` writes them as one text. Off unless asked for.
+
 ### Spiegel speaks up during a session
 
 - An append with `session: { thoughts: true }` lets Spiegel look in the background for a memory that matters to the work and return it, quoted, with a later append. Off by default. REST has `/api/sessions/:id/thoughts`, MCP `spiegel_session_thoughts`, and the hook `--thoughts`. Migration `0018_thoughts.sql`. How well real models choose has not been measured.
