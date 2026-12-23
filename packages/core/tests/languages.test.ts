@@ -463,3 +463,24 @@ test("what the judge lets in is the evidence, and not a passage the reranker lik
     r.memories.map((m) => m.id),
   );
 });
+
+test("a part of a language's values leaves the others at their defaults", async () => {
+  const query = "予備のキーの保管場所と倉庫の入り方を教えて",
+    answer = (x: string) => (x.includes("金庫") ? 0.93 : 0.3),
+    part = { languages: { ja: { passages: true } } };
+  const host = await boot(notes, answer, { logit: () => -9, config: part }),
+    stored = await boot(notes, answer, { logit: () => -9 });
+  await stored.db.run(
+    "UPDATE sp_settings SET config_json=json_set(config_json,'$.languages',json(?))",
+    [JSON.stringify(part.languages)],
+  );
+  for (const s of [host, stored])
+    expect((await s.ask(query)).memories.map((m) => m.evidence)).toEqual([
+      "judge",
+    ]);
+  const off = await boot(notes, answer, {
+    logit: () => -9,
+    config: { languages: { ja: { judge: {} } } },
+  });
+  expect((await off.ask(query)).memories).toEqual([]);
+});
