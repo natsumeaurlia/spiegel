@@ -94,6 +94,9 @@ export interface ThoughtInput {
 const LEASE_MS = 60_000;
 /** Two appends at once would both carry a thought, so one that was just handed out waits this long before it goes again. */
 const OFFER_MS = 30_000;
+/** A model that failed `FAILURES` times in a row is left alone for `PAUSE_MS`, as the reranker is. */
+const FAILURES = 3,
+  PAUSE_MS = 900_000;
 /** The work has moved on by then. */
 const STALE_MS = 3_600_000;
 const WINDOW_TURNS = 16;
@@ -496,21 +499,28 @@ export async function checkThoughts(
   const holder = crypto.randomUUID(),
     time = now(d),
     limits = limitsOf(d),
+    today = day(time),
+    // Counted for all sessions in one place, so deleting a session gives nothing back.
+    open = sql`EXISTS(SELECT 1 FROM sp_thought_use u WHERE u.id=1 AND u.paused_until<=${time} AND iif(u.day IS ${today},u.calls,0)<${limits.dailyCalls})`,
+    // Settled before the search, which would be for nothing. The call itself is reserved again in full.
+    room = sql`(${open} AND EXISTS(SELECT 1 FROM sp_settings x LEFT JOIN sp_budget b ON b.day=${today} WHERE x.id=1 AND coalesce(b.calls,0)<CAST(x.daily_calls*${limits.budgetShare} AS INTEGER) AND coalesce(b.tokens,0)<CAST(x.daily_tokens*${limits.budgetShare} AS INTEGER)))`,
     mine = sql`EXISTS(SELECT 1 FROM sp_session_thinking th WHERE th.session_pk=${pk} AND th.holder=${holder} AND th.enabled=1)`;
   let held = false;
   const ends: Statement[] = [];
   try {
-    const open = sql`t.session_pk=${pk} AND t.privacy_state IN ('clean','redacted') AND (t.expires_at IS NULL OR t.expires_at>${time}) AND ${turnNotSuspended} AND ${mine}`;
-    const [claimed, set, found, asked, page, before] = await d.db.batch([
+    const readable = sql`t.session_pk=${pk} AND t.privacy_state IN ('clean','redacted') AND (t.expires_at IS NULL OR t.expires_at>${time}) AND ${turnNotSuspended} AND ${mine}`;
+    const [claimed, left, set, found, asked, page, before] = await d.db.batch([
       put(
         "thought.claim",
         sql`UPDATE sp_session_thinking SET holder=${holder},lease_until=${time + LEASE_MS},checked_seq=(SELECT s.last_seq FROM sp_sessions s WHERE s.id=${pk}),checked_at=${time},checks=checks+1,paid=0 WHERE ${and(
           sql`session_pk=${pk} AND enabled=1 AND lease_until<=${time}`,
           sql`last_thought<${limits.perSession} AND calls<${limits.sessionCalls} AND checks<${limits.sessionChecks}`,
           sql`(${+moment.asked}=1 OR (checked_at<=${time - limits.gapMs} AND (${+moment.said}=1 OR checked_seq+${WORK_TURNS}<=(SELECT s.last_seq FROM sp_sessions s WHERE s.id=${pk}))))`,
+          room,
           sql`NOT EXISTS(SELECT 1 FROM ${waiting(d, p, pk, time)})`,
         )}`,
       ),
+      stmt("thought.room", sql`SELECT ${room} ok`),
       settingsStatement(),
       stmt(
         "thought.session",
@@ -518,18 +528,19 @@ export async function checkThoughts(
       ),
       stmt(
         "thought.request",
-        sql`SELECT t.seq,t.role,t.content,t.tool_calls_json FROM sp_session_turns t WHERE ${open} AND t.role='user' AND t.content<>'' ORDER BY t.seq DESC LIMIT 1`,
+        sql`SELECT t.seq,t.role,t.content,t.tool_calls_json FROM sp_session_turns t WHERE ${readable} AND t.role='user' AND t.content<>'' ORDER BY t.seq DESC LIMIT 1`,
       ),
       stmt(
         "thought.turns",
-        sql`SELECT t.seq,t.role,t.content,t.tool_calls_json FROM sp_session_turns t WHERE ${open} AND t.role IN ('user','assistant') ORDER BY t.seq DESC LIMIT ${WINDOW_TURNS}`,
+        sql`SELECT t.seq,t.role,t.content,t.tool_calls_json FROM sp_session_turns t WHERE ${readable} AND t.role IN ('user','assistant') ORDER BY t.seq DESC LIMIT ${WINDOW_TURNS}`,
       ),
       stmt(
         "thought.before",
         sql`SELECT memory_id id,seq,known,asked_seq FROM sp_session_thoughts WHERE session_pk=${pk}`,
       ),
     ]);
-    if (!claimed.changes) return "busy";
+    if (!claimed.changes)
+      return (left.rows[0] as { ok: number }).ok ? "busy" : "limit";
     held = true;
     const s = found.rows[0] as ThoughtSession | undefined,
       settings = unpack(set.rows[0] as SettingsRow, d);
@@ -665,9 +676,9 @@ export async function checkThoughts(
       },
       {
         async reserve(set, tokens) {
-          const today = day(time),
-            room = (total: number) => Math.floor(total * limits.budgetShare);
-          const [open, charge] = reserveStatements(
+          const share = (total: number) =>
+            Math.floor(total * limits.budgetShare);
+          const [start, charge] = reserveStatements(
             set,
             time,
             false,
@@ -677,21 +688,34 @@ export async function checkThoughts(
             limits.budgetShare,
           );
           const res = await d.db.batch([
-            open,
+            start,
             put(
               "thought.count",
-              sql`UPDATE sp_session_thinking SET calls=calls+1,day_calls=iif(day IS ${today},day_calls,0)+1,day=${today},paid=1 WHERE ${and(
+              sql`UPDATE sp_session_thinking SET calls=calls+1,paid=1 WHERE ${and(
                 sql`session_pk=${pk} AND holder=${holder} AND enabled=1 AND paid=0 AND calls<${limits.sessionCalls}`,
-                sql`(SELECT coalesce(sum(o.day_calls),0) FROM sp_session_thinking o WHERE o.day=${today})<${limits.dailyCalls}`,
-                sql`EXISTS(SELECT 1 FROM sp_budget b WHERE b.day=${today} AND b.calls<${room(set.daily_calls)} AND b.tokens+${tokens}<=${room(set.daily_tokens)})`,
+                open,
+                sql`EXISTS(SELECT 1 FROM sp_budget b WHERE b.day=${today} AND b.calls<${share(set.daily_calls)} AND b.tokens+${tokens}<=${share(set.daily_tokens)})`,
               )}`,
             ),
             charge,
+            put(
+              "thought.use",
+              sql`UPDATE sp_thought_use SET calls=iif(day IS ${today},calls,0)+1,day=${today} WHERE id=1 AND EXISTS(SELECT 1 FROM sp_session_thinking th WHERE th.session_pk=${pk} AND th.holder=${holder} AND th.paid=1)`,
+            ),
           ]);
           return (paid = res[2].changes === 1);
         },
       },
     );
+    if (paid)
+      ends.push(
+        put(
+          "thought.health",
+          verdict.degraded
+            ? sql`UPDATE sp_thought_use SET failures=failures+1,paused_until=iif(failures>=${FAILURES - 1},${now(d) + PAUSE_MS},paused_until) WHERE id=1`
+            : sql`UPDATE sp_thought_use SET failures=0 WHERE id=1 AND failures>0`,
+        ),
+      );
     if (verdict.degraded) return paid ? "failed" : "limit";
     ends.push(
       put(

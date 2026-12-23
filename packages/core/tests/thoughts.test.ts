@@ -530,17 +530,18 @@ test("without consent, budget or a working model it stays silent", async () => {
   expect(await odd.settle()).toEqual(["failed"]);
 });
 
+const freeOfLimits = {
+  perSession: 5,
+  sessionCalls: 1,
+  sessionChecks: 200,
+  dailyCalls: 50,
+  budgetShare: 1,
+  minConfidence: 0.7,
+  gapMs: 0,
+  askAgainTurns: 0,
+};
 test("the limits of a session and of a day hold", async () => {
-  const limits = {
-    perSession: 5,
-    sessionCalls: 1,
-    sessionChecks: 200,
-    dailyCalls: 50,
-    budgetShare: 1,
-    minConfidence: 0.7,
-    gapMs: 0,
-    askAgainTurns: 0,
-  };
+  const limits = freeOfLimits;
   const none = () => ({ pick: "none" });
   const one = await fixture({ config: { thoughts: limits }, answer: none });
   await one.append([one.say(ASK)]);
@@ -561,6 +562,76 @@ test("the limits of a session and of a day hold", async () => {
   await daily.append([daily.say(ASK)], { sessionId: "s2" });
   expect(await daily.settle()).toEqual(["not_needed"]);
   expect(daily.calls.model).toHaveLength(2);
+});
+
+test("a day without room for a call is noticed before the search and costs the session no check", async () => {
+  const off = await fixture({
+    config: { thoughts: { ...freeOfLimits, dailyCalls: 0 } },
+  });
+  const spent = await fixture();
+  spent.raw.run(
+    "INSERT INTO sp_budget(day,calls) VALUES(date(?/1000,'unixepoch'),1000000) ON CONFLICT(day) DO UPDATE SET calls=excluded.calls",
+    [spent.clock.now],
+  );
+  for (const f of [off, spent]) {
+    await f.append([f.say(ASK)], { session: { document: false } });
+    f.d.waitUntil = undefined;
+    await f.append([f.say(ASK)]);
+    f.calls.d1 = 0;
+    expect(await f.api.sessions.think(owner, "s1")).toBe("limit");
+    // Terms, the session and the claim, and no recall.
+    expect(f.calls.d1).toBe(3);
+    expect(f.query("SELECT checks FROM sp_session_thinking")).toEqual([
+      { checks: 0 },
+    ]);
+  }
+});
+
+test("a session that is deleted does not give its calls of the day back", async () => {
+  const f = await fixture({
+    config: { thoughts: { ...freeOfLimits, dailyCalls: 2 } },
+    answer: () => ({ pick: "none" }),
+  });
+  const ends: unknown[] = [];
+  for (let i = 0; i < 4; i++) {
+    await f.append([f.say(ASK)]);
+    ends.push(...(await f.settle()));
+    await f.api.sessions.remove(owner, "s1");
+  }
+  expect(ends).toEqual(["not_needed", "not_needed", "limit", "limit"]);
+  expect(f.calls.model).toHaveLength(2);
+});
+
+test("a model that keeps failing is left alone for a while, in every session", async () => {
+  let down = true;
+  const f = await fixture({
+    config: { thoughts: { ...freeOfLimits, sessionCalls: 12 } },
+    answer: () => {
+      if (down) throw Error("model down");
+      return { pick: "none" };
+    },
+  });
+  const ask = async (sessionId: string) => {
+    await f.append([f.say(ASK)], { sessionId });
+    return (await f.settle())[0];
+  };
+  for (const id of ["s1", "s2", "s3"]) expect(await ask(id)).toBe("failed");
+  for (const id of ["s1", "s4"]) expect(await ask(id)).toBe("limit");
+  expect(f.calls.model).toHaveLength(3);
+  // One try after the pause, and one failure pauses it again.
+  f.clock.now += 900_000;
+  expect([await ask("s1"), await ask("s4")]).toEqual(["failed", "limit"]);
+  f.clock.now += 900_000;
+  down = false;
+  expect([await ask("s1"), await ask("s4")]).toEqual([
+    "not_needed",
+    "not_needed",
+  ]);
+  // A single failure among answers stops nothing.
+  down = true;
+  expect(await ask("s2")).toBe("failed");
+  down = false;
+  expect(await ask("s3")).toBe("not_needed");
 });
 
 test("appends at the same time start one check, and only one of them carries the thought", async () => {

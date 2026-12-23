@@ -10,12 +10,18 @@ CREATE TABLE IF NOT EXISTS sp_session_thinking (
   lease_until INTEGER NOT NULL DEFAULT 0,
   paid INTEGER NOT NULL DEFAULT 0 CHECK (paid IN (0, 1)),
   checks INTEGER NOT NULL DEFAULT 0,
-  calls INTEGER NOT NULL DEFAULT 0,
-  day TEXT,
-  day_calls INTEGER NOT NULL DEFAULT 0
+  calls INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_sp_session_thinking_day
-  ON sp_session_thinking(day, day_calls);
+-- One row for all sessions: the model calls of a day and how the last ones ended. It stands apart from the sessions, so
+-- deleting one does not give its calls back.
+CREATE TABLE IF NOT EXISTS sp_thought_use (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  day TEXT,
+  calls INTEGER NOT NULL DEFAULT 0,
+  failures INTEGER NOT NULL DEFAULT 0,
+  paused_until INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO sp_thought_use (id) VALUES (1);
 -- What a session was told, already knows or was asked about. It holds places in the memory and never its text, so a
 -- memory that is forgotten leaves nothing behind.
 CREATE TABLE IF NOT EXISTS sp_session_thoughts (
