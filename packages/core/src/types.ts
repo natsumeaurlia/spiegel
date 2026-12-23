@@ -1451,6 +1451,11 @@ export interface LanguageConfig {
    * out, and when it gives every passage less than `refuse` there is no answer.
    */
   judge?: Record<string, { admit: number; refuse: number }>;
+  /**
+   * Whether `rerankWeight` and `judge` also apply to a question in another language when most of the leading candidates are
+   * in this one. Off by default, because it was not measured.
+   */
+  passages?: boolean;
 }
 export interface RuntimeConfig {
   preset: "paid" | "free";

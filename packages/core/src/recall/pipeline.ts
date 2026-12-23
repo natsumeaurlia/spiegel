@@ -939,17 +939,13 @@ export async function recall(
     }
   }
   // What the records that hold its words are written in tells a question without kana from a Chinese one.
-  const language =
+  let language =
     (japanese ??
     mostlyJapanese([...lexical.values()].map((x) => x.body_tokens ?? "")))
       ? "ja"
       : null;
   explain.query.language = language;
   if (language) c = inLanguage(c, language, d.reranker?.model);
-  const trust =
-    language && d.judge
-      ? c.languages?.[language]?.judge?.[calibrationKey(d.judge.model)]
-      : undefined;
   const gap = classifyDense(
     (legs.dense ?? []).map((x) => x.score),
     n,
@@ -1448,6 +1444,21 @@ export async function recall(
     to: (typeof candidates)[number];
     rule: (typeof candidates)[number]["rule"];
   }[] = [];
+  // A question in another language over Japanese memories. Nobody measured this case, so it is off by default.
+  if (
+    !language &&
+    c.languages?.ja?.passages &&
+    mostlyJapanese(
+      candidates.slice(0, c.rerank.final?.top || 8).map((x) => x.m.body),
+    )
+  ) {
+    explain.query.language = language = "ja";
+    c = { ...c, rerank: inLanguage(c, language, d.reranker?.model).rerank };
+  }
+  const trust =
+    language && d.judge
+      ? c.languages?.[language]?.judge?.[calibrationKey(d.judge.model)]
+      : undefined;
   if (
     budget &&
     rerank &&

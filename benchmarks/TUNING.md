@@ -723,4 +723,4 @@ All 872 questions were recognized, three of them without kana by the records. No
 
 The judge now reads for a Japanese question even when the gate admitted nothing: 868 of 872 questions instead of 542, 11.5 neurons a question instead of 6.6. The reranker's share does not change.
 
-Not measured: a deployed Worker and real Vectorize neighbours for these sets, English questions over Japanese records, `also` under these settings, `plamo-embedding-1b` on `xor` and `k8s`, the other embedding models on `funes_ja`, and whether the local copies of `bge-m3` and `qwen3-embedding-0.6b` equal those of Workers AI.
+Not measured: a deployed Worker and real Vectorize neighbours for these sets, English questions over Japanese records (`languages.ja.passages`, off for that reason), Japanese questions over Chinese records, `also` under these settings, `plamo-embedding-1b` on `xor` and `k8s`, the other embedding models on `funes_ja`, and whether the local copies of `bge-m3` and `qwen3-embedding-0.6b` equal those of Workers AI.

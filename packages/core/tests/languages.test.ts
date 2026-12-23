@@ -27,10 +27,12 @@ async function boot(
     config = {},
     logit = () => -3,
     judge = "@cf/cloudflare/clef-flash",
+    settings = {},
   }: {
     config?: SpiegelDeps["config"];
     logit?: (text: string) => number;
     judge?: string;
+    settings?: object;
   } = {},
 ) {
   const asked: string[][] = [],
@@ -64,6 +66,7 @@ async function boot(
     daily_tokens: 100000,
     search_daily_tokens: 1000000,
     rerank_mode: "on",
+    ...settings,
   });
   for (const [i, body] of bodies.entries())
     await api.retain(owner, { scope: "space", body, source: { ref: "n" + i } });
@@ -230,4 +233,79 @@ test("a question without kana takes the language of the records that hold its wo
     );
   expect((await s.ask("倉庫 金庫")).explain!.query.language).toBe("ja");
   expect((await zh.ask("東京 金庫")).explain!.query.language).toBeNull();
+});
+
+test("in Japanese a judge that fails or has no budget left leaves the decision to the gate", async () => {
+  const fail = () => {
+      throw new Error("down");
+    },
+    found = "倉庫の床の掃除を頼む業者の料金はいくら？",
+    hidden = "予備のキーの保管場所と倉庫の入り方を教えて",
+    answers = async (
+      query: string,
+      logit: number,
+      chance: () => number,
+      more = {},
+    ) => {
+      const s = await boot(notes, chance, { logit: () => logit, ...more }),
+        r = await s.ask(query);
+      return {
+        ids: r.memories.map((m) => m.id),
+        asked: s.asked.length,
+        degraded: r.degraded.rerank,
+      };
+    };
+  for (const [query, logit] of [
+    [found, 3],
+    [hidden, -9],
+  ] as const) {
+    // A judge without thresholds only orders, so what comes in is what the gate admits.
+    const gate = await answers(query, logit, () => 0.5, {
+        judge: "@cf/cloudflare/clef",
+      }),
+      down = await answers(query, logit, fail),
+      spent = await answers(query, logit, () => 0.95, {
+        settings: { search_daily_tokens: 6000 },
+      });
+    expect(down.ids.toSorted()).toEqual(gate.ids.toSorted());
+    expect(down.degraded).toBe(true);
+    expect(spent.asked).toBe(0);
+    expect(spent.ids.toSorted()).toEqual(gate.ids.toSorted());
+    expect(gate.ids.length > 0).toBe(query === found);
+  }
+});
+
+test("in Japanese a reranker that fails keeps the judge out", async () => {
+  const s = await boot(notes, () => 0.95, {
+      logit: () => {
+        throw new Error("down");
+      },
+    }),
+    r = await s.ask("倉庫の床の掃除を頼む業者の料金はいくら？");
+  expect(r.degraded.rerank).toBe(true);
+  expect(s.asked).toHaveLength(0);
+  expect(r.memories.every((m) => m.evidence !== "judge")).toBe(true);
+});
+
+test("a question in another language over Japanese memories changes only when the owner asks for it", async () => {
+  const bodies = notes.map((x) => "warehouse: " + x),
+    ask = async (config: SpiegelDeps["config"]) => {
+      const s = await boot(bodies, (x) => (x.includes("金庫") ? 0.95 : 0.3), {
+          config,
+          logit: () => -9,
+        }),
+        r = await s.ask("spare key of the warehouse, where?");
+      return {
+        language: r.explain!.query.language,
+        judged: r.memories
+          .filter((m) => m.evidence === "judge")
+          .map((m) => m.body),
+      };
+    },
+    ja = defaults.languages!.ja!;
+  expect(await ask({})).toEqual({ language: null, judged: [] });
+  expect(await ask({ languages: { ja: { ...ja, passages: true } } })).toEqual({
+    language: "ja",
+    judged: [bodies[0]!],
+  });
 });
