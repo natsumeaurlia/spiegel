@@ -87,6 +87,13 @@ export const defaults: SpiegelConfig = {
       maxExtra: 24,
       within: 40,
     },
+    final: {
+      top: 8,
+      extra: 8,
+      weight: 0.7,
+      openingChars: 400,
+      budgetShare: 0.5,
+    },
   },
   interleave: { enabled: true, perLeg: 2 },
   knn: { enabled: false, topK: 6, minScore: 0.78 },
@@ -310,12 +317,13 @@ export function reserveStatements(
   tokens: number,
   calls = 1,
   extraWhere?: SqlFragment,
-  // Callers that can only read get a part of the day, so they cannot use up what learning needs.
+  // Callers that can only read get a part of the day, so they cannot use up what learning needs. The judge gets a part of
+  // the search budget, so it cannot use up what the reranker needs.
   share = 1,
 ): Statement[] {
   const k = day(time);
   const x = search
-    ? sql`UPDATE sp_budget SET search_calls=search_calls+${calls},search_tokens=search_tokens+${tokens} WHERE day=${k} AND search_calls+${calls}<=${s.search_daily_calls} AND search_tokens+${tokens}<=${s.search_daily_tokens}`
+    ? sql`UPDATE sp_budget SET search_calls=search_calls+${calls},search_tokens=search_tokens+${tokens} WHERE day=${k} AND search_calls+${calls}<=${Math.floor(s.search_daily_calls * share)} AND search_tokens+${tokens}<=${Math.floor(s.search_daily_tokens * share)}`
     : sql`UPDATE sp_budget SET calls=calls+${calls},tokens=tokens+${tokens} WHERE day=${k} AND calls+${calls}<=${Math.floor(s.daily_calls * share)} AND tokens+${tokens}<=${Math.floor(s.daily_tokens * share)}`;
   const guard = extraWhere ? sql` AND (${extraWhere})` : raw("");
   return [

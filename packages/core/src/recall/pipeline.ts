@@ -39,6 +39,7 @@ import { detectInstructionInjection } from "../poisoning";
 import { tagPlan } from "../tags";
 import { normTag, queryTerms, unique, withoutNames } from "../text";
 import { parseTimeIntent } from "../time";
+import { settle } from "./final";
 import {
   defaults,
   settingsStatement,
@@ -72,8 +73,8 @@ import {
   type UnitDf,
 } from "./imprint";
 import { lnChance, admit, byMargin, confirm } from "./gate";
-import { compile, MAX_LONG_QUERY_CHARS } from "./compile";
-import { buildStageCandidates } from "./generate";
+import { compile, estimateQueryTokens, MAX_LONG_QUERY_CHARS } from "./compile";
+import { buildStageCandidates, inferStance } from "./generate";
 import { scoreCandidates } from "./score";
 import { decide } from "./decide";
 import { pack } from "./pack";
@@ -154,6 +155,8 @@ type Exchange = {
 } & Partial<Record<"prompt" | "answer" | "next", { id: number; text: string }>>;
 /** How much of a request or reply is shown beside a hit. */
 const EXCHANGE_CLIP = 600;
+/** What must be left of a deadline for the judge to be asked at all, in ms. Most readings take 100 to 450. */
+const JUDGE_ROOM = 500;
 export async function recall(
   d: SpiegelDeps,
   p: Principal,
@@ -1291,6 +1294,84 @@ export async function recall(
     }
     return { chunks, question, words };
   };
+  const byScore = (a: { score: number }, b: { score: number }) =>
+      b.score - a.score,
+    /** The reranker read it and found nothing in it. */
+    tooLow = (x: (typeof candidates)[number]) =>
+      !!cal &&
+      c.gate.logitFloor !== null &&
+      x.rerank_logit !== null &&
+      x.rerank_logit < c.gate.logitFloor - 1e-6;
+  const writerOf = (m: Row) =>
+      JSON.stringify([
+        m.scope_key,
+        m.source_ref ?? "#" + m.id,
+        m.proposed_by,
+        m.authority === "observed" ? 1 : 0,
+      ]),
+    asideOf = (m: Row) =>
+      asOf !== null && m.valid_from !== null && m.valid_from > asOf
+        ? "scheduled"
+        : m.lifecycle === "open_question" || inferStance(m.body, m) === "open"
+          ? "open"
+          : "";
+  /**
+   * What surrounds the passages the judge reads. `openings` holds how each document begins, which is where most say what
+   * they are, as its own writer put it. A conversation has no such opening; `exchanges` tells which of its exchanges a
+   * turn belongs to when the answer is laid out by exchange.
+   */
+  const settingOf = async (list: Row[], chars: number) => {
+    const docs = unique(
+        list
+          .filter(
+            (m) =>
+              chars > 0 &&
+              m.source_seq !== null &&
+              m.source_ref &&
+              !m.source_ref.startsWith("session:"),
+          )
+          .map(writerOf),
+      ),
+      openings = new Map<string, string>(),
+      exchanges = new Map<number, string>(),
+      asks = [
+        ...(docs.length
+          ? [
+              stmt(
+                "recall.openings",
+                sql`SELECT * FROM (SELECT ${columns}${hiddenBy},row_number() OVER (PARTITION BY j.key ORDER BY m.id) place FROM json_each(${"[" + docs.join(",") + "]"}) j CROSS JOIN sp_memories m ON m.scope_key=json_extract(j.value,'$[0]') AND m.source_ref=json_extract(j.value,'$[1]') AND m.source_seq=0 AND m.proposed_by IS json_extract(j.value,'$[2]') AND (m.authority='observed')=json_extract(j.value,'$[3]') WHERE ${where} AND m.origin NOT IN ('ai','digest','dream')) WHERE place=1`,
+                "visible",
+              ),
+            ]
+          : []),
+        ...(req.frame === "exchange"
+          ? [
+              stmt(
+                "recall.exchange_of",
+                sql`SELECT memory_id id,thread,exchange FROM json_each(${JSON.stringify(list.map((m) => m.id))}) j CROSS JOIN sp_memory_exchange e ON e.memory_id=j.value`,
+              ),
+            ]
+          : []),
+      ];
+    if (asks.length) {
+      const found = await db.batch(asks);
+      explain.d1_round_trips++;
+      for (const m of docs.length ? (found[0]!.rows as Row[]) : []) {
+        const text = scrub(d.privacy, t, m.body);
+        if (text.state === "held" || view(m).injection_warning) continue;
+        const flat = text.text.replace(/\s+/g, " ").trim();
+        openings.set(writerOf(m), flat.slice(...safeSpan(flat, 0, chars)));
+      }
+      if (req.frame === "exchange")
+        for (const x of found.at(-1)!.rows as {
+          id: number;
+          thread: string;
+          exchange: number;
+        }[])
+          exchanges.set(x.id, JSON.stringify([x.thread, x.exchange]));
+    }
+    return { openings, exchanges };
+  };
   /**
    * The document gets the places it won, two at least. The best of the second reading comes first. What the first reading
    * liked best stays right behind it, since the question may be about the document as a whole.
@@ -1326,6 +1407,23 @@ export async function recall(
       x.rule ??= "R6";
     }
   };
+  const staged = (x: (typeof candidates)[number]) => ({
+    id: x.id,
+    m: x.m,
+    legs: x.legs,
+    ln_e: x.ln_e,
+    rerank_logit: x.rerank_logit,
+    rule: isProfileCardRow(x.m) ? null : x.rule,
+    drilled: drilled.has(x.id),
+  });
+  /** The candidates as the gate left them, once the judge has given places to other passages. */
+  let gated: ReturnType<typeof staged>[] | undefined;
+  /** Who gave up a place, by which rule it was held, and who took it. */
+  const moved: {
+    from: (typeof candidates)[number];
+    to: (typeof candidates)[number];
+    rule: (typeof candidates)[number]["rule"];
+  }[] = [];
   if (
     budget &&
     rerank &&
@@ -1360,6 +1458,7 @@ export async function recall(
       list: typeof candidates,
       words: Map<string, number>,
       chars: (place: number) => number,
+      fit: (m: Row) => boolean = () => true,
     ) => {
       const pairs: { id: number; text: string }[] = [];
       let tokens = 0;
@@ -1372,7 +1471,7 @@ export async function recall(
               (x.m.source_seq ?? 0) + offset,
             ]),
           );
-          return m && !["dream", "digest"].includes(m.origin)
+          return m && !["dream", "digest"].includes(m.origin) && fit(m)
             ? m.body
             : undefined;
         };
@@ -1412,6 +1511,127 @@ export async function recall(
       out.degraded.rerank = true;
       return null;
     };
+    /** The judge reads the leading candidates and what else their document offers, and settles the order among them. */
+    const finish = async (
+      second: { chunks: typeof candidates; logits: Map<number, number> } | null,
+    ) => {
+      const f = { ...defaults.rerank.final!, ...c.rerank.final },
+        safe = (m: Row) => !view(m).injection_warning,
+        clear = candidates.filter((x) => !isProfileCardRow(x.m) && safe(x.m)),
+        lead = [
+          ...clear.filter((x) => x.rule).sort(byScore),
+          ...clear
+            .filter((x) => !x.rule && !drilled.has(x.id) && !tooLow(x))
+            .sort(byScore),
+        ].slice(0, f.top);
+      // Nobody sees an order among candidates that all stay out.
+      const seen = req.fill || req.abstain === "off" || lead[0]?.rule;
+      if (!d.judge || !seen || !lead.length || !hasDeadlineRoom(JUDGE_ROOM))
+        return;
+      // While it rests nothing is reserved for it.
+      if (d.judge.ready?.() === false) {
+        failed();
+        return;
+      }
+      const more = (second?.chunks ?? [])
+          .filter((x) => second!.logits.has(x.id) && safe(x.m))
+          .sort((a, b) => second!.logits.get(b.id)! - second!.logits.get(a.id)!)
+          .slice(0, f.extra),
+        line = unique([...lead, ...more]),
+        texts = new Map<number, string>();
+      for (const x of passages(line, weights, () => c.rerank.excerptChars, safe)
+        .pairs)
+        if (!texts.has(x.id)) texts.set(x.id, x.text);
+      const read = line.filter((x) => texts.has(x.id));
+      if (read.length < 2) return;
+      const { openings, exchanges } = await settingOf(
+          read.map((x) => x.m),
+          f.openingChars,
+        ),
+        asking = read.map((x) => ({
+          text: texts.get(x.id)!,
+          opening: openings.get(writerOf(x.m)),
+        })),
+        // Every passage brings the question and its instructions along, and every document its opening once.
+        cost =
+          asking.reduce(
+            (n, x) => n + 120 + estimateQueryTokens(asked + x.text),
+            0,
+          ) +
+          [...openings.values()].reduce(
+            (n, x) => n + estimateQueryTokens(x),
+            0,
+          );
+      explain.d1_round_trips++;
+      if (
+        !hasDeadlineRoom(JUDGE_ROOM) ||
+        !(await reserve(
+          db,
+          s,
+          time,
+          true,
+          Math.ceil(cost * d.judge.tokenCost),
+          1,
+          f.budgetShare,
+        ))
+      )
+        return;
+      const chances = await d.judge.read(
+        asked,
+        asking,
+        deadlineMs === undefined
+          ? undefined
+          : deadlineMs - (globalThis.performance.now() - start),
+      );
+      check(
+        chances.length === read.length &&
+          Array.from(chances).every(
+            (x) => Number.isFinite(x) && x >= 0 && x <= 1,
+          ),
+      );
+      const known = new Set(candidates),
+        // A place goes to a passage of the same kind by the same writer only. So a note beside a document cannot take it
+        // over, an open question does not stand in for a fact, and every exchange of a conversation stays in the answer.
+        owner = (m: Row) =>
+          writerOf(m) +
+          JSON.stringify([m.origin, asideOf(m), exchanges.get(m.id)]),
+        settled = settle(
+          read.map((x, i) => ({
+            id: x.id,
+            source: owner(x.m),
+            score: x.score,
+            admitted: !!x.rule,
+            hidden:
+              !known.has(x) ||
+              drilled.has(x.id) ||
+              (tooLow(x) && req.abstain !== "off"),
+            chance: chances[i]!,
+          })),
+          f.weight,
+        ),
+        leaving = read.filter((x) => x.rule && !settled.get(x.id)!.admitted);
+      gated = candidates.map(staged);
+      for (const [i, x] of read.entries()) {
+        const { score, admitted } = settled.get(x.id)!;
+        if (!known.has(x)) {
+          if (!admitted) continue;
+          drilled.add(x.id);
+          x.rerank_logit = second!.logits.get(x.id)!;
+          items.push(x);
+          candidates.push(x);
+        }
+        if (admitted && !x.rule) {
+          const at = leaving.findIndex((y) => owner(y.m) === owner(x.m)),
+            [from] = leaving.splice(at, 1);
+          moved.push({ from: from!, to: x, rule: from!.rule });
+          x.rule = "R6";
+        }
+        x.score = score;
+        x.judge_chance = chances[i];
+      }
+      for (const { from } of moved) from.rule = null;
+    };
+    let last: (() => Promise<void>) | undefined;
     const reading = pairs.length ? readOn().catch(failed) : null;
     const allowed =
       pairs.length > 0 &&
@@ -1539,11 +1759,14 @@ export async function recall(
             )
               x.rule = "R6";
         if (second) reorder(second.chunks, second.logits);
+        last = () => finish(second);
         if (s.rerank_failures) await breaker(db, time, true);
       } catch {
         out.degraded.rerank = true;
         await breaker(db, time, false);
       }
+    // Its own failure leaves the reranker's order and does not count against the reranker.
+    if (last) await last().catch(failed);
   }
   if (gateV2 && !rerankRan)
     for (const x of candidates)
@@ -1565,26 +1788,17 @@ export async function recall(
           auc: 0.8,
         }
       : null;
-    const stageCands = buildStageCandidates(
-      compiledPlan,
-      candidates
-        .filter((x) => !view(x.m).injection_warning)
-        .map((x) => ({
-          id: x.id,
-          m: x.m,
-          legs: x.legs,
-          ln_e: x.ln_e,
-          rerank_logit: x.rerank_logit,
-          rule: x.rule,
-          drilled: drilled.has(x.id),
-        })),
-      { asOf, includeSuperseded: req.include?.superseded },
-    );
-    const scoredCands = scoreCandidates(stageCands, {
-      weights: c.rrf.w,
-      rrfK: 60,
-      calibration: vnextCal,
-    });
+    const scored = (list: ReturnType<typeof staged>[]) =>
+      scoreCandidates(
+        buildStageCandidates(
+          compiledPlan,
+          list.filter((x) => !view(x.m).injection_warning),
+          { asOf, includeSuperseded: req.include?.superseded },
+        ),
+        { weights: c.rrf.w, rrfK: 60, calibration: vnextCal },
+      );
+    // The judge has no say in whether there is an answer, so this looks at what the gate admitted.
+    const scoredCands = scored(gated ?? candidates.map(staged));
     const decided = decide(compiledPlan, scoredCands, {
       facetPrune: retrievalCfg?.facetPrune ?? true,
       anchorSwap: retrievalCfg?.anchorSwap ?? true,
@@ -1593,9 +1807,18 @@ export async function recall(
       calibration: vnextCal,
       rerankRan,
     });
+    const taken = new Map(
+      scored(moved.map((x) => staged(x.to))).map((x) => [x.id, x]),
+    );
     const packed = pack(compiledPlan, decided, {
       limit,
       highlights: req.highlights ?? retrievalCfg?.highlights ?? false,
+      stead: new Map(
+        moved.flatMap((x) => {
+          const to = taken.get(x.to.id);
+          return to ? [[x.from.id, to] as const] : [];
+        }),
+      ),
     });
     out.status = packed.status;
     out.covered = packed.covered;
@@ -1640,18 +1863,8 @@ export async function recall(
   const tail = req.fill
     ? mmr(
         candidates
-          .filter(
-            (x) =>
-              !x.rule &&
-              !drilled.has(x.id) &&
-              !(
-                cal &&
-                c.gate.logitFloor !== null &&
-                x.rerank_logit !== null &&
-                x.rerank_logit < c.gate.logitFloor - 1e-6
-              ),
-          )
-          .sort((a, b) => b.score - a.score),
+          .filter((x) => !x.rule && !drilled.has(x.id) && !tooLow(x))
+          .sort(byScore),
         c.mmr.lambda,
         60,
       )
@@ -1987,7 +2200,11 @@ export async function recall(
   out.independent_evidence_count = admittedSources.size;
   out.match_confidence = !admittedSources.size
     ? "none"
-    : pass.some((x) => x.rule && !["R4", "R5"].includes(x.rule))
+    : pass.some((x) => {
+          // A place is as sure as what won it.
+          const rule = moved.find((y) => y.to === x)?.rule ?? x.rule;
+          return rule && !["R4", "R5"].includes(rule);
+        })
       ? "strong"
       : "weak";
   return finish(sources.size ? null : "gate");

@@ -616,6 +616,7 @@ if (serve) {
         decision: null,
         vision: null,
         rerank: "external",
+        judge: null,
       });
       const readOnlyTok = (
         await extCall(

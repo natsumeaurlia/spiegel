@@ -9,6 +9,7 @@ export interface SpiegelDeps {
   embedder?: Embedder;
   vectors?: VectorIndex;
   reranker?: Reranker;
+  judge?: Judge;
   generator?: Generator;
   decider?: Generator;
   vision?: VisionAnalyzer;
@@ -258,6 +259,26 @@ export interface Reranker {
    */
   scale?: "logit" | "probability";
   rank(query: string, texts: string[]): Promise<number[]>;
+}
+/**
+ * A stronger and dearer model than the reranker. It reads only the leading candidates, each beside the opening of its
+ * document, because a passage rarely says which document it belongs to.
+ */
+export interface Judge {
+  model: string;
+  /** What one of its tokens costs, in tokens of the reranker. The search budget is charged that much for each. */
+  tokenCost: number;
+  /** False while it rests after failures, so that nothing is reserved for it. */
+  ready?(): boolean;
+  /**
+   * The probability that each passage helps to answer the query. It throws unless it read them all, and gives up after
+   * `ms` when the caller has a deadline.
+   */
+  read(
+    query: string,
+    passages: { text: string; opening?: string }[],
+    ms?: number,
+  ): Promise<number[]>;
 }
 export interface Generator {
   model: string;
@@ -1362,6 +1383,19 @@ export interface SpiegelConfig {
       /** How many more chunks of the leading document to read before choosing among them. 0 turns that off. */
       within?: number;
     };
+    /** The last reading, by `judge` when one is configured. */
+    final?: {
+      /** Leading candidates it reads. 0 turns it off. */
+      top: number;
+      /** Passages of the leading document it reads besides, best of the second reading first. */
+      extra: number;
+      /** Share of the order taken from its probability; the rest is the score of the passage's document. */
+      weight: number;
+      /** Characters of the document's opening shown beside a passage. */
+      openingChars: number;
+      /** Share of the day's search tokens after which it stops, so that the reranker lasts the day. */
+      budgetShare: number;
+    };
   };
   interleave?: { enabled: boolean; perLeg: number };
   knn?: { enabled: boolean; topK: number; minScore: number };
@@ -1449,6 +1483,8 @@ export interface RecallExplain {
     rule: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | null;
     ln_e?: number | null;
     rerank_logit: number | null;
+    /** What the judge gave it, when it read it. */
+    judge_chance?: number;
     excerpt_windows: [number, number][];
   }[];
   gate: {

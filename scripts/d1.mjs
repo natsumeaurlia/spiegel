@@ -254,6 +254,7 @@ try {
       "recall.exchange": "SEARCH x USING COVERING INDEX idx_sp_memory_exchange",
       "recall.drilldown": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.opening": "SEARCH m USING INDEX idx_sp_memories_",
+      "recall.openings": "SEARCH m USING INDEX idx_sp_memories_",
       "recall.within": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.profile_cards": "SEARCH ",
       "session.search": "SEARCH t USING INTEGER PRIMARY KEY",

@@ -525,3 +525,98 @@ test("mrlSlice preserves full-dim values, L2-renormalizes on reduction, rejects 
     );
   }
 });
+
+test("Clef reads a few passages a request, those of one document together", async () => {
+  const calls: { model: string; input: any }[] = [];
+  const judge = (run: (input: any) => unknown) =>
+    service(
+      env({
+        SPIEGEL_JUDGE_MODEL: "@cf/cloudflare/clef-flash",
+        AI: {
+          async run(model, input) {
+            calls.push({ model, input });
+            return run(input);
+          },
+        },
+      }),
+    ).deps.judge!;
+  const byText = (input: any) => ({
+    answers: Object.fromEntries(
+      Object.entries(input.state.passages).map(([k, x]: any) => [
+        k,
+        { type: "noul", noul: Number(x.text) / 100 },
+      ]),
+    ),
+  });
+  expect(service(env()).deps.judge).toBeUndefined();
+  for (const SPIEGEL_JUDGE_MODEL of ["toString", "clef-flash"])
+    expect(
+      service(env({ SPIEGEL_JUDGE_MODEL, AI: { run: async () => ({}) } })).deps
+        .judge,
+    ).toBeUndefined();
+  const list = [
+    { text: "10", opening: "A" },
+    { text: "20", opening: "B" },
+    { text: "30" },
+    { text: "40", opening: "A" },
+    { text: "50", opening: "B" },
+    { text: "60", opening: "A" },
+  ];
+  expect(await judge(byText).read("why?", list)).toEqual([
+    0.1, 0.2, 0.3, 0.4, 0.5, 0.6,
+  ]);
+  expect(calls.map((x) => x.input.state)).toEqual([
+    {
+      query: "why?",
+      document_openings: { d1: "A", d2: "B" },
+      passages: {
+        p1: { document: "d1", text: "10" },
+        p2: { document: "d1", text: "40" },
+        p3: { document: "d1", text: "60" },
+        p4: { document: "d2", text: "20" },
+      },
+    },
+    {
+      query: "why?",
+      document_openings: { d1: "B" },
+      passages: { p1: { document: "d1", text: "50" }, p2: { text: "30" } },
+    },
+  ]);
+  expect(calls[1]!.input.model).toBe("clef-flash");
+  expect(calls[1]!.input.questions).toEqual({
+    p1: {
+      type: "noul",
+      instructions:
+        "Does passage p1 contain information that helps answer the query?",
+    },
+    p2: {
+      type: "noul",
+      instructions:
+        "Does passage p2 contain information that helps answer the query?",
+    },
+  });
+  // Some answers are no answer, and a caller in a hurry does not wait the usual time.
+  const half = judge((input) => {
+      if (input.state.passages.p3) throw new Error("busy");
+      return byText(input);
+    }),
+    slow = judge(() => new Promise(() => {}));
+  const from = performance.now();
+  // Its hurry is no failure of the model.
+  for (let i = 0; i < 3; i++)
+    await expect(slow.read("why?", list, 20)).rejects.toThrow();
+  expect(performance.now() - from).toBeLessThan(500);
+  expect(slow.ready!()).toBe(true);
+  // Three failures in a row, and it rests. An answer in between starts the count again.
+  const odd = [7, null, "0.5"].map((noul) =>
+    judge(() => ({ answers: { p1: { noul } } })),
+  );
+  await expect(half.read("why?", list)).rejects.toThrow();
+  await expect(odd[0]!.read("why?", list)).rejects.toThrow();
+  await judge(byText).read("why?", list);
+  await expect(odd[1]!.read("why?", list.slice(0, 1))).rejects.toThrow();
+  await expect(odd[2]!.read("why?", list.slice(0, 1))).rejects.toThrow();
+  expect(judge(byText).ready!()).toBe(true);
+  await expect(half.read("why?", list)).rejects.toThrow();
+  expect(judge(byText).ready!()).toBe(false);
+});

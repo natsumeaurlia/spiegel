@@ -25,6 +25,7 @@
     "SPIEGEL_EMBEDDING_MODEL": "@cf/google/embeddinggemma-2",
     "SPIEGEL_RERANK_MODEL": "@cf/baai/bge-reranker-base",
     "SPIEGEL_RERANK_SCALE": "probability",
+    "SPIEGEL_JUDGE_MODEL": "@cf/cloudflare/clef-flash",
   },
   "secrets": { "required": ["SETUP_TOKEN"] },
   "observability": { "enabled": true },

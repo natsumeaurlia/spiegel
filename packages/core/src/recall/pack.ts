@@ -306,6 +306,8 @@ function selectByShape(
 export interface PackOptions {
   limit?: number;
   highlights?: boolean;
+  /** Passages that gave up their place after the decision, and who took it. The lane shows the one who took it. */
+  stead?: ReadonlyMap<number, ScoredCand>;
 }
 
 export interface PackedRecall {
@@ -344,12 +346,27 @@ export function pack(
       ? decision.evidence
       : decision.evidence.filter((c) => !chosenIds.has(c.id));
 
-  const packedEvidence = chosenEvidence.map((c) =>
+  const gave = new Map<number, ScoredCand>(),
+    relieve = (list: ScoredCand[], present: ReadonlySet<number>) =>
+      list.map((c) => {
+        const to = opts.stead?.get(c.id);
+        if (!to || present.has(to.id)) return c;
+        gave.set(to.id, c);
+        return to;
+      }),
+    evidence = relieve(chosenEvidence, chosenIds),
+    rest = [...demoted, ...decision.context].slice(0, limit),
+    context = relieve(
+      rest.map((c) => gave.get(c.id) ?? c),
+      new Set([...evidence, ...rest].map((c) => c.id)),
+    );
+
+  const packedEvidence = evidence.map((c) =>
     toPackedItem(c, "evidence", facetUnits, { highlights }),
   );
-  const packedContext = [...demoted, ...decision.context]
-    .slice(0, limit)
-    .map((c) => toPackedItem(c, "context", facetUnits, { highlights: false }));
+  const packedContext = context.map((c) =>
+    toPackedItem(c, "context", facetUnits, { highlights: false }),
+  );
   const packedScheduled = decision.scheduled.map((c) =>
     toPackedItem(c, "scheduled", facetUnits, { highlights: false }),
   );

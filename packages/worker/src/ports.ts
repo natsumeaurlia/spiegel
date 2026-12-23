@@ -7,6 +7,7 @@ import {
   check,
   withPreset,
   type CellMode,
+  type Judge,
   type SpiegelDeps,
 } from "@natsumeaurlia/spiegel-core";
 import { createCellBridge } from "@natsumeaurlia/spiegel-cell/bridge";
@@ -53,6 +54,8 @@ export interface Env {
   /** Optional external reranker endpoint (HTTPS, or HTTP for loopback). Unset uses Workers AI. */
   SPIEGEL_RERANK_URL?: string;
   SPIEGEL_RERANK_TOKEN?: string;
+  /** A Clef model that reads the leading candidates of a reranked recall last. Unset leaves the reranker's order. */
+  SPIEGEL_JUDGE_MODEL?: string;
   /** `free` fits the Workers Free plan: smaller cron batches, shared Vectorize namespaces and 256 dimensions. */
   SPIEGEL_TIER?: "paid" | "free";
   /** 128, 256, 512 or 768: the leading dimensions an embedding keeps. Must match the Vectorize index. */
@@ -81,6 +84,110 @@ export function mrlSlice(vec: number[], dims: number): Float32Array {
     for (let i = 0; i < dims; i++) out[i] /= norm;
   }
   return out;
+}
+/** What a token of each Clef model costs in tokens of bge-reranker-base (Workers AI pricing on 2026-12-23). */
+const CLEF_COST: Record<string, number> = {
+  "@cf/cloudflare/clef-flash": 3455 / 283,
+  "@cf/cloudflare/clef-omni": 13636 / 283,
+  "@cf/cloudflare/clef": 21818 / 283,
+  "@cf/cloudflare/clef-2": 21818 / 283,
+};
+/**
+ * Clef as the judge. A request holds a few passages, those of one document together: passages read side by side are told
+ * apart as well as one by one, and a recall stays within the six connections a Worker may open at a time.
+ */
+const CLEF_GROUP = 4;
+/** How long a request may take, in ms. */
+const CLEF_WAIT = 1500;
+/** After three failed readings in a row this isolate stops asking for a while, so an outage does not slow every recall. */
+const clefRest = { failures: 0, until: 0 };
+function clef(ai: NonNullable<Env["AI"]>, model: string): Judge {
+  return {
+    model,
+    tokenCost: CLEF_COST[model]!,
+    ready: () => Date.now() >= clefRest.until,
+    async read(query, passages, ms = Infinity) {
+      const met = new Map<string, number>(),
+        placeOf = (i: number) => {
+          const { opening } = passages[i]!;
+          if (!opening) return i;
+          if (!met.has(opening)) met.set(opening, i);
+          return met.get(opening)!;
+        },
+        places = passages.map((_, i) => placeOf(i)),
+        order = passages
+          .map((_, i) => i)
+          .sort((a, b) => places[a]! - places[b]! || a - b),
+        chances = passages.map(() => 0);
+      const ask = async (group: number[]) => {
+        const openings = [
+            ...new Set(group.flatMap((i) => passages[i]!.opening || [])),
+          ],
+          state = {
+            query,
+            ...(openings.length
+              ? {
+                  document_openings: Object.fromEntries(
+                    openings.map((x, k) => ["d" + (k + 1), x]),
+                  ),
+                }
+              : {}),
+            passages: Object.fromEntries(
+              group.map((i, k) => {
+                const { text, opening } = passages[i]!;
+                return [
+                  "p" + (k + 1),
+                  opening
+                    ? { document: "d" + (openings.indexOf(opening) + 1), text }
+                    : { text },
+                ];
+              }),
+            ),
+          },
+          // The wording the development questions were judged with. Another wording needs another measurement.
+          questions = Object.fromEntries(
+            group.map((_, k) => [
+              "p" + (k + 1),
+              {
+                type: "noul",
+                instructions: `Does passage p${k + 1} contain information that helps answer the query?`,
+              },
+            ]),
+          ),
+          { answers } = (await timed(
+            ai.run(model, {
+              model: model.split("/").at(-1),
+              state,
+              questions,
+            }),
+            Math.min(CLEF_WAIT, ms),
+          )) as { answers: Record<string, { noul: number }> };
+        for (const [k, i] of group.entries()) {
+          const p = answers["p" + (k + 1)]!.noul;
+          check(Number.isFinite(p) && p >= 0 && p <= 1);
+          chances[i] = p;
+        }
+      };
+      const groups = [];
+      for (let i = 0; i < order.length; i += CLEF_GROUP)
+        groups.push(order.slice(i, i + CLEF_GROUP));
+      try {
+        // An order made from some of the answers would say more about which requests failed.
+        await Promise.all(groups.map(ask));
+      } catch (e) {
+        // A caller in a hurry says nothing about the model.
+        const hurried =
+          ms < CLEF_WAIT && e instanceof Error && e.message === "TIMEOUT";
+        if (!hurried && ++clefRest.failures >= 3) {
+          clefRest.failures = 0;
+          clefRest.until = Date.now() + 300_000;
+        }
+        throw e;
+      }
+      clefRest.failures = 0;
+      return chances;
+    },
+  };
 }
 function validateRerankUrl(raw: string): string | null {
   try {
@@ -501,6 +608,9 @@ export function service(
       },
     };
   }
+  const judge = e.SPIEGEL_JUDGE_MODEL;
+  // Optional like the reranker: a name it does not know leaves it off, and the settings show that there is none.
+  if (ai && judge && Object.hasOwn(CLEF_COST, judge)) d.judge = clef(ai, judge);
   if (v)
     d.vectors = {
       async query(values, o) {
@@ -583,6 +693,7 @@ export function service(
       decision: ai ? dec : null,
       vision: ai ? vis : null,
       rerank: d.reranker?.model ?? null,
+      judge: d.judge?.model ?? null,
     },
   };
 }
