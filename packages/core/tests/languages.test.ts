@@ -452,3 +452,14 @@ test("records that only share a Latin name have no vote on the language of a que
   for (const q of ["API 認証方法", "認証方法"])
     expect((await s.ask(q)).explain!.query.language).toBe("ja");
 });
+
+test("what the judge lets in is the evidence, and not a passage the reranker liked better", async () => {
+  const s = await boot(notes, (x) => (x.includes("金庫") ? 0.93 : 0.12), {
+      logit: (x) => (x.includes("金庫") ? -9 : -3),
+    }),
+    r = await s.ask("予備のキーの保管場所と倉庫の入り方を教えて");
+  expect(r.memories.map((m) => m.body)).toEqual([notes[0]!]);
+  expect(r.lanes!.evidence.map((x) => x.id)).toEqual(
+    r.memories.map((m) => m.id),
+  );
+});
