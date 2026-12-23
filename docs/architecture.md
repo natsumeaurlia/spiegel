@@ -66,6 +66,8 @@ The second reading also takes the chunks of that document which a leg or the dri
 
 The second reading counts its tokens by script, 0.35 for a Latin character and 0.6 for a Chinese, Japanese or Korean one, both for `rerank.tokens` and for what it reserves of the day's budget. The first reading counts 0.75 for any character, which is about three times too much in English and stopped the second reading before the document was through. `rerank.drilldown.tokensByScript: false` goes back to that count.
 
+Two orders decide which chunks of the second reading come first: the reranker's, and BM25 over the words of the question that do not name the document, joined by reciprocal rank. The word order also decides which chunks the reranker gets when there are more than it can take. The lookup itself still matches all words of the question, because the ones that name the document are known only once its opening is read. The words cost no query and no model call. `rerank.drilldown.words: false` leaves the order to the reranker.
+
 ### Evidence gate
 
 The evidence gate separates strict admission from background context:

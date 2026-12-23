@@ -1392,6 +1392,8 @@ export interface SpiegelConfig {
       leftOver?: boolean;
       /** Count the tokens of the second reading by script. Otherwise every character costs 0.75, three times too much in English. */
       tokensByScript?: boolean;
+      /** Order the second reading by the words of the question that do not name the document as well as by the reranker. */
+      words?: boolean;
     };
     /** The last reading, by `judge` when one is configured. */
     final?: {

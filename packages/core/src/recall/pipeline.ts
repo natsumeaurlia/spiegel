@@ -60,6 +60,8 @@ import {
   safeSpan,
   interleaveTop,
   leadingSource,
+  wordScores,
+  joinOrders,
   type Legs,
   type Hit,
   type Detail,
@@ -1297,7 +1299,16 @@ export async function recall(
         }).map((x) => ({ ...x, rule: null })),
       );
     }
-    return { chunks, question, words };
+    // The name of the document is all over it, so only the other words tell its chunks apart.
+    const held = dd.words
+      ? wordScores(
+          chunks.map((x) => ({ id: x.id, tokens: x.m.body_tokens ?? "" })),
+          words,
+        )
+      : null;
+    if (held)
+      chunks.sort((a, b) => held.get(b.id)! - held.get(a.id)! || a.id - b.id);
+    return { chunks, question, words, held };
   };
   const byScore = (a: { score: number }, b: { score: number }) =>
       b.score - a.score,
@@ -1377,18 +1388,24 @@ export async function recall(
     }
     return { openings, exchanges };
   };
+  /** The second reading: its chunks, what the reranker made of them, and the scores that order them. */
+  type Second = {
+    chunks: typeof candidates;
+    logits: Map<number, number>;
+    order: Map<number, number>;
+  };
   /**
    * The document gets the places it won, two at least. The best of the second reading comes first. What the first reading
    * liked best stays right behind it, since the question may be about the document as a whole.
    */
-  const reorder = (chunks: typeof candidates, logits: Map<number, number>) => {
+  const reorder = ({ chunks, logits, order: by }: Second) => {
     const known = new Set(candidates),
       won = chunks
         .filter((x) => known.has(x) && x.rule)
         .sort((a, b) => b.score - a.score),
       order = chunks
         .filter((x) => logits.has(x.id))
-        .sort((a, b) => logits.get(b.id)! - logits.get(a.id)!);
+        .sort((a, b) => by.get(b.id)! - by.get(a.id)!);
     if (!won.length || !order.length) return;
     const places = won.map((x) => x.score),
       last = places.at(-1)!,
@@ -1524,9 +1541,7 @@ export async function recall(
       return null;
     };
     /** The judge reads the leading candidates and what else their document offers, and settles the order among them. */
-    const finish = async (
-      second: { chunks: typeof candidates; logits: Map<number, number> } | null,
-    ) => {
+    const finish = async (second: Second | null) => {
       const f = { ...defaults.rerank.final!, ...c.rerank.final },
         safe = (m: Row) => !view(m).injection_warning,
         clear = candidates.filter((x) => !isProfileCardRow(x.m) && safe(x.m)),
@@ -1552,7 +1567,7 @@ export async function recall(
               safe(x.m) &&
               !(f.beside && lead.includes(x)),
           )
-          .sort((a, b) => second!.logits.get(b.id)! - second!.logits.get(a.id)!)
+          .sort((a, b) => second!.order.get(b.id)! - second!.order.get(a.id)!)
           .slice(0, f.extra),
         line = unique([...lead, ...more]),
         texts = new Map<number, string>();
@@ -1700,7 +1715,12 @@ export async function recall(
           explain.d1_round_trips++;
           const cost = more.tokens + r.question.length;
           if (!(await reserve(db, s, time, true, cost, 1))) return null;
-          return { ...r, logits: await judge(r.question, more.pairs) };
+          const logits = await judge(r.question, more.pairs);
+          return {
+            chunks: r.chunks,
+            logits,
+            order: r.held ? joinOrders(logits, r.held) : logits,
+          };
         };
         const [best, second] = await Promise.all([
           judge(asked, pairs),
@@ -1780,7 +1800,7 @@ export async function recall(
                 Math.max(anchor - logitBand, logitNear ?? -Infinity)
             )
               x.rule = "R6";
-        if (second) reorder(second.chunks, second.logits);
+        if (second) reorder(second);
         last = () => finish(second);
         if (s.rerank_failures) await breaker(db, time, true);
       } catch {

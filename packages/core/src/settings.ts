@@ -89,6 +89,7 @@ export const defaults: SpiegelConfig = {
       passages: 80,
       leftOver: true,
       tokensByScript: true,
+      words: true,
     },
     final: {
       top: 8,

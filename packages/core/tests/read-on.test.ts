@@ -10,6 +10,7 @@ import {
   type SpiegelDeps,
 } from "../src";
 import { sqlite } from "../src/drivers/sqlite";
+import { joinOrders, wordScores } from "../src/recall/ranking";
 import { queryTerms, withoutNames } from "../src/text";
 
 const owner: Principal = {
@@ -21,7 +22,7 @@ const owner: Principal = {
 /** A store whose reranker likes the passages that hold the most of the question's words. */
 async function boot(within?: number, drilldown = {}, rerank = {}) {
   const calls: { question: string; texts: string[] }[] = [],
-    broken = { again: false, slow: 0 };
+    broken = { again: false, slow: 0, blind: false };
   const raw = sqlite(new Database(":memory:"));
   await ensureSchema(raw);
   const db: typeof raw = {
@@ -57,6 +58,7 @@ async function boot(within?: number, drilldown = {}, rerank = {}) {
       rank: async (question, texts) => {
         calls.push({ question, texts });
         if (broken.again && calls.length > 1) throw new Error("down");
+        if (broken.blind && calls.length > 1) return texts.map(() => 1);
         const words = queryTerms(question).body;
         return texts.map((x) => {
           const held = new Set(queryTerms(x).body);
@@ -408,3 +410,57 @@ test("a long document is read further than one ordinary call reaches", async () 
   expect(wide).toBeGreaterThan(defaults.rerank.max);
   expect(wide).toBeLessThanOrEqual(80);
 });
+
+test("words are worth their weight, less in a long text, and two orders join by rank", () => {
+  const words = new Map([
+      ["late", 3],
+      ["day", 1],
+    ]),
+    by = wordScores(
+      [
+        { id: 1, tokens: "day of the shelf" },
+        { id: 2, tokens: "late " + "shelf ".repeat(40) },
+        { id: 3, tokens: "late of the shelf" },
+        { id: 4, tokens: "nothing here at all" },
+      ],
+      words,
+    );
+  expect([...by].sort((a, b) => b[1] - a[1]).map(([id]) => id)).toEqual([
+    3, 2, 1, 4,
+  ]);
+  expect(by.get(4)).toBe(0);
+  expect(wordScores([], words).size).toBe(0);
+  const joined = joinOrders(
+    new Map([
+      [1, 0.9],
+      [2, 0.8],
+      [3, 0.1],
+    ]),
+    new Map([
+      [2, 5],
+      [3, 4],
+      [9, 9],
+    ]),
+  );
+  expect([...joined].sort((a, b) => b[1] - a[1]).map(([id]) => id)).toEqual([
+    2, 1, 3,
+  ]);
+});
+
+for (const [lang, t] of [
+  ["English", EN],
+  ["Japanese", JA],
+] as const)
+  test(`the words beside the name find the answer when the reranker cannot (${lang})`, async () => {
+    const first = async (words: boolean) => {
+      const s = await boot(undefined, { words });
+      s.broken.blind = true;
+      const answer = await shelf(s, t),
+        res = await s.ask(t.ask);
+      expect(s.calls).toHaveLength(2);
+      return res.memories[0]!.id === answer;
+    };
+    expect(await first(true)).toBe(true);
+    // Without the words a tie decides, and that is no answer to rely on.
+    if (t === EN) expect(await first(false)).toBe(false);
+  });
