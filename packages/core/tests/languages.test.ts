@@ -1,0 +1,233 @@
+import { Database } from "bun:sqlite";
+import { test, expect } from "bun:test";
+import {
+  createSpiegel,
+  defaultPrivacy,
+  defaults,
+  ensureSchema,
+  keysetPolicy,
+  type Principal,
+  type SpiegelDeps,
+} from "../src";
+import { sqlite } from "../src/drivers/sqlite";
+import { inLanguage } from "../src/settings";
+import { isJapanese, mostlyJapanese } from "../src/text";
+
+const owner: Principal = {
+  kind: "owner",
+  ref: "owner",
+  scopeKeys: ["space"],
+};
+
+/** The two models the defaults for Japanese are measured with. `chance` is what the judge says of a passage. */
+async function boot(
+  bodies: string[],
+  chance: (text: string) => number,
+  {
+    config = {},
+    logit = () => -3,
+    judge = "@cf/cloudflare/clef-flash",
+  }: {
+    config?: SpiegelDeps["config"];
+    logit?: (text: string) => number;
+    judge?: string;
+  } = {},
+) {
+  const asked: string[][] = [],
+    db = sqlite(new Database(":memory:"));
+  await ensureSchema(db);
+  const api = createSpiegel({
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+    config: { graph: { ...defaults.graph, T: 0 }, ...config },
+    reranker: {
+      model: "@cf/baai/bge-reranker-base",
+      scale: "logit",
+      rank: async (_, texts) => texts.map(logit),
+    },
+    judge: {
+      model: judge,
+      tokenCost: 12,
+      read: async (_, passages) => {
+        asked.push(passages.map((x) => x.text));
+        return passages.map((x) => chance(x.text));
+      },
+    },
+  });
+  await api.admin.updateSettings(owner, {
+    enabled: true,
+    ai_enabled: true,
+    consent_at: 1,
+    daily_calls: 100,
+    search_daily_calls: 1000,
+    daily_tokens: 100000,
+    search_daily_tokens: 1000000,
+    rerank_mode: "on",
+  });
+  for (const [i, body] of bodies.entries())
+    await api.retain(owner, { scope: "space", body, source: { ref: "n" + i } });
+  const ask = (query: string, more = {}) =>
+    api.recall(owner, { query, scope: ["space"], explain: true, ...more });
+  return { db, ask, asked };
+}
+const notes = [
+  "倉庫の鍵は受付の金庫に入れてある。予備は二階の棚に置いた。",
+  "倉庫の床は毎週金曜日に業者が掃除する。",
+  "鍵を失くしたときは総務に電話して、番号を伝える。",
+  "庭の水やりは朝と夕方に一回ずつ行う。",
+  "会議室の予約は前日までに済ませておくこと。",
+  "コーヒー豆は駅前の店で買っている。",
+  "業者の連絡先は受付の掃除当番表にある。",
+];
+
+test("a question is Japanese by its characters, and undecided when they could be Chinese", () => {
+  for (const q of [
+    "鍵はどこ",
+    "サーバー",
+    "deploy の手順",
+    "ﾃﾞﾌﾟﾛｲ",
+    "発注手順",
+  ])
+    expect(isJapanese(q)).toBe(true);
+  for (const q of [
+    "where is the key?",
+    "钥匙在哪里",
+    "这位约翰・史密斯是谁",
+    "foo・bar",
+    "這個怎麼用",
+    "열쇠",
+    "",
+  ])
+    expect(isJapanese(q)).toBe(false);
+  // The same characters in both languages.
+  for (const q of ["会社案内", "東京大学", "Kubernetes 更新方法"])
+    expect(isJapanese(q)).toBeNull();
+  expect(mostlyJapanese(["倉庫 の 鍵", "東京 大学", "かぎ"])).toBe(true);
+  expect(mostlyJapanese(["东京 大学", "東京 大学", "かぎ"])).toBe(false);
+  expect(mostlyJapanese([])).toBe(false);
+});
+
+test("a language replaces defaults and never what the owner chose", () => {
+  const ja = defaults.languages!.ja!,
+    weight = ja.rerankWeight!["bge-reranker-base"]!,
+    bge = "@cf/baai/bge-reranker-base";
+  const c = inLanguage(defaults, "ja", bge);
+  expect(c.fusion.a.dense).toBe(ja.dense!);
+  expect(c.rerank.weight).toBe(weight);
+  expect(c.fusion.a.body).toBe(defaults.fusion.a.body);
+  // What was measured with one reranker does not apply to another, or to none.
+  for (const other of ["bge-reranker-v2-m3", undefined])
+    expect(inLanguage(defaults, "ja", other).rerank).toBe(defaults.rerank);
+  expect(inLanguage(defaults, "zh", bge)).toBe(defaults);
+  const off = { ...defaults, languages: {} };
+  expect(inLanguage(off, "ja", bge)).toBe(off);
+  const own = {
+      ...defaults,
+      fusion: { ...defaults.fusion, a: { ...defaults.fusion.a, dense: 0.4 } },
+      rerank: { ...defaults.rerank, weight: 0.9 },
+    },
+    kept = inLanguage(own, "ja", bge);
+  expect(kept.fusion.a.dense).toBe(0.4);
+  expect(kept.rerank.weight).toBe(0.9);
+});
+
+test("in Japanese the judge lets in what the gate left out", async () => {
+  const answer = (x: string) => (x.includes("金庫") ? 0.93 : 0.3),
+    query = "予備のキーの保管場所と倉庫の入り方を教えて",
+    logit = () => -9;
+  const s = await boot(notes, answer, { logit }),
+    r = await s.ask(query);
+  expect(s.asked).toHaveLength(1);
+  expect(r.explain!.query.language).toBe("ja");
+  expect(r.memories.map((m) => m.body)).toEqual([notes[0]!]);
+  expect(r.memories[0]!.evidence).toBe("judge");
+  expect(r.explain!.results.find((x) => x.rule === "R7")!.judge_chance).toBe(
+    0.93,
+  );
+  // The choice can be turned off in the stored settings as well.
+  await s.db.run(
+    "UPDATE sp_settings SET config_json=json_set(config_json,'$.languages',json('{}'))",
+  );
+  const stored = await s.ask(query);
+  expect(stored.explain!.query.language).toBe("ja");
+  expect(stored.memories).toEqual([]);
+  // One step below the threshold, another judge, and the choice turned off.
+  for (const [chance, more] of [
+    [(x: string) => (x.includes("金庫") ? 0.79 : 0.3), {}],
+    [answer, { judge: "@cf/cloudflare/clef" }],
+    [answer, { config: { languages: {} } }],
+  ] as const) {
+    const o = await boot(notes, chance, { logit, ...more });
+    expect((await o.ask(query)).memories).toEqual([]);
+  }
+});
+
+test("in Japanese a judge that finds no answer keeps the recall silent", async () => {
+  const query = "倉庫の床の掃除を頼む業者の料金はいくら？",
+    logit = () => 3;
+  const open = await boot(notes, () => 0.3, { logit }),
+    shut = await boot(notes, () => 0.05, { logit });
+  expect((await open.ask(query)).memories.length).toBeGreaterThan(0);
+  const r = await shut.ask(query, { fill: 3 });
+  expect(r.memories).toEqual([]);
+  expect(r.status).not.toBe("grounded");
+  // What was found is still there for a caller that asks for it.
+  expect(r.context!.length).toBeGreaterThan(0);
+  const off = await boot(notes, () => 0.05, {
+    logit,
+    config: { languages: {} },
+  });
+  expect((await off.ask(query)).memories.length).toBeGreaterThan(0);
+  // A memory with every word of the question speaks for itself.
+  expect(
+    (await shut.ask("倉庫 金曜日 業者 掃除")).memories.map((m) => m.body),
+  ).toContain(notes[1]!);
+});
+
+test("English and Chinese questions keep the gate, and nothing is read for them in vain", async () => {
+  const english = [
+      "The spare key of the warehouse is in the safe at the front desk.",
+      "The garden is watered in the morning and in the evening.",
+      "Meeting rooms are booked one day ahead.",
+      "Coffee comes from the shop at the station.",
+    ],
+    chinese = [
+      "仓库的备用钥匙放在前台的保险柜里。",
+      "花园每天早上和晚上各浇水一次。",
+      "会议室需要提前一天预订。",
+      "咖啡豆是在车站前的商店买的。",
+    ];
+  for (const [bodies, silent, found] of [
+    [english, "zebra crossing timetable", "spare key of the warehouse"],
+    [chinese, "斑马线时间表怎么查", "仓库的备用钥匙在哪里"],
+  ] as const) {
+    const run = async (config: SpiegelDeps["config"]) => {
+      const s = await boot([...bodies], () => 0.95, { config, logit: () => 2 }),
+        a = await s.ask(silent),
+        n = s.asked.length,
+        b = await s.ask(found);
+      return {
+        n,
+        a: a.memories.map((m) => m.body),
+        b: b.memories.map((m) => [m.body, m.evidence, m.score.toFixed(5)]),
+        language: [a.explain!.query.language, b.explain!.query.language],
+      };
+    };
+    const now = await run({});
+    expect(now).toEqual(await run({ languages: {} }));
+    expect(now.b.length).toBeGreaterThan(0);
+    expect(now.language).toEqual([null, null]);
+  }
+});
+
+test("a question without kana takes the language of the records that hold its words", async () => {
+  const s = await boot(notes, () => 0.5, { logit: () => 2 }),
+    zh = await boot(
+      ["仓库入口在东京。", "会議室 案内 東京。", "金庫 番号 東京。"],
+      () => 0.5,
+      { logit: () => 2 },
+    );
+  expect((await s.ask("倉庫 金庫")).explain!.query.language).toBe("ja");
+  expect((await zh.ask("東京 金庫")).explain!.query.language).toBeNull();
+});

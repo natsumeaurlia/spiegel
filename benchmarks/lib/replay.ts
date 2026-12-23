@@ -26,7 +26,7 @@ export interface ReplayCandidate {
   convex: number;
   ln_e: number | null;
   rerank_logit: number | null;
-  rule: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | null;
+  rule: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | "R7" | null;
   legs: ReplayLeg[];
   coverage?: number;
   lone_ident?: boolean;

@@ -37,7 +37,14 @@ import {
 import { now, scopeClause, clean } from "../store";
 import { detectInstructionInjection } from "../poisoning";
 import { tagPlan } from "../tags";
-import { normTag, queryTerms, unique, withoutNames } from "../text";
+import {
+  isJapanese,
+  mostlyJapanese,
+  normTag,
+  queryTerms,
+  unique,
+  withoutNames,
+} from "../text";
 import { parseTimeIntent } from "../time";
 import { settle } from "./final";
 import {
@@ -47,6 +54,7 @@ import {
   reserve,
   breaker,
   calibrationKey,
+  inLanguage,
   logit,
   type SettingsRow,
 } from "../settings";
@@ -114,6 +122,7 @@ const ruleEvidence = {
   R4: "joint",
   R5: "graph",
   R6: "rerank",
+  R7: "judge",
 } as const;
 const countTokens = (s?: string) => (s ? s.split(" ").length : 0);
 export interface SearchOptions {
@@ -429,9 +438,9 @@ export async function recall(
     batch = await db.batch(base);
   }
   explain.d1_round_trips++;
-  const s = unpack(batch[0].rows[0] as SettingsRow, d),
-    c = s.config,
-    n = Number((batch[1].rows[0] as { n: number }).n) || 1,
+  const s = unpack(batch[0].rows[0] as SettingsRow, d);
+  let c = s.config;
+  const n = Number((batch[1].rows[0] as { n: number }).n) || 1,
     scopeStats = (batch[2].rows[0] as {
       docs: number;
       tokens: number;
@@ -500,6 +509,7 @@ export async function recall(
       (x) => [x.term, x.doc],
     ),
   );
+  const japanese = isJapanese(req.query);
   const hasIdf = n >= 4 && !!batch[base.length] && c.fts5vocab;
   const gateV2 =
     hasIdf &&
@@ -609,7 +619,7 @@ export async function recall(
     if (ft)
       add(
         leg!,
-        sql`SELECT m.id,-f.rank score${raw(lazy ? ",f.ident_tokens,f.body_tokens" : "")} FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${ft} AND ${where} ORDER BY f.rank LIMIT ${c.gate.listK}`,
+        sql`SELECT m.id,-f.rank score${raw(lazy || japanese === null ? ",f.ident_tokens,f.body_tokens" : "")} FROM sp_memory_fts f CROSS JOIN sp_memories m ON m.id=f.rowid WHERE sp_memory_fts MATCH ${ft} AND ${where} ORDER BY f.rank LIMIT ${c.gate.listK}`,
       );
   if (Object.keys(tags.weights).length)
     add(
@@ -928,6 +938,18 @@ export async function recall(
       }
     }
   }
+  // What the records that hold its words are written in tells a question without kana from a Chinese one.
+  const language =
+    (japanese ??
+    mostlyJapanese([...lexical.values()].map((x) => x.body_tokens ?? "")))
+      ? "ja"
+      : null;
+  explain.query.language = language;
+  if (language) c = inLanguage(c, language, d.reranker?.model);
+  const trust =
+    language && d.judge
+      ? c.languages?.[language]?.judge?.[calibrationKey(d.judge.model)]
+      : undefined;
   const gap = classifyDense(
     (legs.dense ?? []).map((x) => x.score),
     n,
@@ -1418,6 +1440,8 @@ export async function recall(
   });
   /** The candidates as the gate left them, once the judge has given places to other passages. */
   let gated: ReturnType<typeof staged>[] | undefined;
+  /** The judge found no answer in what it read. */
+  let refused = false;
   /** Who gave up a place, by which rule it was held, and who took it. */
   const moved: {
     from: (typeof candidates)[number];
@@ -1524,8 +1548,8 @@ export async function recall(
             .filter((x) => !x.rule && !drilled.has(x.id) && !tooLow(x))
             .sort(byScore),
         ].slice(0, f.top);
-      // Nobody sees an order among candidates that all stay out.
-      const seen = req.fill || req.abstain === "off" || lead[0]?.rule;
+      // Nobody sees an order among candidates that all stay out, unless the judge may let one in.
+      const seen = req.fill || req.abstain === "off" || lead[0]?.rule || trust;
       if (!d.judge || !seen || !lead.length || !hasDeadlineRoom(JUDGE_ROOM))
         return;
       // While it rests nothing is reserved for it.
@@ -1589,10 +1613,30 @@ export async function recall(
             (x) => Number.isFinite(x) && x >= 0 && x <= 1,
           ),
       );
-      const known = new Set(candidates),
-        // A place goes to a passage of the same kind by the same writer only. So a note beside a document cannot take it
-        // over, an open question does not stand in for a fact, and every exchange of a conversation stays in the answer.
-        owner = (m: Row) =>
+      const known = new Set(candidates);
+      if (trust) {
+        for (const [i, x] of read.entries())
+          if (!x.rule && chances[i]! >= trust.admit) {
+            if (!known.has(x)) {
+              x.rerank_logit = second!.logits.get(x.id)!;
+              x.score = 0;
+              items.push(x);
+              candidates.push(x);
+              known.add(x);
+            }
+            drilled.delete(x.id);
+            x.rule = "R7";
+          }
+        // A tag names the memory and a memory with every word of the question speaks for itself, so those stay.
+        if (Math.max(...chances) < trust.refuse) {
+          for (const x of candidates)
+            if (x.rule !== "R1" && x.cov < 0.95) x.rule = null;
+          refused = !candidates.some((x) => x.rule);
+        }
+      }
+      // A place goes to a passage of the same kind by the same writer only. So a note beside a document cannot take it
+      // over, an open question does not stand in for a fact, and every exchange of a conversation stays in the answer.
+      const owner = (m: Row) =>
           writerOf(m) +
           JSON.stringify([m.origin, asideOf(m), exchanges.get(m.id)]),
         settled = settle(
@@ -1708,7 +1752,7 @@ export async function recall(
           const l = best.get(x.id);
           if (l !== undefined) x.rerank_logit = l;
           if (gateV2) {
-            if (x.rule !== "R5" && x.rule !== "R6")
+            if (x.rule !== "R5" && x.rule !== "R6" && x.rule !== "R7")
               x.rule = confirm(
                 x.rule,
                 l ?? null,
@@ -1770,7 +1814,7 @@ export async function recall(
   }
   if (gateV2 && !rerankRan)
     for (const x of candidates)
-      if (x.rule !== "R5" && x.rule !== "R6")
+      if (x.rule !== "R5" && x.rule !== "R6" && x.rule !== "R7")
         x.rule = confirm(x.rule, null, false, undefined, marginOf(x));
   for (const x of candidates) if (isProfileCardRow(x.m)) x.rule = null;
   const retrievalCfg = c.retrieval;
@@ -1792,7 +1836,9 @@ export async function recall(
       scoreCandidates(
         buildStageCandidates(
           compiledPlan,
-          list.filter((x) => !view(x.m).injection_warning),
+          list
+            .filter((x) => !view(x.m).injection_warning)
+            .map((x) => (refused ? { ...x, floorDrop: true } : x)),
           { asOf, includeSuperseded: req.include?.superseded },
         ),
         { weights: c.rrf.w, rrfK: 60, calibration: vnextCal },

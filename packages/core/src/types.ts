@@ -535,7 +535,7 @@ export interface StageCand {
   logit: number | null;
   exactIdent: boolean;
   covers: number[];
-  existingRule?: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | null;
+  existingRule?: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | "R7" | null;
   floorDrop?: boolean;
   stance?: PassageStance;
   authority?: Authority;
@@ -759,7 +759,14 @@ export interface MemoryView {
 export interface RecalledMemory extends MemoryView {
   score: number;
   evidence:
-    "identity" | "lexical" | "dense" | "joint" | "graph" | "rerank" | "context";
+    | "identity"
+    | "lexical"
+    | "dense"
+    | "joint"
+    | "graph"
+    | "rerank"
+    | "judge"
+    | "context";
   match_legs: string[];
   denied_by: number[];
   conflicts: number[];
@@ -1418,6 +1425,11 @@ export interface SpiegelConfig {
   };
   brief: { tokens: number; shares: Record<string, number> };
   calibration: Record<string, object>;
+  /**
+   * What changes for a question in a language, chosen for each question. A value replaces a default and never a setting
+   * the owner changed. `{}` turns the choice off.
+   */
+  languages?: Record<string, LanguageConfig>;
   fts5vocab: boolean;
   /** Work one cron run may do. The `free` preset fits the Workers Free plan. */
   runtime?: RuntimeConfig;
@@ -1428,6 +1440,17 @@ export interface SpiegelConfig {
   learning?: LearningConfig;
   /** Default value for auto-approving clean MCP/agent writes when unset in sp_settings.config_json. */
   autoApproveAgentWrites?: boolean;
+}
+export interface LanguageConfig {
+  /** `fusion.a.dense`: how much the vectors count beside the words. */
+  dense?: number;
+  /** `rerank.weight` by the last part of the reranker's name. */
+  rerankWeight?: Record<string, number>;
+  /**
+   * By the last part of the judge's name: a passage it gives at least `admit` joins the answer although the gate left it
+   * out, and when it gives every passage less than `refuse` there is no answer.
+   */
+  judge?: Record<string, { admit: number; refuse: number }>;
 }
 export interface RuntimeConfig {
   preset: "paid" | "free";
@@ -1465,6 +1488,8 @@ export interface RecallExplain {
     body_terms: string[];
     name_candidates: string[];
     time_intent: TimeIntent | null;
+    /** The language whose settings (`languages`) this recall used. */
+    language?: string | null;
   };
   tags: {
     resolved: {
@@ -1484,7 +1509,8 @@ export interface RecallExplain {
     decay: number;
     lifecycle_factor: number;
     score: number;
-    rule: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | null;
+    /** `R7`: the judge let it in, see `LanguageConfig.judge`. */
+    rule: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | "R7" | null;
     ln_e?: number | null;
     rerank_logit: number | null;
     /** What the judge gave it, when it read it. */

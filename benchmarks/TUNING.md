@@ -645,3 +645,82 @@ Round 5 had scored these questions, and this comparison was made after the runs,
 - Not measured: 256 dimensions, more than 64,000 vectors, and the time a deployed Worker needs for the larger reply.
 
 What still limits the score: the judge reads 16 passages at most, so an answer the first two readings leave out stays out, and questions in Japanese over English logs still depend on the embedding.
+
+## Round 7
+
+Round 7 asked how to answer questions in Japanese well, and whether the models should follow the language in use. `bge-reranker-base` is trained for Chinese and English; the authors of JQaRA list it below keyword search on their set. Its effect inside the engine had never been measured. The round cost about 40,000 neurons on Workers AI up to the held-out run ($0.44).
+
+### How it was measured
+
+Five development sets, 872 questions in Japanese. The first three were split into development and held-out questions and frozen before anything was searched; the other two have no held-out part.
+
+| Set         | Questions | Without an answer | What it is                                                                                        |
+| ----------- | --------: | ----------------: | ------------------------------------------------------------------------------------------------- |
+| `jqara`     |       200 |                48 | JQaRA (CC BY-SA 4.0): quiz questions over 6,208 Japanese passages                                 |
+| `xor`       |       200 |                50 | XOR-TyDi: Japanese questions over 4,984 English paragraphs                                        |
+| `k8s`       |        55 |                15 | Kubernetes documentation (CC BY 4.0), 428 pages, Japanese with English pages; questions by an LLM |
+| `locomo_ja` |       232 |                 0 | the Japanese LoCoMo of round 5                                                                    |
+| `funes_ja`  |        72 |                 0 | the Japanese questions over English session logs of round 5                                       |
+
+- `embeddinggemma-2` and `clef-flash` answered from Workers AI, the reranker was the local copy. Vectors were compared exactly in 768 dimensions unless a table says otherwise. The scripts are not in the repository.
+- found@8 counts a question when one of the first eight results holds the answer. The means weigh each set the same. Intervals are 95% bootstrap intervals of the paired difference.
+- "Filled" lists take the eight best results whether the gate admitted them or not (`fill`). "Admitted" counts `memories` only, which is what an agent sees over MCP.
+
+### The models stay
+
+| Reranker (mean of five sets, filled) | Judge | found@8 | MRR   | Against its base                                     |
+| ------------------------------------ | ----- | ------- | ----- | ---------------------------------------------------- |
+| `bge-reranker-base`                  | no    | 0.785   | 0.604 | base                                                 |
+| none                                 | no    | 0.741   | 0.576 | -0.044 [-0.072, -0.018], MRR -0.028 [-0.054, -0.000] |
+| `bge-reranker-base`                  | yes   | 0.797   | 0.680 | base, the engine of round 6                          |
+| `bge-reranker-v2-m3`, local          | no    | 0.819   | 0.698 | +0.021 [-0.004, +0.048], MRR +0.018 [-0.011, +0.047] |
+| the judge alone                      | yes   | 0.750   | 0.650 | -0.048 [-0.074, -0.022], MRR -0.030 [-0.052, -0.010] |
+
+`bge-reranker-base` helps Japanese on the whole. Only on the short passages of `jqara` was the order better without it (MRR +0.048 [-0.001, +0.095]). The judge is what orders Japanese well, and it needs the reranker to choose what it reads.
+
+| Embedding (vectors alone, MRR)         | Neurons per million tokens | `jqara` | `xor` | `k8s` | `locomo_ja` |
+| -------------------------------------- | -------------------------: | ------- | ----- | ----- | ----------- |
+| `embeddinggemma-2`, 768 dimensions     |                        154 | 0.671   | 0.984 | 0.502 | 0.553       |
+| `plamo-embedding-1b`, 2,048 dimensions |                      1,689 | 0.726   | -     | -     | 0.589       |
+| `bge-m3`, local copy                   |                      1,075 | 0.657   | 0.849 | 0.395 | 0.628       |
+| `qwen3-embedding-0.6b`, local copy     |                      1,075 | 0.564   | 0.827 | 0.434 | 0.622       |
+
+`embeddinggemma-2` is the cheapest and the best over English records and on the documents. On `locomo_ja` both `bge-m3` (+0.075 [+0.028, +0.124]) and `qwen3-embedding-0.6b` (+0.069 [+0.024, +0.115]) are ahead, by less than they lose on `xor`. `plamo-embedding-1b` is ahead on Japanese passages (+0.055 [+0.004, +0.109]) with 2,048 dimensions, which Vectorize cannot store; cut to 256 it was level (0.665). A second index for one language would double the stored vectors for no clear gain, so there is one embedding model for every language.
+
+### Kept levers
+
+`languages.ja` (`docs/architecture.md`): `fusion.a.dense` 2, reranker weight 0.55, and the judge as part of the gate (admit at 0.8, find no answer below 0.1).
+
+| Without the judge, filled                                     | found@8                 | MRR                     |
+| ------------------------------------------------------------- | ----------------------- | ----------------------- |
+| both weights, exact neighbours                                | +0.035 [+0.011, +0.061] | +0.045 [+0.027, +0.064] |
+| both weights, neighbours with an error like that of Vectorize | +0.022 [+0.004, +0.043] | +0.033 [+0.019, +0.048] |
+
+A heavier dense leg or a lighter reranker was as good with exact neighbours and lost questions of `k8s` and `locomo_ja` with the error.
+
+The engine with all of it against the engine of round 6, both with the judge:
+
+| Set         | Filled: found@8 | Filled: MRR                             | Admitted: found@8                           | Silent without an answer | Silent with one  |
+| ----------- | --------------- | --------------------------------------- | ------------------------------------------- | ------------------------ | ---------------- |
+| `jqara`     | 0.870 to 0.890  | 0.740 to 0.770, +0.030 [+0.006, +0.056] | 0.730 to 0.740, +0.010 [-0.025, +0.045]     | 5 to 12 of 48            | 8 to 19 of 200   |
+| `xor`       | 0.975 to 0.980  | 0.889 to 0.922, +0.034 [+0.014, +0.055] | 0.440 to 0.695, +0.255 [+0.190, +0.320]     | 36 to 39 of 50           | 92 to 48 of 200  |
+| `k8s`       | 0.600 to 0.673  | 0.477 to 0.590, +0.112 [+0.032, +0.196] | 0.436 to 0.600, +0.164 [+0.055, +0.273]     | 12 to 13 of 15           | 8 to 4 of 55     |
+| `locomo_ja` | 0.819 to 0.841  | 0.720 to 0.738, +0.018 [-0.007, +0.044] | 0.297 to 0.578, +0.280 [+0.220, +0.341]     | -                        | 133 to 60 of 232 |
+| `funes_ja`  | 0.722 to 0.792  | 0.574 to 0.656, +0.082 [+0.000, +0.164] | 0.306 to 0.597, +0.292 [+0.194, +0.403]     | -                        | 34 to 16 of 72   |
+| **Mean**    | 0.797 to 0.835  | 0.680 to 0.735, +0.055 [+0.030, +0.080] | 0.442 to **0.642**, +0.200 [+0.165, +0.236] |                          |                  |
+
+- **The gate was the weak point.** The engine found the answer and kept it out, because its keyword and reranker evidence is weak across languages and in short spoken turns.
+- **On Japanese passages found by Japanese questions (`jqara`) only the order got better.** The number of answered questions did not move, and 11 more questions with an answer got none while 7 more without one stayed silent.
+- With 256 dimensions, as on the free plan, and the error of Vectorize, admitted found@8 went from 0.422 to 0.603 (+0.181 [+0.151, +0.214]); silent without an answer 55 to 69 of 113.
+- Without the judge the abstention is level: 53 and 52 of 113.
+- English and Chinese: 382 development questions of round 6 returned the same memories in the same order with the same text as before.
+
+### Telling Japanese from Chinese
+
+All 872 questions were recognized, three of them without kana by the records. None of 900 Chinese sentences of Belebele in either script and none of 1,016 English benchmark questions was taken for Japanese. The list of Chinese characters was completed on the 100 questions of `swe-chat-zh`, so that none of those is mistaken shows a fit and not a test. Of 400 Japanese titles written without kana, 95 were recognized by a character and 301 more by their records.
+
+### Cost
+
+The judge now reads for a Japanese question even when the gate admitted nothing: 868 of 872 questions instead of 542, 11.5 neurons a question instead of 6.6. The reranker's share does not change.
+
+Not measured: a deployed Worker and real Vectorize neighbours for these sets, English questions over Japanese records, `also` under these settings, `plamo-embedding-1b` on `xor` and `k8s`, the other embedding models on `funes_ja`, and whether the local copies of `bge-m3` and `qwen3-embedding-0.6b` equal those of Workers AI.

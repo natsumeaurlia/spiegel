@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Questions in Japanese get settings of their own
+
+- Recall recognizes a question in Japanese by its characters, and one without kana by the memories that hold its words. It then gives vectors more weight and the reranker less, and lets the judge decide what comes in: a passage it is sure of is admitted (`evidence: "judge"`, rule `R7`), and when it finds no answer in anything it read, the recall stays silent. On 759 development questions admitted found@8 rose from 0.442 to 0.642 as the mean of five sets; for Japanese questions over plain Japanese passages only the order improved. Round 7 of `benchmarks/TUNING.md` has the runs and `docs/benchmarks.md` the held-out result.
+- `languages` in the configuration holds these values. They replace defaults only, so a changed `fusion.a.dense` or `rerank.weight` stays, and `languages: {}` turns the choice off. Questions in English, Chinese and other languages are answered as before.
+- The judge now runs on nearly every Japanese recall, 11.5 neurons a question instead of 6.6. The daily search budget and the judge's half of it do not change.
+- The models stay the same for every language. `bge-reranker-v2-m3`, the judge as the only reranker, `plamo-embedding-1b`, `bge-m3` and `qwen3-embedding-0.6b` were compared and none was clearly better overall.
+- `explain.query.language` is new.
+
 ### A judge reads the leading candidates last
 
 - `SPIEGEL_JUDGE_MODEL` names a Clef decision model on Workers AI. After the reranker it reads the leading candidates, each beside the opening of its document, and orders them. How many places each document gets stays as the gate decided; which of its passages take them can change. Both wrangler configs set it to `@cf/cloudflare/clef-flash`; without the variable nothing changes. SDK callers pass `judge` in the dependencies and tune `rerank.final`.

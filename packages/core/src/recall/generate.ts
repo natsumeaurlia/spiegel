@@ -198,7 +198,7 @@ export interface RawCandidateInput {
   legs: { leg: string; rank: number; raw: number; norm: number }[];
   ln_e?: number | null;
   rerank_logit: number | null;
-  rule: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | null;
+  rule: "R1" | "R2" | "R3" | "R4" | "R5" | "R6" | "R7" | null;
   drilled?: boolean;
   floorDrop?: boolean;
   conflicts?: number[];
