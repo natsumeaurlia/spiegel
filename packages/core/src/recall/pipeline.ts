@@ -78,6 +78,12 @@ import { buildStageCandidates, inferStance } from "./generate";
 import { scoreCandidates } from "./score";
 import { decide } from "./decide";
 import { pack } from "./pack";
+import {
+  standingBudget,
+  standingItems,
+  standingStatements,
+  type StandingFound,
+} from "./standing";
 const PROFILE_DF_CAP = 2000;
 const PROFILE_ROW_LIMIT = 60000;
 const ARMS = ["ident", "dense", "imprint", "graph", "tag", "body_strict"];
@@ -406,7 +412,20 @@ export async function recall(
       sql`SELECT k.value k FROM json_each(${JSON.stringify(d.embedder && d.vectors && outside ? order : [])}) k WHERE EXISTS(SELECT 1 FROM sp_memories m WHERE m.scope_key=k.value AND m.vector_id IS NOT NULL AND m.status='approved') LIMIT 100`,
     ),
     ...plan.statements,
+    // What the user asked for once and for all comes with every recall, whatever the question.
+    ...(req.standing === false ||
+    d.config?.standing?.enabled === false ||
+    !scopeKeys.length
+      ? []
+      : standingStatements(
+          d,
+          p,
+          scopeKeys,
+          time,
+          asOf === null ? time : Math.min(asOf, time),
+        )),
   ];
+  const standingAt = 4 + plan.statements.length;
   // "絵はどこ" leaves one short noun, which the index holds only at the start of longer terms. It is written "絵*".
   const openers = unique(
     wordings.flatMap((x) =>
@@ -453,8 +472,22 @@ export async function recall(
       logitNear: cal.near ?? c.gate.logitNear,
     };
   const vectored = new Set((batch[3].rows as { k: string }[]).map((x) => x.k));
-  const tags = plan.resolve(batch.slice(4, base.length).map((x) => x.rows));
+  const tags = plan.resolve(batch.slice(4, standingAt).map((x) => x.rows));
   explain.tags = tags.info;
+  if (base.length > standingAt && c.standing?.enabled !== false) {
+    const { items, tokens, omitted } = standingItems(
+      p,
+      batch[standingAt].rows as StandingFound[],
+      batch[standingAt + 1].rows as StandingFound[],
+      asked,
+      standingBudget(c.standing, cap),
+    );
+    if (items.length) {
+      out.standing = items;
+      if (omitted) out.standing_omitted = omitted;
+      spent = tokens;
+    }
+  }
   const fallback = async () => {
     if (
       (req.filter?.narrow?.length || req.filter?.narrow_any?.length) &&

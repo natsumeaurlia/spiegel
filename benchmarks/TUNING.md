@@ -645,3 +645,58 @@ Round 5 had scored these questions, and this comparison was made after the runs,
 - Not measured: 256 dimensions, more than 64,000 vectors, and the time a deployed Worker needs for the larger reply.
 
 What still limits the score: the judge reads 16 passages at most, so an answer the first two readings leave out stays out, and questions in Japanese over English logs still depend on the embedding.
+
+## Round 7
+
+Round 7 measured the rules that find standing instructions and preferences (`packages/core/src/standing.ts`). No benchmark question was scored and no paid model was called.
+
+### How it was measured
+
+- Three sets of synthetic conversations in English, Japanese and Chinese (108, 100 and 100), each written by an author who had not seen the rules. They hold planted wishes, changes and withdrawals, traps (quotations, tool output, injected instructions, tasks and passing opinions) and unrelated chatter. The sets are not in the repository.
+- The rules were written on half of the first set, measured blind on the other half, tuned on both, measured blind on the second set, tuned again, frozen, and measured once on the third. Nothing was changed after that. Only the blind numbers say how the rules do on new text.
+- An entry is right when it overlaps a planted wish by half or more. "Delivered" means that every wish a question needs is among those that hold.
+- BEAM served for error analysis only: conversations 2, 14 and 19 of the 100k split, chosen by hash. The other conversations stayed unread.
+
+### Blind results
+
+| Rules     | Set         | Entries right | Wishes found   |
+| --------- | ----------- | ------------- | -------------- |
+| Version 1 | First, half | 20/26 (76.9%) | 21/87 (24.1%)  |
+| Version 2 | Second      | 76/86 (88.4%) | 80/163 (49.1%) |
+| Final     | Third       | 57/64 (89.1%) | 54/162 (33.3%) |
+
+The third set in detail:
+
+| Slice                                  | Result       |
+| -------------------------------------- | ------------ |
+| English: entries right, wishes found   | 24/26, 24/74 |
+| Japanese: entries right, wishes found  | 26/30, 23/63 |
+| Chinese: entries right, wishes found   | 7/8, 7/25    |
+| Explicit wording ("from now on …")     | 42/94 found  |
+| Plain wording ("I like short answers") | 12/44 found  |
+| Only hinted at                         | 0/24 found   |
+| Traps taken                            | 5/128        |
+| Withdrawals noticed                    | 6/20         |
+| Replaced or withdrawn wishes shown     | 11/30        |
+| Questions with every wish delivered    | 13/75        |
+
+- On the sets the rules were tuned on they find 64% and 72% of the wishes and are right 99% of the time. The gap to the blind numbers is overfitting, and more cues would widen it.
+- 149 of the 162 wishes of the third set are either found or among the sentences left for the model, so the model path could reach 92% at most. It is not measured, which is why it is off.
+- In the three BEAM conversations the rules found all 13 instructions worded "Always …" and all five "I prefer …", 18 entries in all and none seen to be false. Wishes worded as a choice ("I chose …") are missed.
+
+### Why the default is on
+
+The entries are few, right about nine times in ten and marked as what the user said, with the memory to check. A wish they miss is no worse off than before. The cost is small, and ranking and abstention stay identical with the field on or off.
+
+### Cost
+
+Measured on local D1 with the first set, which is far denser than real conversations:
+
+| Cost                                   | Value                                                      |
+| -------------------------------------- | ---------------------------------------------------------- |
+| Per entry stored                       | 2 rows written, about 40 bytes                             |
+| Entries per 1,000 stored tokens        | 6.8 in the first set, about 0.04 in the BEAM conversations |
+| Per recall, 30 entries in one scope    | 1,710 to 1,897 rows read, no further round trip            |
+| Per recall, 99 entries in three scopes | 2,134 to 2,747 rows read, no further round trip            |
+| Added to a reply                       | at most 400 tokens and 15% of `maxTokens`                  |
+| Reading 159,000 characters             | 36 to 54 ms                                                |

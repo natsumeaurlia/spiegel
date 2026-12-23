@@ -418,6 +418,8 @@ export interface RecallRequest {
   maxTokens?: number;
   /** Include valid current profile and timeline cards (`card:profile`, `card:timeline`) in scope. */
   includeProfile?: boolean;
+  /** `false` leaves out `standing`, the instructions and preferences that otherwise come with every recall. */
+  standing?: boolean;
   /** Enable 2-stage within-source chunk drilldown before reranking (default true). */
   drilldown?: boolean;
   /** Preserve verbatim bodies without truncation when enforcing token budgets. */
@@ -449,11 +451,16 @@ export interface ReflectRequest {
   maxSubqueries?: number;
   synthesize?: boolean;
   includeProfile?: boolean;
+  /** `false` leaves out `standing`. */
+  standing?: boolean;
   audience?: string[];
   explain?: boolean;
 }
 export interface ReflectResult {
   memories: RecalledMemory[];
+  /** As in `RecallResult`. */
+  standing?: StandingItem[];
+  standing_omitted?: number;
   context?: RecalledMemory[];
   subqueries: string[];
   missing_aspects: string[];
@@ -622,8 +629,28 @@ export interface RetrievalConfig {
   deadlineMs?: number;
 }
 
+/** One lasting instruction or preference, in the words of the memory it was said in. */
+export interface StandingItem {
+  /** The memory that holds the words. */
+  id: number;
+  version: number;
+  scope: string;
+  kind: "instruction" | "preference";
+  text: string;
+  said_at: number;
+  /** Who said it, when it was somebody else in a shared scope. */
+  by?: string;
+}
+
 export interface RecallResult {
   memories: RecalledMemory[];
+  /**
+   * What the user asked for once and for all and what they like, whatever the question was. It says nothing about the
+   * question, so `grounded` and `abstained` do not look at it.
+   */
+  standing?: StandingItem[];
+  /** How many more hold but did not fit the field's budget. */
+  standing_omitted?: number;
   /** Non-admitted candidates returned when `fill` is requested; excluded from `grounded` and `match_confidence`. */
   context?: RecalledMemory[];
   open_questions: RecalledMemory[];
@@ -1405,6 +1432,14 @@ export interface SpiegelConfig {
   knn?: { enabled: boolean; topK: number; minScore: number };
   extract?: { enabled: boolean; maxFacts: number };
   profiles?: { enabled: boolean; maxMembers: number };
+  /** What the user asked for once and for all, delivered with every recall. */
+  standing?: {
+    enabled?: boolean;
+    /** Most tokens it may take of one recall, and never more than 15% of `maxTokens`. */
+    tokens?: number;
+    /** Let the model place the sentences the rules leave open. Needs AI and consent, and spends the learning budget. */
+    model?: boolean;
+  };
   decay: Record<string, number>;
   time: {
     soft: {

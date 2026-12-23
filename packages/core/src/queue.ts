@@ -10,7 +10,9 @@ import type {
 } from "./types";
 import { sql, stmt, raw, read, write, day, bounded, check } from "./driver";
 import { columns, type Row, safeTerms, scrub } from "./policy";
-import { now, indexStatements } from "./store";
+import { now, indexStatements, mergeSaid, storeStanding } from "./store";
+import { STANDING_RULES, personText } from "./standing";
+import { placeOpenStanding } from "./standing-model";
 import {
   settingsStatement,
   unpack,
@@ -21,6 +23,7 @@ import {
   type SettingsRow,
 } from "./settings";
 import { extractLabels } from "./text";
+import { detectInstructionInjection } from "./poisoning";
 import { settleAccepting, nightly } from "./dreaming";
 import {
   extractAtomicFactsBatch,
@@ -669,6 +672,10 @@ export function jobs(d: SpiegelDeps): JobsApi {
               if (needsModel && calls >= rt.extractLimit) continue;
               if (remaining() < 14) break;
               if (needsModel) calls++;
+            } else if (x.task === "standing") {
+              if (calls >= rt.extractLimit) continue;
+              if (remaining() < 12) break;
+              calls++;
             } else if (
               items[0] &&
               remaining() < syncCost(items[0], x.task) + 4
@@ -701,6 +708,9 @@ export function jobs(d: SpiegelDeps): JobsApi {
                 }
                 // An unavailable model is retried later instead of dropping the extraction.
                 check(!r.degraded, "DEGRADED");
+              } else if (x.task === "standing") {
+                if (items[0])
+                  check(await placeOpenStanding(qd, items[0], s), "BUDGET");
               } else if (items[0]) {
                 if (x.task === "ingest") await reindex(qd, items[0], s);
                 await syncCopies(qd, items[0], s);
@@ -800,6 +810,9 @@ async function purge(d: SpiegelDeps, s: Settings, limit: number) {
     );
 }
 export const today = (d: SpiegelDeps) => day(now(d));
+/** Raising the version of the rules starts the walk again. */
+const STANDING_CURSOR = "$.standing_cursor_" + STANDING_RULES,
+  STANDING_WINDOW = 40;
 /**
  * Walks digests and task proposals a window at a time, so each run reads a bounded number of rows. A digest whose
  * members changed is removed; a proposal is removed once none of its source memories remain.
@@ -809,24 +822,49 @@ async function sweep(d: SpiegelDeps, time: number, limit: number) {
     digest: number | null;
     proposal: number | null;
     stats: number | null;
+    standing: number | null;
   }>(
     d.db,
     stmt(
       "sweep.cursor",
-      raw(
-        "SELECT health_json->>'$.digest_cursor' digest,health_json->>'$.proposal_cursor' proposal,health_json->>'$.stats_cursor' stats FROM sp_consolidation_state WHERE id=1",
-      ),
+      sql`SELECT health_json->>'$.digest_cursor' digest,health_json->>'$.proposal_cursor' proposal,health_json->>'$.stats_cursor' stats,health_json->>${STANDING_CURSOR} standing FROM sp_consolidation_state WHERE id=1`,
     ),
   );
   const statsLo = at?.stats ?? 0;
-  const [nextStats] = await read<{ hi: number | null }>(
-    d.db,
+  // Memories stored before standing wishes were read are read once, newest first. At zero there are none left.
+  const unread = at?.standing !== 0 && d.config?.standing?.enabled !== false;
+  const [nextStats, older] = await d.db.batch([
     stmt(
       "stats.backfill.next",
       sql`SELECT max(id) hi FROM (SELECT id FROM sp_memories WHERE id>${statsLo} ORDER BY id LIMIT 500)`,
     ),
-  );
-  const statsHi = nextStats?.hi ?? 0;
+    ...(unread
+      ? [
+          stmt(
+            "standing.backfill.next",
+            sql`SELECT m.id,m.version,m.body,m.kind,m.origin,m.authority,m.source_ref,m.privacy_state,x.thread,x.part,x.piece FROM sp_memories m LEFT JOIN sp_memory_exchange x ON x.memory_id=m.id WHERE m.id<${at?.standing ?? Number.MAX_SAFE_INTEGER} ORDER BY m.id DESC LIMIT ${STANDING_WINDOW}`,
+          ),
+        ]
+      : []),
+  ]);
+  const statsHi = (nextStats.rows[0] as { hi: number | null })?.hi ?? 0;
+  const olderRows = (older?.rows ?? []) as (Row & {
+    thread: string | null;
+    part: string | null;
+    piece: number | null;
+  })[];
+  const found = olderRows.flatMap((m) => {
+    if (m.privacy_state === "held" || detectInstructionInjection(m.body))
+      return [];
+    const said = mergeSaid(personText(m), m.kind);
+    return said.quotes.length
+      ? storeStanding(
+          sql`m.id=${m.id} AND m.version=${m.version} AND m.privacy_state<>'held' AND NOT EXISTS(SELECT 1 FROM sp_standing t WHERE t.memory_id=m.id)`,
+          m.body,
+          said,
+        )
+      : [];
+  });
   const digests = sql`SELECT DISTINCT g.digest_id id FROM sp_digest_members g WHERE g.digest_id>${at?.digest ?? 0} ORDER BY g.digest_id LIMIT ${limit}`,
     proposals = sql`SELECT q.id,q.state FROM sp_proposals q WHERE q.id>${at?.proposal ?? 0} ORDER BY q.id LIMIT ${limit}`;
   await d.db.batch([
@@ -834,6 +872,15 @@ async function sweep(d: SpiegelDeps, time: number, limit: number) {
       "sweep.next",
       sql`UPDATE sp_consolidation_state SET health_json=json_set(health_json,'$.digest_cursor',(SELECT iif(count(*)=${limit},max(id),0) FROM (${digests})),'$.proposal_cursor',(SELECT iif(count(*)=${limit},max(id),0) FROM (${proposals})),'$.stats_cursor',${statsHi}) WHERE id=1`,
     ),
+    ...(unread
+      ? [
+          ...found,
+          stmt(
+            "standing.backfill.done",
+            sql`UPDATE sp_consolidation_state SET health_json=json_set(health_json,${STANDING_CURSOR},${olderRows.length === STANDING_WINDOW ? olderRows.at(-1)!.id : 0}) WHERE id=1`,
+          ),
+        ]
+      : []),
     ...(statsHi > statsLo
       ? [
           stmt(

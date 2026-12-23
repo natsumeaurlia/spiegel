@@ -33,6 +33,7 @@ import {
   splitExchanges,
   type ExchangePart,
 } from "./sessions";
+import { readStanding, type SaidStanding } from "./standing";
 import { settingsStatement, unpack, type SettingsRow } from "./settings";
 import { fold, redactSourceRef } from "./redact";
 
@@ -600,6 +601,8 @@ interface FlushUnit {
   forceProposed: boolean;
   exchange?: number;
   part?: ExchangePart;
+  /** What the user asked for once and for all, read from whole turns and kept where the unit holds the words. */
+  standing?: SaidStanding;
 }
 
 function sliceLongTurn(t: FlushTurn, max: number): FlushUnit[] {
@@ -1042,7 +1045,25 @@ async function flushSession(
               fresh.chunking,
             );
         open = exchangeAfter(r.turns, open);
-        return units.map((u) => ({ ...u, author: r.author }));
+        // Only the turns the client saved as the user's; a label inside another turn is text somebody could have written.
+        const said = r.turns.flatMap((t) =>
+          t.role === "user" && !t.unseen
+            ? [{ seq: t.seq, ...readStanding(t.said) }]
+            : [],
+        );
+        return units.map((u) => {
+          const own = said.filter(
+            (x) => x.seq >= u.startSeq && x.seq <= u.endSeq,
+          );
+          return {
+            ...u,
+            author: r.author,
+            standing: {
+              quotes: own.flatMap((x) => x.quotes),
+              open: !u.chunkIdx && own.some((x) => x.open),
+            },
+          };
+        });
       });
     };
     const activeProgress =
@@ -1430,6 +1451,7 @@ async function flushSession(
           run: "flush:" + fresh.id + ":" + nextBatch,
           author: u.author?.ref ?? null,
           actorIndependentKey: true,
+          standing: u.standing,
           ...(u.exchange !== undefined && u.part
             ? {
                 exchange: {

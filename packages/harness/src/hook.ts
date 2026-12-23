@@ -183,10 +183,24 @@ async function run() {
           )
           .filter(Boolean)
           .join("\n");
+        // What the user asked for once and for all holds whether or not a memory matched.
+        const standing = (Array.isArray(data.standing) ? data.standing : [])
+          .map((x) =>
+            typeof x === "object" && x && "text" in x
+              ? "- " + String((x as { text: unknown }).text)
+              : "",
+          )
+          .filter(Boolean)
+          .join("\n");
         cache.recall = {
           turnId: envelope.turnId ?? `t_${nowMs}`,
           recallId: `rc_${nowMs}`,
-          text: text || "(no matching memories)",
+          text:
+            (standing
+              ? "What the user asked for earlier, newest first:\n" +
+                standing +
+                "\n\n"
+              : "") + (text || "(no matching memories)"),
         };
       } else {
         cache.unavailable = true;

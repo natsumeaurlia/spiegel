@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Standing instructions and preferences come with every recall
+
+- What a person asked for once and for all ("from now on, answer in metric units", `今後は結論から書いて`) is found when it is stored, in English, Japanese and Chinese, without a model. `recall` and `reflect` return what still holds in `standing`, whatever the question, with the memory it was said in. A later wish replaces an earlier one, and an entry goes with its source.
+- Only a person's own words count: never tool output, assistant turns, quotations or texts flagged for injection.
+- The field takes at most 400 tokens and 15% of `maxTokens`; `standing_omitted` counts what did not fit. Ranking and abstention do not change. `standing: false` in a request, or `standing.enabled: false` in the configuration, turns it off.
+- The harness hook and MCP recall show it. `0019_standing.sql` adds the table; memories stored before are read by the cron.
+- `standing.model` (off) lets the decision model place the sentences the rules leave open. The rules alone found 54 of 162 wishes in unseen conversations, with 57 of 64 entries right. `docs/architecture.md` has the design and Round 7 of `benchmarks/TUNING.md` the measurement.
+
 ### Extraction no longer takes a memory's vector on the free preset
 
 - The free preset set `vector.skipExtractedParent`, so a memory lost its own vector once one of its extracted facts had one, and whatever the facts left out could only be found by its exact words. The preset now leaves the option off, as the default does; it stays available. Memories that already lost their vector get it back when they are next synced (`POST /api/sync` with `{"what":"copies"}`, a page at a time, or an edit).

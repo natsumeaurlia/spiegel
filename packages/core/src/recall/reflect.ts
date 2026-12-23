@@ -15,6 +15,7 @@ import { languageTokens, reserveStatements, settings } from "../settings";
 import { readerTokens } from "../sessions";
 import { queryTerms } from "../text";
 import { isProfileOrTimeline, recall } from "./pipeline";
+import { standingCost } from "./standing";
 
 export interface BridgeCandidate {
   term: string;
@@ -192,6 +193,7 @@ export async function reflect(
     fill: true,
     dedupe: "none",
     explain: req.explain,
+    standing: false,
   };
   const susp = await read<{ n: number }>(
     d.db,
@@ -221,7 +223,8 @@ export async function reflect(
       },
     };
   }
-  const first = await recall(d, p, base),
+  // What holds for every question is read once, with the first pass.
+  const first = await recall(d, p, { ...base, standing: req.standing }),
     passes: RecallResult[] = [first],
     subqueries = [req.query];
   let missing: string[] = [],
@@ -502,7 +505,7 @@ export async function reflect(
     passes.map((x) => x.memories),
     new Set(),
   );
-  let budget = maxTokens;
+  let budget = maxTokens - standingCost(first.standing);
   const fits = (m: RecalledMemory, keep = false) => {
     const cost = readerTokens(m.title + m.body);
     if (cost > budget && !keep) return false;
@@ -667,6 +670,10 @@ export async function reflect(
       : "grounded";
   return {
     memories,
+    ...(first.standing ? { standing: first.standing } : {}),
+    ...(first.standing_omitted
+      ? { standing_omitted: first.standing_omitted }
+      : {}),
     context,
     subqueries,
     missing_aspects: missing,

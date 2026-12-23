@@ -69,6 +69,7 @@ try {
     "0014_zero_approval.sql",
     "0015_cell.sql",
     "0016_exchanges.sql",
+    "0019_standing.sql",
   ]
     .map((f) => readFileSync("packages/core/migrations/" + f, "utf8"))
     .join("\n");

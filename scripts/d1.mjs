@@ -18,6 +18,7 @@ import {
   zeroApprovalSchema,
   cellSchema,
   exchangesSchema,
+  standingSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -96,6 +97,10 @@ try {
     exchangesSchema.join("").replace(/\s/g, ""),
     file("0016_exchanges.sql"),
   );
+  assert.equal(
+    standingSchema.join("").replace(/\s/g, ""),
+    file("0019_standing.sql"),
+  );
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
   for (const s of [
     ...hardeningSchema,
@@ -113,6 +118,7 @@ try {
     ...zeroApprovalSchema,
     ...cellSchema,
     ...exchangesSchema,
+    ...standingSchema,
   ])
     await db.run(s);
   const migrations = await db.all(
@@ -137,6 +143,7 @@ try {
       "0014_zero_approval",
       "0015_cell",
       "0016_exchanges",
+      "0019_standing",
     ],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));
@@ -257,6 +264,9 @@ try {
       "recall.openings": "SEARCH m USING INDEX idx_sp_memories_",
       "recall.within": "SEARCH m USING INTEGER PRIMARY KEY",
       "recall.profile_cards": "SEARCH ",
+      "recall.standing": "SEARCH sp_standing USING INDEX idx_sp_standing",
+      "recall.standing_rules": "SEARCH m USING INDEX idx_sp_memories_reviewed",
+      "standing.backfill.next": "SEARCH m USING INTEGER PRIMARY KEY",
       "session.search": "SEARCH t USING INTEGER PRIMARY KEY",
       "session.flush_due": "SEARCH s USING INDEX idx_sp_sessions_flush",
       "session.sweep":
@@ -355,6 +365,8 @@ try {
       // One-time migration 0016 check that nobody chose the search settings by hand.
       if (name === "schema.0016.3" && /^SCAN sp_audit_log\b/.test(detail))
         return true;
+      // The at most 120 entries that recall.standing picks through its index.
+      if (name === "recall.standing" && detail === "SCAN w") return true;
       if (isConstantFalse(sql)) return true;
       return false;
     };
@@ -377,7 +389,7 @@ try {
       );
       if (watched[name]) {
         const steps = details.filter((x) =>
-          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|t|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_memory_stats|sp_scope_stats|sp_sessions|sp_session_turns) /.test(
+          /^(?:SCAN|SEARCH) (?:m|ma|mb|em|e|x|s|t|n|b|g|q|sp_auth_failures|sp_pair_reads|sp_standing|sp_memory_stats|sp_scope_stats|sp_sessions|sp_session_turns) /.test(
             x,
           ),
         );
