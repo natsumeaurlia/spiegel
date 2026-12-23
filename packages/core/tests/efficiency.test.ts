@@ -330,6 +330,61 @@ test("Matryoshka slices keep unit length and coarse partitions never widen what 
   expect(await dense({ ...reader, scopeKeys: ["space"] })).toEqual([ids[1]]);
 });
 
+/** The free preset with the option that gives up a parent's vector for those of its facts. */
+const droppingParents = () => {
+  const c = freePreset();
+  return { ...c, vector: { ...c.vector!, skipExtractedParent: true } };
+};
+test("extraction leaves the memory itself its vector on the free preset", async () => {
+  const vectors = vectorStore(),
+    emb = embedder();
+  const generator: Generator = {
+    model: "g",
+    async json<T>() {
+      return {
+        facts: [
+          {
+            title: "",
+            body: "Alice moved from Munich to Berlin in March 2025.",
+            quote: "Alice said she moved to Berlin last week.",
+            kind: "fact",
+            occurred_start: "",
+            occurred_end: "",
+            tags: [],
+            canonical_name: "Alice",
+          },
+        ],
+      } as T;
+    },
+  };
+  const { db, api, tick } = await base({
+    config: freePreset(),
+    embedder: emb.port,
+    vectors: vectors.port,
+    generator,
+  });
+  const parent = (
+    await api.retain(owner, {
+      scope: "team",
+      body: "Alice said she moved to Berlin last week. The canteen there closes at three.",
+      source: { ref: "chat-keeps" },
+      extractFacts: true,
+    })
+  ).memories[0].id;
+  for (let i = 0; i < 3; i++) {
+    await api.jobs.queue({ limit: 20 });
+    tick(600000);
+  }
+  const [fact] = await db.all<{ vector_id: string | null }>(
+    "SELECT vector_id FROM sp_memories WHERE origin='ai'",
+  );
+  expect(fact.vector_id).not.toBeNull();
+  // The canteen is in no fact, so only the parent's vector can lead to it.
+  const own = (await memory(db, parent)).vector_id;
+  expect(own).not.toBeNull();
+  expect(vectors.items.has(own!)).toBe(true);
+});
+
 test("fewer vectors: extracted parents and closed memories drop theirs, empty scopes and settled answers skip dense", async () => {
   const vectors = vectorStore(),
     emb = embedder();
@@ -354,7 +409,7 @@ test("fewer vectors: extracted parents and closed memories drop theirs, empty sc
     },
   };
   const { h, db, api, deps, tick } = await base({
-    config: freePreset(),
+    config: droppingParents(),
     embedder: emb.port,
     vectors: vectors.port,
     generator,
@@ -745,7 +800,7 @@ test("deleting AI facts restores parent vector while consent withdrawal and susp
     },
   };
   const { db, api, tick } = await base({
-    config: freePreset(),
+    config: droppingParents(),
     embedder: emb.port,
     vectors: vectors.port,
     generator,
@@ -1417,7 +1472,8 @@ test("mid-extraction D1 budget deferral preserves pending queue rows, avoids pre
       } as T;
     },
   };
-  const baseFree = freePreset();
+  // With the dearest syncs, so that one tick cannot hold every fact.
+  const baseFree = droppingParents();
   const deps: SpiegelDeps = {
     db: strictDb,
     scope: keysetPolicy({ partitionMode: "coarse" }),

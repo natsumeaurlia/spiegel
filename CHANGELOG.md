@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Extraction no longer takes a memory's vector on the free preset
+
+- The free preset set `vector.skipExtractedParent`, so a memory lost its own vector once one of its extracted facts had one, and whatever the facts left out could only be found by its exact words. The preset now leaves the option off, as the default does; it stays available. Memories that already lost their vector get it back when they are next synced (`POST /api/sync` with `{"what":"copies"}`, a page at a time, or an edit).
+
 ### A judge reads the leading candidates last
 
 - `SPIEGEL_JUDGE_MODEL` names a Clef decision model on Workers AI. After the reranker it reads the leading candidates, each beside the opening of its document, and orders them. How many places each document gets stays as the gate decided; which of its passages take them can change. Both wrangler configs set it to `@cf/cloudflare/clef-flash`; without the variable nothing changes. SDK callers pass `judge` in the dependencies and tune `rerank.final`.

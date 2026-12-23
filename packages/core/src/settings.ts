@@ -190,7 +190,7 @@ export const freePreset = (): Partial<SpiegelConfig> => ({
     cellMode: "off",
   },
   vector: {
-    skipExtractedParent: true,
+    skipExtractedParent: false,
     purgeInactive: true,
     lazyDense: true,
     partitionMode: "coarse",
