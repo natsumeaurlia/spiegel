@@ -617,6 +617,7 @@ test("Clef reads a few passages a request, those of one document together", asyn
   await expect(odd[1]!.read("why?", list.slice(0, 1))).rejects.toThrow();
   await expect(odd[2]!.read("why?", list.slice(0, 1))).rejects.toThrow();
   expect(judge(byText).ready!()).toBe(true);
-  await expect(half.read("why?", list)).rejects.toThrow();
+  // Callers with a deadline notice an outage too, if they gave the model a fair time.
+  await expect(slow.read("why?", list, 500)).rejects.toThrow();
   expect(judge(byText).ready!()).toBe(false);
 });
