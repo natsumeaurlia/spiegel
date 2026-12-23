@@ -321,7 +321,10 @@ async function link(
   const k = bounded(s.config.knn?.topK, 6, 12),
     min = s.config.knn?.minScore ?? 0.78;
   const hits = (
-    await timed(d.vectors!.query(values, { partition, topK: k + 1 }), 6000)
+    await timed(
+      d.vectors!.query(values, { partition, topK: k + 1, exact: true }),
+      6000,
+    )
   )
     .filter((x) => x.score >= min && x.id !== id)
     .slice(0, k);

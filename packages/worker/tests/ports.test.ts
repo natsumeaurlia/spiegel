@@ -526,6 +526,34 @@ test("mrlSlice preserves full-dim values, L2-renormalizes on reduction, rejects 
   }
 });
 
+test("Vectorize scores exactly only when asked and never hands over the stored values", async () => {
+  const asked: object[] = [];
+  const { vectors } = service(
+    env({
+      VECTORIZE: {
+        async query(_, options) {
+          asked.push(options);
+          return {
+            matches: [{ id: "a", score: 0.9, values: [1, 2], namespace: "s" }],
+          };
+        },
+        upsert: async () => ({}),
+        deleteByIds: async () => ({}),
+      },
+    }),
+  ).deps;
+  const v = new Float32Array([1]),
+    o = { partition: "s", topK: 7 };
+  const hits = [
+    await vectors!.query(v, o),
+    await vectors!.query(v, { ...o, exact: true }),
+  ];
+  expect(hits).toEqual([[{ id: "a", score: 0.9 }], [{ id: "a", score: 0.9 }]]);
+  expect(asked).toEqual([
+    { namespace: "s", topK: 7, returnMetadata: "none", returnValues: false },
+    { namespace: "s", topK: 7, returnMetadata: "none", returnValues: true },
+  ]);
+});
 test("Clef reads a few passages a request, those of one document together", async () => {
   const calls: { model: string; input: any }[] = [];
   const judge = (run: (input: any) => unknown) =>

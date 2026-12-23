@@ -381,9 +381,13 @@ test("vector sync links close neighbours in the same scope and pins both version
       stored.push(...items);
     },
     delete: async () => {},
-    query: async (_, { topK }) => {
+    query: async (_, { topK, exact }) => {
       asked.push(topK);
-      return answer();
+      // An index that estimates its scores, as Vectorize does, ranks them about 0.2 too low.
+      return answer().map((x) => ({
+        ...x,
+        score: exact ? x.score : x.score - 0.2,
+      }));
     },
   };
   const add = async (scope: string, body: string) =>

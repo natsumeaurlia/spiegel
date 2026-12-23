@@ -615,16 +615,17 @@ export function service(
   if (v)
     d.vectors = {
       async query(values, o) {
-        return (
-          await timed(
-            v.query([...values], {
-              namespace: o.partition,
-              topK: o.topK,
-              returnMetadata: "none",
-            }),
-            6000,
-          )
-        ).matches;
+        const { matches } = await timed(
+          v.query([...values], {
+            namespace: o.partition,
+            topK: o.topK,
+            returnMetadata: "none",
+            // Vectorize estimates its scores, about 0.2 too low, unless it returns the vectors as well.
+            returnValues: o.exact === true,
+          }),
+          6000,
+        );
+        return matches.map((x) => ({ id: x.id, score: x.score }));
       },
       async upsert(items) {
         await v.upsert(

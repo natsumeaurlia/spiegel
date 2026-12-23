@@ -247,7 +247,11 @@ export interface VectorIndex {
   upsert(items: VectorItem[]): Promise<void>;
   query(
     values: Float32Array,
-    opts: { partition: string; topK: number },
+    /**
+     * `exact` asks for the true cosine where the index would estimate it. Set it to compare a score with a fixed
+     * number; an order needs no exact scores. At most 50 neighbours.
+     */
+    opts: { partition: string; topK: number; exact?: boolean },
   ): Promise<{ id: string; score: number }[]>;
   delete(ids: string[], partition?: string): Promise<void>;
 }
