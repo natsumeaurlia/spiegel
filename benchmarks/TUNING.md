@@ -830,3 +830,42 @@ The judge orders what it reads well. Most is lost inside the right document befo
 The constants of the coverage score come from its authors, who chose them on questions of LegalBench-RAG mini, among them questions this repository keeps out of development. A gain on that benchmark would not be independent evidence for it.
 
 To measure: each switch alone and all together on the development questions, with every answer of the judge a real one; the conversation sets and PrecisionMemBench; the neurons of a recall; and the time of a rerank call with 80 passages (limit 800 ms) and of six judge requests at once. The harness of round 6 embedded the body of a chunk alone, while the engine also puts its context header in front, so `vector.openingWords` needs a harness that embeds what the queue does.
+
+## Round 8
+
+Round 8 asked what text a model should be given to answer from: how much, in which order and with which dates. No answer was generated and no model was paid. It measured whether the text holds the labelled evidence.
+
+### How it was measured
+
+- Development questions only: LoCoMo (760, in 512-token pieces), its English and Japanese versions stored as documents (231 each) and LongMemEval S (100 in 512-token pieces, 50 of them stored through the sessions API). Many questions share a conversation, so the sets are not independent and the intervals are too narrow.
+- "Complete" counts a question when every labelled turn is in the text. "Same size" takes the hits of the same search, best first, up to as many tokens. Tokens are the estimate of `maxTokens`. Vectors and reranker were the local copies of round 7.
+- Intervals are 95% bootstrap intervals of the paired difference, in points.
+
+### What `contextTokens` returns
+
+| Set                  | Budget | Tokens read | Complete | Same size | Difference        | Whole scopes |
+| -------------------- | -----: | ----------: | -------- | --------- | ----------------- | -----------: |
+| LoCoMo               |  7,000 |       6,573 | 0.857    | 0.841     | +1.6 [+0.8, +2.5] |            0 |
+| LoCoMo               | 15,000 |      12,929 | 0.913    | 0.899     | +1.4 [+0.7, +2.4] |            0 |
+| LoCoMo               | 25,000 |      19,915 | 0.943    | 0.918     | +2.5 [+1.4, +3.7] |           81 |
+| LoCoMo, documents    |  7,000 |       6,704 | 0.944    | 0.944     | 0.0               |            0 |
+| LoCoMo, documents    | 15,000 |      14,141 | 0.987    | 0.965     | +2.2 [+0.4, +4.3] |           81 |
+| LoCoMo, documents    | 25,000 |      16,490 | 1.000    | 0.965     | +3.5 [+1.3, +6.1] |          231 |
+| LoCoMo in Japanese   |  7,000 |       6,753 | 0.818    | 0.823     | -0.4 [-1.3, 0.0]  |            0 |
+| LoCoMo in Japanese   | 15,000 |      13,514 | 0.866    | 0.866     | 0.0               |            0 |
+| LoCoMo in Japanese   | 25,000 |      20,965 | 0.918    | 0.909     | +0.9 [0.0, +2.2]  |           81 |
+| LongMemEval          |  7,000 |       6,807 | 0.760    | 0.760     | 0.0               |            0 |
+| LongMemEval          | 15,000 |      10,287 | 0.850    | 0.850     | 0.0               |            0 |
+| LongMemEval          | 25,000 |      14,554 | 0.880    | 0.880     | 0.0               |            0 |
+| LongMemEval sessions |  7,000 |       6,782 | 0.820    | 0.840     | -2.0 [-6.0, 0.0]  |            0 |
+| LongMemEval sessions | 15,000 |       9,616 | 0.920    | 0.920     | 0.0               |            0 |
+| LongMemEval sessions | 25,000 |      10,357 | 0.920    | 0.920     | 0.0               |            0 |
+
+- In "same size" the search finds at most 60 candidates, so with a whole scope it can hold fewer tokens than the passages. A difference of three questions or fewer is no difference; that covers every row below 1 point and the 7,000 row of the sessions (one question).
+- A scope that fits is the clearest gain. On scopes that do not fit, the gain is in LoCoMo pieces only, from the neighbours.
+- Neighbours first shared the budget with the hits by rank. That pushed hits out: 0.860 against 0.920 for the search alone on LongMemEval sessions at 15,000. They now take only the room the hits leave, at most 15% of the budget.
+- Stopping at 7,000 where the best text leads the tenth by 7 logits: against always using 25,000, LongMemEval reads 14,554 tokens instead of 24,545 and loses one question of 100; LoCoMo loses two of 760 and saves 8%. The value was chosen on LongMemEval and the documents before the 760 questions ran. Of the questions a wide budget completes, the half with the smaller lead holds 12 of 13 on LongMemEval and 54 of 69 on LoCoMo, but 10 of 25 in Japanese: there the lead says nothing.
+- A recall with `contextTokens` takes 10 to 11 D1 calls, one more than without. On a machine of the test bench the dates take 0.6 ms of CPU for 25,000 tokens, speakers 0.3 and the check for instructions 2.0. Rows read and CPU on Workers were not measured.
+- `memories` do not change: PrecisionMemBench gave the same memories for all 77 questions before and after (49 correct in this setup, which is not the published one).
+
+Whether models answer better with these texts is not known. More text is not the same as better answers, so no default of an existing call changed.

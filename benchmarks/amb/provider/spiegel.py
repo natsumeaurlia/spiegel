@@ -94,7 +94,7 @@ class SpiegelProvider(MemoryProvider):
         return "\n".join(out)
 
     def retrieve(self, query, k=10, user_id=None, query_timestamp=None, filters=None):
-        # The text the model reads, in tokens. 0 returns the admitted memories only, as older runs did.
+        # The text the model reads, in tokens. 0 returns the hits as they are, without dates or speakers.
         room = int(os.environ.get("SPIEGEL_CONTEXT_TOKENS", "7000"))
         r = self.request(
             "recall",
@@ -104,12 +104,16 @@ class SpiegelProvider(MemoryProvider):
                 referenceTime=query_timestamp,
                 timeZone="UTC",
                 filter=filters or {},
+                # As the published runs (docs/benchmarks.md). Without `fill` a question with no sure hit gets no text.
                 dedupe="none",
+                rerank="on",
+                fill=50 if room else True,
                 **(dict(contextTokens=room) if room else dict(limit=min(20, k))),
             ),
         )
         if not room:
-            return [Document(m["source_ref"], m["body"], user_id) for m in r["memories"]], r
+            hits = r["memories"] + r.get("context", [])
+            return [Document(m["source_ref"], m["body"], user_id) for m in hits], r
         docs = [Document(x["source_ref"], self.passage(x), user_id) for x in r["passages"]]
         beside = self.beside(r)
         # Some prompts print the raw answer in place of the documents, every body twice. Without it all get the same text.
