@@ -551,7 +551,7 @@ What still limits the score: on LegalBench the right document is the leading one
 
 ## Round 6
 
-Round 6 asked whether a decision model on Workers AI, reading the leading passages last, orders them better than the reranker alone. It is the first round measured with the production embedding model: `@cf/google/embeddinggemma-2` made every vector of the question and document sets below, except where the table says otherwise. The reranker stayed the local copy of `bge-reranker-base`, and the judge answered from Workers AI through a cache with a spending limit. All trials of the round together cost 57,000 neurons, $0.62.
+Round 6 asked whether a decision model on Workers AI, reading the leading passages last, orders them better than the reranker alone. It is the first round measured with the production embedding model: `@cf/google/embeddinggemma-2` made every vector of the question and document sets below, except where the table says otherwise. The reranker stayed the local copy of `bge-reranker-base`, and the judge answered from Workers AI through a cache with a spending limit. The trials of the judge cost 57,000 neurons, $0.62; the comparison of Vectorize scores at the end of this round cost 5,800 more, $0.06.
 
 ### How it was measured
 
@@ -630,7 +630,7 @@ The engine then ran on the recorded lists. After the first 174 questions with th
 - The larger collection lost the true nearest more often: 85.0% of its questions had it among the 50, against 97.1% for `funes-memory` and 94.4% in Japanese. Two collections in two languages do not show whether size is the reason.
 - LegalBench-RAG was only simulated, since 79,000 more vectors would have cost about $0.60. Two settings of product quantization lie on either side of the recorded lists on most measures. Recall@5 on 280 questions without the judge was 0.451 with the finer one (+0.021 [+0.003, +0.041] against exact neighbours, a direction nothing explains) and 0.424 with the coarser one (-0.007 [-0.028, +0.015]). That shows no large loss, and not what the real index would do on documents.
 - PrecisionMemBench with errors of the measured size answered 58 to 59 of 77 against 60 in three trials, and the empty error did not rise.
-- **Linking near memories did not work on Vectorize.** Of 1,320 pairs above `knn.minScore` around 220 stored memories, the estimated scores let 20 pass. The link step now asks for exact scores, which let 1,320 pass, 1,303 of them the true ones. All six neighbours of every memory passed 0.78, so with `embeddinggemma-2` that limit selects nothing; choose another before turning `knn` on.
+- **Linking near memories did not work on Vectorize.** Of 1,320 pairs above `knn.minScore` around 220 stored memories, the estimated scores let 20 pass. The link step now asks for exact scores, which let 1,320 pass, 1,303 of them the true ones. All six neighbours of every memory passed 0.78, so with `embeddinggemma-2` that limit selects nothing in these two sets; choose another before turning `knn` on.
 - **The judge on conversations it was not developed on.** The same runs compare it with the reranker alone, on the estimated lists:
 
 | Questions                 | Answer first   | MRR                     | found@8                                 |
