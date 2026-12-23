@@ -387,3 +387,14 @@ test("a question of nothing but a time is answered by the dates and not by the j
     expect(r.memories.length).toBeGreaterThan(0);
   }
 });
+
+test("another wording does not undo that a memory holds every word of the question", async () => {
+  const body = "倉庫の床は業者が掃除する。水曜の清掃車と洗剤の在庫も確認する。",
+    s = await boot([...notes, ...others, body], () => 0.03, {
+      logit: () => 3,
+    });
+  for (const more of [{}, { also: ["清掃車 洗剤 在庫 水曜 補充 発注"] }])
+    expect(
+      (await s.ask("倉庫 業者 掃除", more)).memories.map((m) => m.body),
+    ).toContain(body);
+});

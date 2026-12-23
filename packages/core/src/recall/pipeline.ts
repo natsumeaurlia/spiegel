@@ -1003,7 +1003,9 @@ export async function recall(
       };
     });
     const [best] = [...readings].sort((a, b) => a.lnE - b.lnE || b.cov - a.cov);
-    return { words, readings, ...best! };
+    // Another wording may fit better. That does not undo that the memory holds every word of the question.
+    const full = Math.max(readings[0]!.cov, best!.cov) >= 0.95;
+    return { words, readings, full, ...best! };
   };
   // A match far rarer than chance with a clear lead over the next one leaves dense nothing to add.
   const settled = () => {
@@ -1150,7 +1152,7 @@ export async function recall(
   const build = (x: Detail) => {
     const m = rows.get(x.id);
     if (!m) return [];
-    const { words, shared, cov, ask, lnE: chance, readings } = measure(m);
+    const { words, shared, cov, full, ask, lnE: chance, readings } = measure(m);
     const leg = (l: string) => x.legs.find((y) => y.leg === l);
     const rank = leg("dense")?.rank ?? Infinity,
       moderate = rank <= gap.moderate;
@@ -1255,7 +1257,7 @@ export async function recall(
           ? 0.6
           : 1;
     x.score *= x.decay * x.lifecycle_factor;
-    return [{ ...x, words, m, cov }];
+    return [{ ...x, words, m, cov, full }];
   };
   const items = ranked.flatMap(build);
   // A drilled chunk inherits its source's best fused score, scaled by how much of the query it holds.
@@ -1785,7 +1787,7 @@ export async function recall(
         // A tag names the memory and a memory with every word of the question speaks for itself, so those stay.
         if (all && Math.max(...chances) < trust.refuse) {
           for (const x of candidates)
-            if (x.rule !== "R1" && x.cov < 0.95) x.rule = null;
+            if (x.rule !== "R1" && !x.full) x.rule = null;
           refused = true;
         }
       }
@@ -2039,7 +2041,7 @@ export async function recall(
   mark("rerank");
   if (req.explain)
     explain.results = items.map(
-      ({ m: _memory, words: _words, cov: _cov, ...x }) => x,
+      ({ m: _memory, words: _words, cov: _cov, full: _full, ...x }) => x,
     );
   // Drilled chunks the gate did not admit never surface: they were pulled in only for the reranker.
   const pass = candidates
