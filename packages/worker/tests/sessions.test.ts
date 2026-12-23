@@ -593,6 +593,23 @@ test("a tool call sent by the hook comes back as evidence over REST and MCP", as
     200,
     { inserted: 0, skipped: 2 },
   ]);
+  // Arguments the hook had to shorten lose their secrets like short ones.
+  const long = {
+    ...envelope,
+    toolCallId: "toolu_long",
+    toolInput: {
+      passphrase: "tiger lily moon",
+      body: "a plain line\n".repeat(6000),
+    },
+  };
+  await call(path, {
+    token,
+    json: { scope: "space", ...sessionBatch(long) },
+  });
+  const [, stored] = await call(`sessions/${sessionIdOf(envelope)}`, { token });
+  expect(JSON.stringify(stored)).toContain("[秘密値]");
+  expect(JSON.stringify(stored)).toContain("a plain line");
+  expect(JSON.stringify(stored)).not.toContain("tiger");
   const query = "kestrel ship refused";
   const [, plain] = await call("recall", { token, json: { query } });
   expect(plain).not.toHaveProperty("session_evidence");

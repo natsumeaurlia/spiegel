@@ -1,7 +1,9 @@
 import { Database } from "bun:sqlite";
 import { test, expect, afterAll } from "bun:test";
 import { appendFileSync } from "node:fs";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { createSpiegel } from "../src";
+import { d1 } from "../src/drivers/d1";
 import { sqlite } from "../src/drivers/sqlite";
 import { registry } from "../src/driver";
 import { defaultPrivacy, keysetPolicy } from "../src/policy";
@@ -14,7 +16,7 @@ import type {
   SpiegelDeps,
   SqlDriver,
 } from "../src/types";
-import type { SessionMessageInput } from "../src/session-store";
+import { sessions, type SessionMessageInput } from "../src/session-store";
 
 afterAll(() => {
   if (process.env.SQL_CAPTURE)
@@ -403,4 +405,115 @@ test("the end of a long output is searchable, and chat-completions names are rea
     },
     { toolCallId: "c1", toolName: "shell", content: "heron.log" },
   ]);
+});
+
+test("a match in a scope the caller cannot read costs two rows, and only the best matches are looked at", async () => {
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      modules: true,
+      script: "export default {fetch(){return new Response()}}",
+      d1Databases: ["DB"],
+      compatibilityDate: "2026-03-27",
+    }),
+  );
+  try {
+    const raw = await mf.getD1Database("DB");
+    let rows = 0;
+    const db = d1({
+      prepare: (q: string) => raw.prepare(q),
+      batch: async (list: never[]) => {
+        const out = await raw.batch(list);
+        for (const x of out) rows += x.meta.rows_read;
+        return out;
+      },
+    } as never);
+    await ensureSchema(db);
+    const api = sessions({
+      // Reads go through a batch, so that they are counted.
+      db: {
+        ...db,
+        all: async (q, b = []) =>
+          (await db.batch([{ name: "", sql: q, binds: b }]))[0].rows as never,
+      },
+      scope: keysetPolicy(),
+      privacy: defaultPrivacy(db),
+    });
+    const writer = (key: string): Principal => ({
+      kind: "member",
+      ref: "user:" + key,
+      grants: ["read", "write"],
+      scopeKeys: [key],
+    });
+    const fill = async (key: string, sessionId: string, n: number) => {
+      for (let at = 0; at < n; at += 50)
+        await api.append(writer(key), {
+          scope: key,
+          sessionId,
+          session: { document: false },
+          messages: Array.from({ length: 50 }, (_, i) =>
+            output("m" + (at + i), "kestrel build error " + (at + i)),
+          ),
+        });
+    };
+    const look = async (more: object = {}, matches?: number) => {
+      rows = 0;
+      const { hits } = await api.search(
+        writer("a"),
+        { query: "kestrel build error", contextTurns: 0, limit: 3, ...more },
+        { matches },
+      );
+      return [hits.length, rows];
+    };
+    const [, base] = await look();
+    await fill("b", "others", 200);
+    const [none, foreign] = await look();
+    expect(none).toBe(0);
+    expect(foreign - base).toBeLessThanOrEqual(2 * 200 + 5);
+    const [, few] = await look({}, 50);
+    expect(few - base).toBeLessThanOrEqual(2 * 50 + 5);
+    await fill("a", "mine", 200);
+    expect((await look())[0]).toBe(3);
+    const [left, excluded] = await look({ excludeSessionId: "mine" });
+    expect(left).toBe(0);
+    expect(excluded - base).toBeLessThanOrEqual(2 * 400 + 10);
+  } finally {
+    await mf.dispose();
+  }
+}, 30_000);
+
+test("long outputs are read through once to judge them and a few times to quote them", async () => {
+  const { put, evidence } = await fixture();
+  const text = "モジュールの読み込みに時間がかかりました。\n".repeat(700);
+  await put(
+    "task.long",
+    Array.from({ length: 12 }, (_, i) =>
+      output("m" + i, `${text}"${i}"\n倉庫の在庫同期が時間切れ ${i}\n`),
+    ),
+  );
+  const normalize = String.prototype.normalize;
+  let read = 0;
+  String.prototype.normalize = function (this: string, form?: string) {
+    read += this.length;
+    return normalize.call(this, form);
+  };
+  try {
+    const sessions = { limit: 3, maxTokens: 800 };
+    const { items } = await evidence("在庫同期が時間切れになった原因は？", {
+      sessions,
+    });
+    expect(items).toHaveLength(3);
+    // Three turns, each folded, checked for instructions and folded again for its excerpt.
+    expect(read / text.length).toBeLessThan(3 * 3 + 2);
+    read = 0;
+    expect(
+      (
+        await evidence("在庫の棚卸しを来週の会議で話した担当者は？", {
+          sessions,
+        })
+      ).items,
+    ).toEqual([]);
+    expect(read / text.length).toBeLessThan(12 + 2);
+  } finally {
+    String.prototype.normalize = normalize;
+  }
 });

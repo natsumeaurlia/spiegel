@@ -18,6 +18,8 @@ const special: Record<string, string> = {
   đ: "d",
 };
 export function fold(text: string) {
+  // Most tool output is plain ASCII, which the steps below only turn to lower case.
+  if (/^[\x00-\x7f]*$/.test(text)) return text.toLowerCase();
   return text
     .normalize("NFKC")
     .toLowerCase()

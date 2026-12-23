@@ -24,6 +24,7 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 - The harness hook stores the conversation with its tool calls and outputs when `--session-scope` names a scope. Before, no hook sent any turn. It also takes tool results that are objects, which Claude Code sends, and `PostToolUseFailure`.
 - `spiegel sessions append` sends tool calls and tool outputs, and whole files with `--messages`. Before, it could send only text.
 - `append` reads `tool_calls` and `tool_call_id` as chat-completions clients write them. Before, it dropped them without an error. `spiegel_append_session` takes texts of up to 200,000 characters, as REST does, instead of refusing more than 20,000.
+- Appends to one session at the same time are all stored. Before, the fourth and later ones could fail, as with parallel tool calls.
 - Session search reads matches best first and stops at the limit. With 3,000 matching turns that is 35 D1 rows instead of 12,000 in Miniflare. It also finds words after the first 16,000 characters of a tool output, in turns stored from now on.
 
 ### Questions in Japanese get settings of their own

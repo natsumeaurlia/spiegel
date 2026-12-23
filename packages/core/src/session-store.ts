@@ -18,7 +18,7 @@ import {
   stmt,
   write,
 } from "./driver";
-import { can, internal, keys, safeTerms, scrub } from "./policy";
+import { can, internal, keys, narrowed, safeTerms, scrub } from "./policy";
 import {
   bodyTokens,
   identTokens,
@@ -43,6 +43,7 @@ import {
   readThoughts,
   thinkingOf,
   thoughtInput,
+  turnNotSuspended,
   type SessionThought,
   type SessionThoughtsResult,
   type ThoughtOutcome,
@@ -86,6 +87,10 @@ export interface SessionAppendRequest {
   ackedThought?: number;
   /** Memories the agent already has in front of it, up to 100. No thought is made of them. */
   knownMemories?: number[];
+  /** True when nobody would show a thought to the agent now, as for a subagent. It then waits for a later append. */
+  holdThoughts?: boolean;
+  /** Same as `RecallRequest.audience`, for the thoughts. It does not limit where the turns are stored. */
+  audience?: string[];
 }
 export interface SessionAppendResult {
   sessionId: string;
@@ -209,7 +214,12 @@ export interface SessionsApi {
     sessionId: string,
     opts?: SessionGetRequest,
   ): Promise<SessionGetResult | null>;
-  search(p: Principal, req: SessionSearchRequest): Promise<SessionSearchResult>;
+  /** With `matches`, only so many of the best matches in the index are looked at, whoever they belong to. */
+  search(
+    p: Principal,
+    req: SessionSearchRequest,
+    opts?: { matches?: number },
+  ): Promise<SessionSearchResult>;
   flush(
     p: Principal,
     sessionId: string,
@@ -230,13 +240,13 @@ export interface SessionsApi {
   thoughts(
     p: Principal,
     sessionId: string,
-    opts?: { scope?: string[]; ackedThought?: number },
+    opts?: { scope?: string[]; ackedThought?: number; audience?: string[] },
   ): Promise<SessionThoughtsResult | null>;
   /** Checks a session for a thought now. Hosts with `waitUntil` need not call it: an append starts the check. */
   think(
     p: Principal,
     sessionId: string,
-    opts?: { scope?: string[] },
+    opts?: { scope?: string[]; audience?: string[] },
   ): Promise<ThoughtOutcome>;
 }
 export interface SessionScanTurn {
@@ -311,9 +321,6 @@ const CUE =
   /^(?:#{1,6}\s|(?:new|next|another|different)\s+(?:task|topic|question|issue)\b|(?:next|task)\s*:|moving on\b|switching (?:to|gears)\b|別の(?:タスク|話|件|質問)|次に|次は|新しい(?:タスク|話題)|話は変わ|ところで|另外|下一个|新任务)/i;
 const put = (name: string, s: SqlFragment) => stmt(name, s, "write");
 const shown = raw("t.privacy_state IN ('clean','redacted')");
-const turnNotSuspended = raw(
-  "NOT EXISTS(SELECT 1 FROM sp_session_authors a CROSS JOIN sp_principals u ON u.ref=a.ref WHERE a.session_pk=t.session_pk AND a.seq_from=(SELECT max(a2.seq_from) FROM sp_session_authors a2 WHERE a2.session_pk=t.session_pk AND a2.seq_from<=t.seq) AND u.state='suspended')",
-);
 const clip = (s: string, n: number) =>
   s.length <= n ? s : s.slice(0, /[\uD800-\uDBFF]/.test(s[n - 1]) ? n - 1 : n);
 function cut(text: string, max: number) {
@@ -1778,7 +1785,8 @@ export function sessions(d: SpiegelDeps): SessionsApi {
     );
     const config = configOf(req.session),
       input = req.messages.map(messageOf),
-      noted = thoughtInput(req);
+      noted = thoughtInput(req),
+      reader = narrowed(p, req.audience);
     const decision = await d.scope.writable(p, req.scope, {
       scope: req.scope,
       body: "session",
@@ -2176,16 +2184,16 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         retained: 0,
         ...(anyTruncated ? { truncated: true } : {}),
       };
-      if (!fresh.length) return followSession(d, p, s, req, noted, result, []);
-      const prevSeq = s.last_seq;
-      const nextSeq = prevSeq + fresh.length;
+      if (!fresh.length)
+        return followSession(d, reader, s, req, noted, result, []);
       const callerActive = sql`NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended')`;
-      const turnGuard = sql`s.id=${s.id} AND s.last_seq=${nextSeq} AND s.flushed_seq<${nextSeq} AND ${callerActive}`;
-      // Each sequence number is taken from the row this batch just advanced, so concurrent appends never share one.
+      // Each sequence number is taken from the row this batch just advanced, so concurrent appends never share one. The
+      // guard holds only after that: the row then stands at least this many turns past what was read above.
+      const turnGuard = sql`s.id=${s.id} AND s.last_seq>=${s.last_seq + fresh.length} AND s.flushed_seq<=s.last_seq-${fresh.length} AND ${callerActive}`;
       const ss = [
         put(
           "session.advance",
-          sql`UPDATE sp_sessions SET last_seq=last_seq+${fresh.length},last_activity_at=${time},pending_turn_ends=pending_turn_ends+${+!!req.turnEnd} WHERE id=${s.id} AND last_seq=${prevSeq} AND EXISTS(SELECT 1 FROM sp_sessions s WHERE s.id=${s.id} AND ${access(d, p)}) AND ${callerActive} RETURNING *`,
+          sql`UPDATE sp_sessions SET last_seq=last_seq+${fresh.length},last_activity_at=${time},pending_turn_ends=pending_turn_ends+${+!!req.turnEnd} WHERE id=${s.id} AND EXISTS(SELECT 1 FROM sp_sessions s WHERE s.id=${s.id} AND ${access(d, p)}) AND ${callerActive} RETURNING *`,
         ),
       ];
       // One row per change of writer, so a flush by the cron still knows who wrote each turn.
@@ -2268,7 +2276,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         }
       return followSession(
         d,
-        p,
+        reader,
         s,
         req,
         noted,
@@ -2324,7 +2332,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         nextAfterSeq: rows.length > limit ? rows[limit - 1].seq : null,
       };
     },
-    async search(p, req) {
+    async search(p, req, opts = {}) {
       check(
         !!req &&
           typeof req.query === "string" &&
@@ -2350,15 +2358,22 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       const expr = q.state === "held" ? "" : matchExpr(q.text);
       if (!expr) return empty;
       const time = now(d);
+      const readable = ids(keys(p).filter((k) => !scope || scope.includes(k)));
+      // The index holds every scope. What the turn itself can settle is asked first, so that a turn of others costs one
+      // row more and not its session and writers too.
       const where = [
+        sql`t.scope_key IN ${readable}`,
+        ...(req.excludeSessionId
+          ? [
+              sql`t.session_pk NOT IN (SELECT x.id FROM sp_sessions x WHERE x.scope_key IN ${readable} AND x.session_id=${req.excludeSessionId})`,
+            ]
+          : []),
         access(d, p, scope),
         shown,
         turnNotSuspended,
         sql`(t.expires_at IS NULL OR t.expires_at>${time})`,
       ];
       if (req.sessionId) where.push(sql`s.session_id=${req.sessionId}`);
-      if (req.excludeSessionId)
-        where.push(sql`s.session_id<>${req.excludeSessionId}`);
       if (req.role) where.push(sql`t.role=${req.role}`);
       if (after !== null) where.push(sql`t.created_at>=${after}`);
       if (before !== null) where.push(sql`t.created_at<${before}`);
@@ -2368,8 +2383,9 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         db,
         stmt(
           "session.search",
-          // `ORDER BY f.rank` reads turns best first and stops at the limit. Ordering by `bm25()` reads every match.
-          sql`SELECT t.session_pk,t.seq,t.role,t.content,t.tool_calls_json,t.tool_name,t.tool_output,t.created_at,s.session_id,s.scope_key,-f.rank score FROM sp_session_turns_fts f CROSS JOIN sp_session_turns t ON t.id=f.rowid CROSS JOIN sp_sessions s ON s.id=t.session_pk WHERE sp_session_turns_fts MATCH ${expr} AND ${and(...where)} ORDER BY f.rank LIMIT ${limit}`,
+          // `ORDER BY f.rank` reads turns best first and stops at the limit, once enough of them are the caller's to
+          // read. Ordering by `bm25()` reads every match.
+          sql`SELECT t.session_pk,t.seq,t.role,t.content,t.tool_calls_json,t.tool_name,t.tool_output,t.created_at,s.session_id,s.scope_key,-f.rank score FROM ${opts.matches ? sql`(SELECT x.rowid,x.rank FROM sp_session_turns_fts x WHERE sp_session_turns_fts MATCH ${expr} ORDER BY x.rank LIMIT ${opts.matches})` : raw("sp_session_turns_fts")} f CROSS JOIN sp_session_turns t ON t.id=f.rowid CROSS JOIN sp_sessions s ON s.id=t.session_pk WHERE ${opts.matches ? raw("1") : sql`sp_session_turns_fts MATCH ${expr}`} AND ${and(...where)} ORDER BY f.rank LIMIT ${limit}`,
           "visible",
         ),
       );
@@ -2459,6 +2475,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
     async thoughts(p, sessionId, opts = {}) {
       const { acked } = thoughtInput(opts);
       if (p.kind === "link") return null;
+      check(can(p, "read"), "FORBIDDEN");
       if (acked) writer(p);
       const s = await find(p, sessionId, opts.scope);
       return s ? readThoughts(d, p, s, acked) : null;

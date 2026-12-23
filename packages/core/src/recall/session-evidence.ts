@@ -23,6 +23,8 @@ const LIMIT = 3,
   MAX_LIMIT = 10,
   TOKENS = 800,
   MAX_TOKENS = 4000,
+  /** The best matches of all scopes that are looked at. A chatty neighbour must not make every recall read its turns. */
+  MATCHES = 5000,
   /** Below this an excerpt says too little to be worth its place. */
   MIN_TOKENS = 24;
 /** Share of the question's words a turn must hold. BM25 alone returns a turn for any single common word. */
@@ -64,7 +66,8 @@ function concepts(q: string) {
     .filter((x) => x.length >= 5);
   return { groups, exact, units: unique([...groups.flat(), ...t.ident]) };
 }
-const squeeze = (s: string) => fold(s).replace(/[^\p{L}\p{N}]+/gu, "");
+const tight = (folded: string) => folded.replace(/[^\p{L}\p{N}]+/gu, "");
+const squeeze = (s: string) => tight(fold(s));
 type Question = ReturnType<typeof concepts>;
 const holds = (folded: string, u: string) =>
   latin.test(u)
@@ -72,14 +75,13 @@ const holds = (folded: string, u: string) =>
     : folded.includes(u);
 const covered = (folded: string, q: Question) =>
   q.groups.filter((g) => g.some((u) => holds(folded, u))).length;
-function bears(text: string, questions: Question[]) {
-  const folded = fold(text);
-  let tight: string | undefined;
+function bears(folded: string, questions: Question[]) {
+  let plain: string | undefined;
   return questions.some(
     (q) =>
       (q.groups.length > 0 &&
         covered(folded, q) >= Math.ceil(q.groups.length * COVERAGE)) ||
-      q.exact.some((x) => (tight ??= squeeze(text)).includes(x)),
+      q.exact.some((x) => (plain ??= tight(folded)).includes(x)),
   );
 }
 
@@ -124,13 +126,15 @@ function fitted(
   max: number,
 ): SessionEvidenceItem | null {
   if (itemCost(item) <= max) return item;
-  const full = item.text,
-    room = max - itemCost({ ...item, text: "", truncated: true });
+  const full = item.text;
+  let text = full;
+  const room = max - itemCost({ ...item, text: "", truncated: true });
   let chars = Math.floor((room * full.length) / (readerCost(full) || 1));
-  // Characters differ in cost and quotes are escaped, so the first estimate can be too long.
+  // Characters differ in cost and quotes are escaped, so the first estimate can be too long. The next one is looked for
+  // inside it, because a search through a long output is what costs time here.
   for (; room >= MIN_TOKENS && chars >= MIN_TOKENS;) {
-    const [a, b] = excerptWindows(full, units, { chars })[0],
-      next = { ...item, text: full.slice(a, b), truncated: true };
+    text = text.slice(...excerptWindows(text, units, { chars })[0]);
+    const next = { ...item, text, truncated: true };
     if (itemCost(next) <= max) return next;
     chars = Math.floor(chars * 0.8);
   }
@@ -188,16 +192,20 @@ export async function sessionEvidence(
       ends = [window?.to, asOf === null ? null : asOf + 1].filter(
         (x): x is number => x != null,
       );
-    const { hits } = await search(p, {
-      query,
-      scope: req.scope,
-      excludeSessionId: opts.excludeSessionId,
-      after: window?.from ?? undefined,
-      before: ends.length ? Math.min(...ends) : undefined,
-      // Some hits only share a common word or repeat what is shown already.
-      limit: Math.min(50, limit * 4),
-      contextTurns: 0,
-    });
+    const { hits } = await search(
+      p,
+      {
+        query,
+        scope: req.scope,
+        excludeSessionId: opts.excludeSessionId,
+        after: window?.from ?? undefined,
+        before: ends.length ? Math.min(...ends) : undefined,
+        // Some hits only share a common word or repeat what is shown already.
+        limit: Math.min(50, limit * 4),
+        contextTurns: 0,
+      },
+      { matches: MATCHES },
+    );
     const questions = wordings.map((x) => concepts(x.slice(0, 1024))),
       units = unique(questions.flatMap((q) => q.units)),
       echo = squeeze(req.query),
@@ -206,17 +214,24 @@ export async function sessionEvidence(
     for (const h of hits) {
       if (out.items.length >= limit || room < MIN_TOKENS) break;
       if (h.toolName && OWN_TOOL.test(h.toolName)) continue;
-      const parts = partsOf(h),
-        whole = [h.toolName ?? "", ...parts.map((x) => x.text)].join("\n");
-      if (!parts.length || !bears(whole, questions)) continue;
+      const parts = partsOf(h).map((part) => ({
+          part,
+          folded: fold(part.text),
+        })),
+        name = h.toolName ?? "";
+      if (
+        !parts.length ||
+        !bears(
+          [fold(name), ...parts.map((x) => x.folded)].join("\n"),
+          questions,
+        )
+      )
+        continue;
       const best = parts
-        .map((part) => {
-          const folded = fold(part.text);
-          return {
-            part,
-            n: Math.max(...questions.map((q) => covered(folded, q))),
-          };
-        })
+        .map(({ part, folded }) => ({
+          part,
+          n: Math.max(...questions.map((q) => covered(folded, q))),
+        }))
         .reduce((a, b) => (b.n > a.n ? b : a)).part;
       // A client that streams its session has just stored the question itself.
       if (h.role === "user" && squeeze(best.text) === echo) continue;
@@ -228,7 +243,11 @@ export async function sessionEvidence(
         continue;
       seen.add(text);
       // Judged on the whole turn, so an excerpt cannot hide what stands around it.
-      if (detectInstructionInjection(whole)) {
+      if (
+        detectInstructionInjection(
+          [name, ...parts.map((x) => x.part.text)].join("\n"),
+        )
+      ) {
         if (out.withheld.length < limit)
           out.withheld.push({
             session_id: h.sessionId,

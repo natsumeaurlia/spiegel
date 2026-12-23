@@ -310,6 +310,13 @@ try {
         return true;
       if (name === "graph.G1" && /^SCAN (?:top_e|te|cand|c)\b/.test(detail))
         return true;
+      // The best full-text matches, cut to a fixed number before the turns are read.
+      if (
+        name === "session.search" &&
+        /ORDER BY x\.rank LIMIT/.test(sql) &&
+        /^SCAN f$/.test(detail)
+      )
+        return true;
       // Singleton 1-row settings table (`sp_settings WHERE id=1`).
       if (/^SCAN sp_settings\b/.test(detail)) return true;
       // Bounded privacy term dictionary (`LIMIT 4096`/`4097`).

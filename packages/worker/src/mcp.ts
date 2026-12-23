@@ -570,9 +570,10 @@ const tools = {
       sessionId,
       scope: strs.optional(),
       ackedThought: z.int().min(0).optional(),
+      audience: strs.optional(),
     }),
-    (api, p, { sessionId, scope, ackedThought }) =>
-      api.sessions.thoughts(p, sessionId, { scope, ackedThought }),
+    (api, p, { sessionId, scope, ackedThought, audience }) =>
+      api.sessions.thoughts(p, sessionId, { scope, ackedThought, audience }),
   ),
   append_session: tool(
     z.looseObject({
@@ -583,6 +584,7 @@ const tools = {
       session: sessionConfig.optional(),
       ackedThought: z.int().min(0).optional(),
       knownMemories: z.array(z.int().min(1)).max(100).optional(),
+      audience: strs.optional(),
     }),
     // Unattended MCP session auto-flushes copy only published fields. What they teach applies at once unless the scope asks a person first.
     async (api, p, a, ctx) => {
@@ -659,6 +661,7 @@ const tools = {
         ...(a.knownMemories !== undefined
           ? { knownMemories: a.knownMemories }
           : {}),
+        ...(a.audience !== undefined ? { audience: a.audience } : {}),
         ...(!auto || a.status === "proposed" ? { status: "proposed" } : {}),
       };
       const writer =

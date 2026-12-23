@@ -251,6 +251,17 @@ export const covered = (
 export const coveredBy = (d: SpiegelDeps, alias: string, at: number) =>
   sql`(${hiding(d, "max(top.id)", alias, at)})`;
 /** `at` is the time a reader asks about. History reads pass null and see hidden memories too. */
+/** `p` with no more than the keys in `audience`. */
+export function narrowed(p: Principal, audience?: string[]): Principal {
+  if (audience === undefined) return p;
+  check(
+    Array.isArray(audience) && audience.every((k) => typeof k === "string"),
+  );
+  return {
+    ...p,
+    scopeKeys: (p.scopeKeys ?? []).filter((k) => audience.includes(k)),
+  };
+}
 export function visible(
   d: SpiegelDeps,
   p: Principal,

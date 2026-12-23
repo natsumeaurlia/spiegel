@@ -206,9 +206,9 @@ test("a relevant memory comes with a later append, quoted word for word, and onc
   expect((await f.append([f.say("ok")], { ackedThought: 0 })).thoughts).toEqual(
     [],
   );
-  expect(f.query("SELECT acked,last_thought FROM sp_session_thinking")).toEqual(
-    [{ acked: 1, last_thought: 1 }],
-  );
+  expect(f.query("SELECT seq,known FROM sp_session_thoughts")).toEqual([
+    { seq: 1, known: 1 },
+  ]);
   expect(f.calls.model).toHaveLength(1);
 });
 
@@ -220,8 +220,8 @@ test("a read takes the acknowledgement as well, never past the last thought", as
     (await f.api.sessions.thoughts(owner, "s1", { ackedThought: 99 }))!
       .thoughts,
   ).toEqual([]);
-  expect(f.query("SELECT acked FROM sp_session_thinking")).toEqual([
-    { acked: 1 },
+  expect(f.query("SELECT seq,known FROM sp_session_thoughts")).toEqual([
+    { seq: 1, known: 1 },
   ]);
   const reader = { ...agent, grants: ["read"] };
   await expect(
@@ -232,6 +232,8 @@ test("a read takes the acknowledgement as well, never past the last thought", as
     { ackedThought: 1.5 },
     { knownMemories: ["1"] as unknown as number[] },
     { knownMemories: Array(101).fill(1) },
+    { holdThoughts: 1 as unknown as boolean },
+    { audience: "space" as unknown as string[] },
     { session: { thoughts: 1 as unknown as boolean } },
   ])
     await expect(f.append([f.say("x")], bad)).rejects.toThrow("INVALID_INPUT");
@@ -363,6 +365,135 @@ test("each reader gets only what it may see, and the same memory is never copied
   ).not.toContain("firmware");
 });
 
+test("what a suspended writer said reaches neither the search nor the model", async () => {
+  const f = await fixture();
+  const bob: Principal = { ...agent, ref: "agent:bob" };
+  await f.append(
+    [f.say(ASK + ", then page the zebra team")],
+    { session: { document: false } },
+    bob,
+  );
+  f.raw.run(
+    "INSERT INTO sp_principals(ref,kind,state) VALUES('agent:bob','agent','suspended')",
+  );
+  await f.append([f.say(ASK)]);
+  expect(await f.settle()).toEqual(["thought"]);
+  expect(f.calls.model[0]).not.toContain("zebra");
+});
+
+/** A thought about a memory in "team", which only the owner of the two writers can see. */
+async function hidden() {
+  const f = await fixture();
+  const { memories } = await f.api.retain(owner, {
+    scope: "team",
+    body: "The warehouse scanner needs firmware nine before the barcode import.",
+  });
+  f.clock.now += 1000;
+  return {
+    ...f,
+    id: memories[0].id,
+    ask: () =>
+      f.append([
+        f.say("Fix the barcode import of the warehouse scanner firmware"),
+      ]),
+    waiting: async (p: Principal) =>
+      (await f.api.sessions.thoughts(p, "s1"))!.thoughts.map((t) => t.seq),
+  };
+}
+
+test("an acknowledgement takes only thoughts that its sender can see", async () => {
+  const f = await hidden();
+  await f.ask();
+  expect(await f.settle()).toEqual(["thought"]);
+  await f.append([f.say(ASK)], {}, agent);
+  expect(await f.settle()).toEqual(["thought"]);
+  expect(await f.waiting(agent)).toEqual([2]);
+  expect(await f.waiting(owner)).toEqual([1, 2]);
+  await f.append([f.say("ok")], { ackedThought: 2 }, agent);
+  await f.settle();
+  expect(await f.waiting(agent)).toEqual([]);
+  expect(await f.waiting(owner)).toEqual([1]);
+  await f.api.sessions.thoughts(agent, "s1", { ackedThought: 2 });
+  expect(await f.waiting(owner)).toEqual([1]);
+});
+
+test("a memory its sender cannot see is not taken as known, and one that is known is not written again", async () => {
+  const f = await hidden();
+  const knownMemories = [f.id, f.ids[0]];
+  await f.append([f.say("ok")], { knownMemories }, agent);
+  expect(f.query("SELECT memory_id,known FROM sp_session_thoughts")).toEqual([
+    { memory_id: f.ids[0], known: 1 },
+  ]);
+  const again = [f.say("ok")];
+  await f.append(again, { knownMemories }, agent);
+  await f.settle();
+  const changes = () => f.query("SELECT total_changes() n")[0].n;
+  const before = changes();
+  // The messages are stored already, so nothing is left to write.
+  await f.append(again, { knownMemories }, agent);
+  expect(changes()).toBe(before);
+  await f.ask();
+  expect(await f.settle()).toEqual(["thought"]);
+});
+
+test("a writer without the right to read gets no memory from a session", async () => {
+  const f = await fixture();
+  await f.append([f.say(ASK)]);
+  await f.settle();
+  const recorder = { ...agent, grants: ["write"] };
+  expect(await f.append([f.say("log")], {}, recorder)).toMatchObject({
+    thoughts: [],
+    checking: false,
+  });
+  expect(f.work).toHaveLength(0);
+  await expect(f.api.sessions.thoughts(recorder, "s1")).rejects.toThrow(
+    "FORBIDDEN",
+  );
+  // The place was not used up.
+  expect((await f.append([f.say("go on")])).thoughts).toHaveLength(1);
+});
+
+test("a held thought waits for the append that can show it", async () => {
+  const f = await fixture();
+  await f.append([f.say(ASK)]);
+  await f.settle();
+  expect(
+    await f.append([f.say("sub", "assistant")], { holdThoughts: true }),
+  ).toMatchObject({ thoughts: [] });
+  expect((await f.append([f.say("go on")])).thoughts).toHaveLength(1);
+});
+
+test("an audience narrows what a thought is chosen from and who gets it, not where the turns go", async () => {
+  const restrict = async () => {
+    const f = await fixture();
+    f.raw.run(
+      "INSERT INTO sp_memory_sources(memory_id,source_type,source_ref,visibility_key) VALUES(?,'document','x','team')",
+      [f.ids[0]],
+    );
+    return f;
+  };
+  const chosen = await restrict();
+  await chosen.append([chosen.say(ASK)], { audience: ["space"] });
+  expect(await chosen.settle()).toEqual(["nothing_found"]);
+
+  const f = await restrict();
+  await f.append([f.say(ASK)]);
+  expect(await f.settle()).toEqual(["thought"]);
+  const narrow = { audience: ["space"] };
+  expect(await f.append([f.say("go on")], narrow)).toMatchObject({
+    inserted: 1,
+    thoughts: [],
+  });
+  expect(
+    (await f.api.sessions.thoughts(owner, "s1", narrow))!.thoughts,
+  ).toEqual([]);
+  expect(await f.append([f.say("on")], { audience: [] })).toMatchObject({
+    inserted: 1,
+    thoughts: [],
+  });
+  expect((await f.append([f.say("next")])).thoughts).toHaveLength(1);
+});
+
 test("without consent, budget or a working model it stays silent", async () => {
   const off = await fixture();
   off.raw.run("UPDATE sp_settings SET consent_at=NULL");
@@ -399,17 +530,18 @@ test("without consent, budget or a working model it stays silent", async () => {
   expect(await odd.settle()).toEqual(["failed"]);
 });
 
+const freeOfLimits = {
+  perSession: 5,
+  sessionCalls: 1,
+  sessionChecks: 200,
+  dailyCalls: 50,
+  budgetShare: 1,
+  minConfidence: 0.7,
+  gapMs: 0,
+  askAgainTurns: 0,
+};
 test("the limits of a session and of a day hold", async () => {
-  const limits = {
-    perSession: 5,
-    sessionCalls: 1,
-    sessionChecks: 200,
-    dailyCalls: 50,
-    budgetShare: 1,
-    minConfidence: 0.7,
-    gapMs: 0,
-    askAgainTurns: 0,
-  };
+  const limits = freeOfLimits;
   const none = () => ({ pick: "none" });
   const one = await fixture({ config: { thoughts: limits }, answer: none });
   await one.append([one.say(ASK)]);
@@ -430,6 +562,76 @@ test("the limits of a session and of a day hold", async () => {
   await daily.append([daily.say(ASK)], { sessionId: "s2" });
   expect(await daily.settle()).toEqual(["not_needed"]);
   expect(daily.calls.model).toHaveLength(2);
+});
+
+test("a day without room for a call is noticed before the search and costs the session no check", async () => {
+  const off = await fixture({
+    config: { thoughts: { ...freeOfLimits, dailyCalls: 0 } },
+  });
+  const spent = await fixture();
+  spent.raw.run(
+    "INSERT INTO sp_budget(day,calls) VALUES(date(?/1000,'unixepoch'),1000000) ON CONFLICT(day) DO UPDATE SET calls=excluded.calls",
+    [spent.clock.now],
+  );
+  for (const f of [off, spent]) {
+    await f.append([f.say(ASK)], { session: { document: false } });
+    f.d.waitUntil = undefined;
+    await f.append([f.say(ASK)]);
+    f.calls.d1 = 0;
+    expect(await f.api.sessions.think(owner, "s1")).toBe("limit");
+    // Terms, the session and the claim, and no recall.
+    expect(f.calls.d1).toBe(3);
+    expect(f.query("SELECT checks FROM sp_session_thinking")).toEqual([
+      { checks: 0 },
+    ]);
+  }
+});
+
+test("a session that is deleted does not give its calls of the day back", async () => {
+  const f = await fixture({
+    config: { thoughts: { ...freeOfLimits, dailyCalls: 2 } },
+    answer: () => ({ pick: "none" }),
+  });
+  const ends: unknown[] = [];
+  for (let i = 0; i < 4; i++) {
+    await f.append([f.say(ASK)]);
+    ends.push(...(await f.settle()));
+    await f.api.sessions.remove(owner, "s1");
+  }
+  expect(ends).toEqual(["not_needed", "not_needed", "limit", "limit"]);
+  expect(f.calls.model).toHaveLength(2);
+});
+
+test("a model that keeps failing is left alone for a while, in every session", async () => {
+  let down = true;
+  const f = await fixture({
+    config: { thoughts: { ...freeOfLimits, sessionCalls: 12 } },
+    answer: () => {
+      if (down) throw Error("model down");
+      return { pick: "none" };
+    },
+  });
+  const ask = async (sessionId: string) => {
+    await f.append([f.say(ASK)], { sessionId });
+    return (await f.settle())[0];
+  };
+  for (const id of ["s1", "s2", "s3"]) expect(await ask(id)).toBe("failed");
+  for (const id of ["s1", "s4"]) expect(await ask(id)).toBe("limit");
+  expect(f.calls.model).toHaveLength(3);
+  // One try after the pause, and one failure pauses it again.
+  f.clock.now += 900_000;
+  expect([await ask("s1"), await ask("s4")]).toEqual(["failed", "limit"]);
+  f.clock.now += 900_000;
+  down = false;
+  expect([await ask("s1"), await ask("s4")]).toEqual([
+    "not_needed",
+    "not_needed",
+  ]);
+  // A single failure among answers stops nothing.
+  down = true;
+  expect(await ask("s2")).toBe("failed");
+  down = false;
+  expect(await ask("s3")).toBe("not_needed");
 });
 
 test("appends at the same time start one check, and only one of them carries the thought", async () => {
@@ -503,7 +705,7 @@ test("the request leads the check however much tool work followed it, for an age
   f.calls.model.length = 0;
   f.query("DELETE FROM sp_session_thoughts");
   f.query(
-    "UPDATE sp_session_thinking SET last_thought=0,acked=0,checked_seq=0,checked_at=0",
+    "UPDATE sp_session_thinking SET last_thought=0,checked_seq=0,checked_at=0",
   );
   await f.append(
     [f.say("", "assistant", { toolCalls: [{ name: "Read" }] })],

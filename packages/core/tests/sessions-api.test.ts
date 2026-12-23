@@ -201,6 +201,38 @@ test("append creates the session, skips retried messages and numbers turns in or
     await expect(api.append(owner, bad)).rejects.toThrow("INVALID_INPUT");
 });
 
+test("appends of one session at the same time are all stored, each turn once", async () => {
+  const { api, turns } = await fixture();
+  const append = (messages: SessionMessageInput[]) =>
+    api.append(owner, { scope: "space", sessionId: "chat.busy", messages });
+  await append([say("m0", "user", "Read these files")]);
+  const calls = await Promise.all(
+    Array.from({ length: 8 }, (_, i) =>
+      append([
+        say("call" + i, "assistant", "reading " + i),
+        say("result" + i, "tool", "content " + i),
+      ]),
+    ),
+  );
+  expect(calls.every((r) => r.inserted === 2)).toBe(true);
+  const page = (await api.get(owner, "chat.busy"))!;
+  expect(page.session.lastSeq).toBe(17);
+  expect(page.turns.map((t) => t.seq)).toEqual(
+    Array.from({ length: 17 }, (_, i) => i + 1),
+  );
+  // A call and its result stay side by side.
+  for (const [i, t] of page.turns.entries())
+    if (t.role === "assistant")
+      expect(page.turns[i + 1].content).toBe(
+        t.content.replace("reading", "content"),
+      );
+  const again = await Promise.all(
+    Array.from({ length: 5 }, () => append([say("same", "user", "once")])),
+  );
+  expect(again.map((r) => r.inserted).toSorted()).toEqual([0, 0, 0, 0, 1]);
+  expect(await turns()).toBe(18);
+});
+
 test("sessions list newest first with a cursor", async () => {
   const { api, clock } = await fixture();
   for (const id of ["one", "two", "three"]) {
