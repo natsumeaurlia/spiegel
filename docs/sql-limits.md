@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 974 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 67 and the largest parameter count was 52. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 1020 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 67 and the largest parameter count was 52. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -20,35 +20,37 @@ A14 [
 ]
 stats.clear SEARCH sp_memory_stats USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INDEX idx_sp_memories_fingerprint (source_fingerprint=?)
 stats.store SEARCH m USING INDEX idx_sp_memories_fingerprint (source_fingerprint=?)
-scope.stats SEARCH sp_scope_stats USING PRIMARY KEY (scope_key=?)
-recall.vector_scopes SEARCH m EXISTS USING INDEX idx_sp_memories_vector_scope (scope_key=? AND status=?)
 recall.standing SEARCH sp_standing USING INDEX idx_sp_standing (scope_key=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?)
 recall.standing_rules SEARCH m USING INDEX idx_sp_memories_reviewed (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
+scope.stats SEARCH sp_scope_stats USING PRIMARY KEY (scope_key=?)
+recall.vector_scopes SEARCH m EXISTS USING INDEX idx_sp_memories_vector_scope (scope_key=? AND status=?)
 recall.imprint SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
 graph.G1 SEARCH em USING COVERING INDEX idx_sp_entity_mentions_memory (memory_id=?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH e USING INDEX idx_sp_entities_norm (norm=? AND scope_key=?) -> SEARCH em USING PRIMARY KEY (entity_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
 graph.G2 SEARCH x USING INDEX idx_sp_edges_src (src_id=? AND state=?) -> SEARCH ma USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH mb USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH x USING INDEX idx_sp_edges_dst (dst_id=? AND state=?) -> SEARCH ma USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH mb USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH n USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-recall.profile_df SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-recall.drilldown SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
-recall.opening SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-recall.within SEARCH m USING COVERING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH m USING COVERING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH m USING COVERING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH m USING COVERING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
-recall.profile_cards SEARCH t USING COVERING INDEX idx_sp_memory_tags_vocab (vocab_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
+recall.ledger SEARCH sp_ledger USING PRIMARY KEY (scope_key=? AND kind=? AND term=? AND said_at<?) -> SEARCH sp_ledger USING PRIMARY KEY (scope_key=? AND kind=? AND term=? AND said_at<?) -> SEARCH sp_ledger USING PRIMARY KEY (scope_key=? AND kind=? AND term=? AND said_at<?) -> SEARCH sp_ledger USING PRIMARY KEY (scope_key=? AND kind=? AND term=? AND said_at<?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?)
 session.flush_due SEARCH s USING INDEX idx_sp_sessions_flush (document_enabled=? AND last_activity_at<?) -> SEARCH b USING PRIMARY KEY (session_pk=?)
-session.search SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?)
-session.sweep SEARCH sp_session_turns USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH sp_session_turns USING COVERING INDEX idx_sp_session_turns_expires (expires_at>? AND expires_at<?)
+recall.drilldown SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 recall.frame SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-expire SEARCH sp_standing USING PRIMARY KEY (memory_id=?) -> SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target (target_id=?) -> SEARCH sp_pair_reads USING PRIMARY KEY (memory_id=?)
+session.search SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?)
+recall.profile_cards SEARCH t USING COVERING INDEX idx_sp_memory_tags_vocab (vocab_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
+expire SEARCH sp_ledger USING INDEX idx_sp_ledger_memory (memory_id=?) -> SEARCH sp_standing USING PRIMARY KEY (memory_id=?) -> SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target (target_id=?) -> SEARCH sp_pair_reads USING PRIMARY KEY (memory_id=?)
 standing.backfill.next SEARCH m USING INTEGER PRIMARY KEY (rowid<?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN
 sweep.next SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH q USING INTEGER PRIMARY KEY (rowid>?)
 stats.backfill SEARCH m USING INTEGER PRIMARY KEY (rowid>? AND rowid<?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?)
-digest.stale SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH b USING PRIMARY KEY (digest_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH sp_standing USING PRIMARY KEY (memory_id=?) -> SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target (target_id=?) -> SEARCH sp_pair_reads USING PRIMARY KEY (memory_id=?)
+digest.stale SEARCH g USING PRIMARY KEY (digest_id>?) -> SEARCH b USING PRIMARY KEY (digest_id=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH sp_ledger USING INDEX idx_sp_ledger_memory (memory_id=?) -> SEARCH sp_standing USING PRIMARY KEY (memory_id=?) -> SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target (target_id=?) -> SEARCH sp_pair_reads USING PRIMARY KEY (memory_id=?)
 proposal.orphaned SEARCH q USING INTEGER PRIMARY KEY (rowid>?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?)
 vector.purge SEARCH m USING INDEX idx_sp_memories_vector_inactive (lifecycle=?)
-budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
+session.sweep SEARCH sp_session_turns USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH sp_session_turns USING COVERING INDEX idx_sp_session_turns_expires (expires_at>? AND expires_at<?)
 queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
+budget.expire SEARCH sp_auth_failures USING INDEX idx_sp_auth_failures_window (window_start<?)
+recall.opening SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
+recall.within SEARCH m USING COVERING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH m USING COVERING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH m USING COVERING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH m USING COVERING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
+recall.profile_df SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
+media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
+recall.timeline_replies SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH x USING COVERING INDEX idx_sp_memory_exchange (thread=? AND exchange=? AND part=? AND piece=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
 recall.exchange SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH x USING COVERING INDEX idx_sp_memory_exchange (thread=? AND exchange=? AND part=? AND piece=?) -> SEARCH n USING COVERING INDEX idx_sp_memory_exchange (thread=? AND exchange>?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
 recall.openings SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
-media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 974
+checked_shapes 1020
 A15 sweep_boundaries rows_read bounded passed
 A16 packages/cell onD1 probe passed
 optimize available
@@ -69,7 +71,7 @@ optimize available
 | agent.scope                   |      1 |     1 |     2 | system  |
 | agent.token                   |      1 |     5 |     6 | system  |
 | aliases.store                 |      2 |     8 |     5 | write   |
-| audit.consent.grant           |      1 |     9 |     3 | write   |
+| audit.consent.withdraw        |      1 |     9 |     3 | write   |
 | audit.memory.decide           |      1 |     9 |     4 | write   |
 | audit.memory.forget           |      1 |     1 |     3 | write   |
 | audit.settings.update         |      1 |     9 |     3 | write   |
@@ -103,6 +105,7 @@ optimize available
 | context.clear                 |      1 |    11 |     3 | write   |
 | context.store                 |      2 |     5 |     4 | write   |
 | copies.revoke                 |      1 |    21 |     1 | write   |
+| copy.cancel                   |      1 |     3 |     2 | system  |
 | copy.commit                   |      5 |    31 |    10 | system  |
 | copy.guard                    |      5 |    31 |     9 | system  |
 | copy.parents                  |      1 |    31 |     8 | system  |
@@ -120,7 +123,6 @@ optimize available
 | digest.pin                    |      1 |     4 |     3 | write   |
 | digest.sources                |      1 |     6 |     3 | write   |
 | digest.stale                  |      1 |    28 |     4 | system  |
-| distill.principal             |      1 |     3 |     1 | system  |
 | entity.store                  |      5 |    39 |    12 | write   |
 | exchange.store                |      1 |     5 |     7 | write   |
 | expire                        |      1 |    21 |     2 | system  |
@@ -141,8 +143,8 @@ optimize available
 | fact.visibility               |      1 |     9 |     1 | system  |
 | fact.waits                    |      1 |    10 |     1 | system  |
 | fts.store                     |      5 |    39 |    13 | write   |
-| graph.G1                      |      3 |    41 |    15 | visible |
-| graph.G2                      |      2 |    43 |    52 | visible |
+| graph.G1                      |      5 |    41 |    15 | visible |
+| graph.G2                      |      4 |    43 |    52 | visible |
 | graph.links                   |      1 |    41 |    21 | visible |
 | graph.mentions                |      1 |    40 |    10 | visible |
 | graph.uses                    |      1 |     5 |     1 | system  |
@@ -154,13 +156,14 @@ optimize available
 | job.release                   |      1 |     3 |     2 | system  |
 | knn.link                      |      1 |    13 |     3 | system  |
 | knn.stale                     |      1 |     5 |     4 | system  |
+| ledger.clear                  |      1 |    12 |     4 | write   |
+| ledger.store                  |      5 |    10 |     6 | write   |
 | leg.agent_memory              |      2 |    41 |    14 | visible |
-| leg.body_loose                |     13 |    42 |    31 | visible |
+| leg.body_loose                |     16 |    42 |    31 | visible |
 | leg.dense                     |      5 |    41 |    14 | visible |
-| leg.tag                       |      7 |    42 |    31 | visible |
+| leg.tag                       |      9 |    42 |    31 | visible |
 | leg.temporal                  |      4 |    41 |    36 | visible |
 | media.asset                   |      2 |    39 |    10 | visible |
-| media.cancel                  |      1 |     3 |     2 | system  |
 | media.commit                  |      1 |    27 |     8 | system  |
 | media.created                 |      1 |     4 |     1 | system  |
 | media.insert                  |      1 |     5 |     4 | write   |
@@ -178,15 +181,15 @@ optimize available
 | memory.around                 |      1 |    41 |    28 | visible |
 | memory.decide                 |      4 |    62 |    31 | write   |
 | memory.decide_finish          |      1 |     3 |     2 | write   |
-| memory.edit                   |      1 |    35 |    28 | write   |
+| memory.edit                   |      2 |    35 |    28 | write   |
 | memory.finish                 |      1 |     4 |     2 | write   |
 | memory.forget                 |      2 |    35 |     8 | write   |
 | memory.forget_copies          |      2 |    37 |     8 | visible |
 | memory.fp_prior               |      1 |     3 |     2 | system  |
 | memory.insert                 |     19 |    65 |    50 | write   |
-| memory.list                   |      6 |    36 |    11 | visible |
-| memory.listed                 |      1 |    35 |     9 | visible |
-| memory.manage                 |      3 |    36 |     9 | review  |
+| memory.list                   |      5 |    36 |    10 | visible |
+| memory.listed                 |      2 |    35 |     9 | visible |
+| memory.manage                 |      4 |    35 |     9 | review  |
 | memory.place                  |      1 |     2 |     1 | system  |
 | memory.receipt                |      7 |    20 |    14 | write   |
 | memory.refs                   |      1 |     2 |     1 | system  |
@@ -234,23 +237,26 @@ optimize available
 | queue.standing                |      3 |    13 |     3 | write   |
 | queue.sync                    |      7 |    40 |    13 | write   |
 | queue.target                  |      1 |    11 |     1 | system  |
-| recall.companions             |      3 |    41 |    20 | visible |
+| recall.companions             |      5 |    41 |    20 | visible |
 | recall.drilldown              |      6 |    43 |    31 | visible |
 | recall.exchange               |      2 |    45 |    13 | visible |
 | recall.exchange_of            |      1 |     3 |     1 | system  |
 | recall.frame                  |      3 |    42 |    14 | visible |
-| recall.imprint                |      9 |    42 |    15 | visible |
+| recall.imprint                |     11 |    42 |    15 | visible |
+| recall.ledger                 |      6 |    42 |    32 | visible |
 | recall.linked                 |      5 |    41 |    13 | visible |
 | recall.opening                |      4 |    42 |    16 | visible |
 | recall.openings               |      1 |    42 |    13 | visible |
 | recall.profile_cards          |      4 |    42 |    14 | visible |
 | recall.profile_df             |      3 |    41 |    12 | visible |
-| recall.recheck                |     13 |    42 |    30 | visible |
-| recall.standing               |      2 |    42 |    14 | visible |
-| recall.standing_rules         |      2 |    41 |    15 | visible |
+| recall.recheck                |     15 |    42 |    30 | visible |
+| recall.standing               |      5 |    42 |    14 | visible |
+| recall.standing_rules         |      5 |    41 |    15 | visible |
+| recall.timeline_replies       |      1 |    45 |    12 | visible |
 | recall.vector_scopes          |      1 |    11 |     1 | system  |
 | recall.within                 |      4 |    42 |    25 | visible |
 | reflect.consent               |      1 |    11 |     2 | system  |
+| reflect.principal             |      1 |     3 |     1 | system  |
 | reflect.verify                |      3 |    40 |    11 | visible |
 | rerank.breaker                |      2 |     3 |     1 | system  |
 | review.edge                   |      2 |    62 |    23 | review  |
@@ -363,7 +369,7 @@ optimize available
 | schema.0015.109               |      1 |     8 |     0 | system  |
 | schema.0015.11                |      1 |     1 |     0 | system  |
 | schema.0015.110               |      1 |    11 |     0 | system  |
-| schema.0015.111               |      1 |     2 |     0 | system  |
+| schema.0015.111               |      1 |     1 |     0 | system  |
 | schema.0015.112               |      1 |     5 |     0 | system  |
 | schema.0015.113               |      1 |     9 |     0 | system  |
 | schema.0015.114               |      1 |     5 |     0 | system  |
@@ -410,10 +416,10 @@ optimize available
 | schema.0015.40                |      1 |     4 |     0 | system  |
 | schema.0015.41                |      1 |    10 |     0 | system  |
 | schema.0015.42                |      1 |    10 |     0 | system  |
-| schema.0015.43                |      1 |     2 |     0 | system  |
-| schema.0015.44                |      1 |     2 |     0 | system  |
+| schema.0015.43                |      1 |     1 |     0 | system  |
+| schema.0015.44                |      1 |     1 |     0 | system  |
 | schema.0015.45                |      1 |     9 |     0 | system  |
-| schema.0015.46                |      1 |     2 |     0 | system  |
+| schema.0015.46                |      1 |     1 |     0 | system  |
 | schema.0015.47                |      1 |     4 |     0 | system  |
 | schema.0015.48                |      1 |     9 |     0 | system  |
 | schema.0015.49                |      1 |     8 |     0 | system  |
@@ -422,27 +428,27 @@ optimize available
 | schema.0015.51                |      1 |     8 |     0 | system  |
 | schema.0015.52                |      1 |     7 |     0 | system  |
 | schema.0015.53                |      1 |     9 |     0 | system  |
-| schema.0015.54                |      1 |     2 |     0 | system  |
+| schema.0015.54                |      1 |     1 |     0 | system  |
 | schema.0015.55                |      1 |     4 |     0 | system  |
 | schema.0015.56                |      1 |     7 |     0 | system  |
-| schema.0015.57                |      1 |     2 |     0 | system  |
+| schema.0015.57                |      1 |     1 |     0 | system  |
 | schema.0015.58                |      1 |    11 |     0 | system  |
-| schema.0015.59                |      1 |     2 |     0 | system  |
+| schema.0015.59                |      1 |     1 |     0 | system  |
 | schema.0015.6                 |      1 |     2 |     0 | system  |
 | schema.0015.60                |      1 |     7 |     0 | system  |
 | schema.0015.61                |      1 |    15 |     0 | system  |
 | schema.0015.62                |      1 |     6 |     0 | system  |
-| schema.0015.63                |      1 |     2 |     0 | system  |
+| schema.0015.63                |      1 |     1 |     0 | system  |
 | schema.0015.64                |      1 |    12 |     0 | system  |
 | schema.0015.65                |      1 |     5 |     0 | system  |
 | schema.0015.66                |      1 |     4 |     0 | system  |
-| schema.0015.67                |      1 |     9 |     0 | system  |
-| schema.0015.68                |      1 |     2 |     0 | system  |
+| schema.0015.67                |      1 |     7 |     0 | system  |
+| schema.0015.68                |      1 |     1 |     0 | system  |
 | schema.0015.69                |      1 |    11 |     0 | system  |
 | schema.0015.7                 |      1 |     6 |     0 | system  |
-| schema.0015.70                |      1 |     2 |     0 | system  |
+| schema.0015.70                |      1 |     1 |     0 | system  |
 | schema.0015.71                |      1 |    11 |     0 | system  |
-| schema.0015.72                |      1 |     5 |     0 | system  |
+| schema.0015.72                |      1 |     4 |     0 | system  |
 | schema.0015.73                |      1 |     5 |     0 | system  |
 | schema.0015.74                |      1 |    11 |     0 | system  |
 | schema.0015.75                |      1 |     8 |     0 | system  |
@@ -458,17 +464,17 @@ optimize available
 | schema.0015.84                |      1 |     2 |     0 | system  |
 | schema.0015.85                |      1 |     1 |     0 | system  |
 | schema.0015.86                |      1 |     2 |     0 | system  |
-| schema.0015.87                |      1 |     2 |     0 | system  |
+| schema.0015.87                |      1 |     1 |     0 | system  |
 | schema.0015.88                |      1 |     6 |     0 | system  |
 | schema.0015.89                |      1 |     6 |     0 | system  |
 | schema.0015.9                 |      1 |     1 |     0 | system  |
-| schema.0015.90                |      1 |     2 |     0 | system  |
+| schema.0015.90                |      1 |     1 |     0 | system  |
 | schema.0015.91                |      1 |    10 |     0 | system  |
 | schema.0015.92                |      1 |    10 |     0 | system  |
-| schema.0015.93                |      1 |     2 |     0 | system  |
+| schema.0015.93                |      1 |     1 |     0 | system  |
 | schema.0015.94                |      1 |     4 |     0 | system  |
 | schema.0015.95                |      1 |     6 |     0 | system  |
-| schema.0015.96                |      1 |     2 |     0 | system  |
+| schema.0015.96                |      1 |     1 |     0 | system  |
 | schema.0015.97                |      1 |     9 |     0 | system  |
 | schema.0015.98                |      1 |     7 |     0 | system  |
 | schema.0015.99                |      1 |     5 |     0 | system  |
@@ -480,7 +486,10 @@ optimize available
 | schema.0019.0                 |      1 |     2 |     0 | system  |
 | schema.0019.1                 |      1 |     1 |     0 | system  |
 | schema.0019.2                 |      1 |     3 |     0 | system  |
-| schema.0019.3                 |      1 |     1 |     0 | system  |
+| schema.0019.3                 |      1 |     2 |     0 | system  |
+| schema.0019.4                 |      1 |     1 |     0 | system  |
+| schema.0019.5                 |      1 |     3 |     0 | system  |
+| schema.0019.6                 |      1 |     1 |     0 | system  |
 | schema.1                      |      1 |     2 |     0 | system  |
 | schema.10                     |      1 |     1 |     0 | system  |
 | schema.11                     |      1 |     1 |     0 | system  |
@@ -496,7 +505,7 @@ optimize available
 | schema.20                     |      1 |     2 |     0 | system  |
 | schema.21                     |      1 |     3 |     0 | system  |
 | schema.22                     |      1 |     4 |     0 | system  |
-| schema.23                     |      1 |     2 |     0 | system  |
+| schema.23                     |      1 |     1 |     0 | system  |
 | schema.24                     |      1 |     1 |     0 | system  |
 | schema.25                     |      1 |     2 |     0 | system  |
 | schema.26                     |      1 |     1 |     0 | system  |
@@ -573,7 +582,7 @@ optimize available
 | schema.90                     |      1 |     2 |     0 | system  |
 | schema.91                     |      1 |     2 |     0 | system  |
 | schema.92                     |      1 |     7 |     0 | system  |
-| schema.93                     |      1 |     2 |     0 | system  |
+| schema.93                     |      1 |     1 |     0 | system  |
 | schema.94                     |      1 |     4 |     0 | system  |
 | schema.commit                 |      2 |     1 |     1 | system  |
 | schema.vocab                  |      1 |     3 |     1 | system  |
@@ -680,8 +689,8 @@ optimize available
 | supersedes.stale              |      2 |    60 |    10 | review  |
 | sweep.cursor                  |      1 |     2 |     1 | system  |
 | sweep.next                    |      1 |     8 |     7 | system  |
-| tag.exact                     |      4 |    61 |    11 | visible |
-| tag.fuzzy                     |      4 |    63 |    11 | visible |
+| tag.exact                     |      7 |    61 |    11 | visible |
+| tag.fuzzy                     |      7 |    63 |    11 | visible |
 | tags.list                     |      3 |    41 |    12 | visible |
 | tags.store                    |      5 |    40 |    12 | write   |
 | terms.clear                   |      1 |     1 |     0 | system  |
@@ -698,7 +707,7 @@ optimize available
 | undo.left                     |      1 |     6 |     1 | system  |
 | undo.mark                     |      1 |    13 |     5 | write   |
 | undo.memories                 |      1 |    21 |     5 | write   |
-| undo.restored                 |      2 |    38 |    11 | visible |
+| undo.restored                 |      3 |    38 |    11 | visible |
 | undo.skill_current            |      1 |    31 |     1 | write   |
 | undo.skill_state              |      1 |     9 |     1 | write   |
 | undo.skills                   |      1 |    12 |     2 | write   |

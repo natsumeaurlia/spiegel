@@ -700,3 +700,18 @@ Measured on local D1 with the first set, which is far denser than real conversat
 | Per recall, 99 entries in three scopes | 2,134 to 2,747 rows read, no further round trip            |
 | Added to a reply                       | at most 400 tokens and 15% of `maxTokens`                  |
 | Reading 159,000 characters             | 36 to 54 ms                                                |
+
+### Value history and topic timeline
+
+Both came after the measurement above and are off by default, because no question was scored with them. Their rules were checked on the first two sets only by reading what they took, so there is no precision or recall to report. Rows on local D1, the first 36 conversations of the first set (4,397 tokens in short turns):
+
+| Cost                                             | Value                                                       |
+| ------------------------------------------------ | ----------------------------------------------------------- |
+| Value history, stored                            | 4 sentences, 5 rows each, two rows written for each of them |
+| Topic timeline, stored                           | 124 requests, 6.7 rows and about 200 bytes each             |
+| All rows written, with both on                   | 11,043 against 9,343 (+18%)                                 |
+| A question about a value, both on                | 260 to 278 rows read, no further call                       |
+| "Summarize everything", 124 requests, 6 replies  | 701 to 1,544 rows read, one further call                    |
+| An order question whose words matched no request | 1,595 to 1,629 rows read, no further call                   |
+
+A deployment on the free plan writes at most 100,000 rows a day. With 13 rows for each request, the timeline takes about 1,300 of them for 100 requests.
