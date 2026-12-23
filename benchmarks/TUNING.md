@@ -548,3 +548,60 @@ Rows read in D1 for one question, mean of 12 on Miniflare: 44,467 to 9,170 with 
 The held-out run that followed is in `docs/benchmarks.md`. The conversation sets held their gain, on `funes-memory` at less than half its size here, and the gain on documents stayed unsettled.
 
 What still limits the score: on LegalBench the right document is the leading one for about four questions in five, and the rest cannot be found inside it. A question in Japanese over English logs without `also` depends on the embedding alone.
+
+## Round 6
+
+Round 6 asked whether a decision model on Workers AI, reading the leading passages last, orders them better than the reranker alone. It is the first round measured with the production embedding model: `@cf/google/embeddinggemma-2` made every vector of the question and document sets below, except where the table says otherwise. The reranker stayed the local copy of `bge-reranker-base`, and the judge answered from Workers AI through a cache with a spending limit. All trials of the round together cost 57,000 neurons, $0.62.
+
+### How it was measured
+
+- The questions are the development questions of round 5, plus 120 new ones for LegalBench-RAG (`d2`) about contracts that no earlier round had asked about. A hash of the contract chose them, and they served to choose between the variants below, so they are development questions too. A further 300 questions about other contracts are kept for the held-out run (`benchmarks/FREEZE.md`).
+- The base is the engine of round 5 with the production embedding model. Changing the model alone moved `funes-memory` found@8 from 0.861 to 0.847 (one question), left `swe-chat-zh` at 0.900 and moved LegalBench-RAG recall@5 on 280 questions from 0.404 to 0.431 (+0.027, 95% interval +0.004 to +0.051).
+- Scores come from the scorer of each benchmark with the reply cut at the token budget, as in the corrected round 5 tables. The scripts are not in the repository.
+- The request the harness sent was compared with the request of the Worker on 20 development questions; all 20 were identical.
+
+### Kept lever: the final reading
+
+`@cf/cloudflare/clef-flash` reads the 8 leading candidates and up to 8 passages of the second reading of the leading document, four to a request, each beside the first 400 characters of its document. Its probability weighs 0.7 against 0.3 for the reranker's best score of the document. `docs/architecture.md` describes the rule.
+
+| Suite                                                           | Base          | With the judge | Difference, 95% interval         | Up / down |
+| --------------------------------------------------------------- | ------------- | -------------- | -------------------------------- | --------- |
+| LegalBench-RAG recall@5, development of round 5 (160)           | 0.429         | 0.578          | +0.149 [+0.094, +0.206]          | 36 / 8    |
+| LegalBench-RAG recall@5, new questions (120)                    | 0.433         | 0.593          | +0.160 [+0.083, +0.238]          | 29 / 5    |
+| LegalBench-RAG recall@5, both (280)                             | 0.431         | **0.584**      | +0.154 [+0.109, +0.201]          | 65 / 13   |
+| `funes-memory`, answer in first place (72)                      | 0.458         | **0.667**      | MRR +0.123 [+0.067, +0.182]      | 19 / 2    |
+| `swe-chat-zh`, answer in first place (30)                       | 0.600         | 0.767          | MRR +0.076 [+0.000, +0.164]      | 5 / 3     |
+| `funes-memory`, questions in Japanese, first place (72, e5)     | 0.250         | 0.306          | MRR +0.049 [+0.008, +0.092]      | 11 / 1    |
+| LoCoMo in English, any evidence within 1,000 tokens (232, e5)   | 0.858         | 0.901          | +0.043 [+0.004, +0.086]          |           |
+| LoCoMo in Japanese, any evidence within 1,000 tokens (232, e5)  | 0.595         | **0.677**      | +0.082 [+0.035, +0.129]          |           |
+| LoCoMo in Japanese, all evidence within 2,000 / 4,000 (232, e5) | 0.638 / 0.746 | 0.690 / 0.750  | +0.052 [+0.017, +0.086] at 2,000 |           |
+
+(e5) marks sets whose vectors are still those of `multilingual-e5-base`. Up / down counts questions; for the rows with MRR it counts questions whose first answer moved.
+
+- **found@8 did not move on any of the three conversation sets** (0.847, 0.900, 0.569), and it cannot: the judge orders what the gate admitted. What improves is how early the answer comes, which matters for small budgets.
+- **PrecisionMemBench is identical**: 60 of 77 with an empty error of 0.12, and 60 of 77 with 0.16 among 60 LoCoMo sessions. The first version let the judge decide what is admitted; it lost two questions here, so the number of places of each document now stays with the gate. The first review found that the status could still change when a place moved, so the status is now decided before the judge. The second compared 3,200 random stores with and without a judge.
+- The documents and the first place of `funes-memory` are clear gains. Japanese questions over English logs gain four first places of 72 and `swe-chat-zh` five of 30, with intervals that start at or just above zero.
+
+### Ablations
+
+Recall@5 on the 120 new LegalBench-RAG questions unless noted. The base is 0.433. These runs came before two independent reviews, whose corrections moved the kept form from 0.572 to 0.593 here and from 0.568 to 0.584 on all 280 (four questions); compare the variants with the earlier values.
+
+| Variant                                                | Outcome                                                                                         |
+| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| One passage to a request, 16 requests (v1)             | 0.586 against 0.572, and 0.559 against 0.568 on all 280: no difference, four times the requests |
+| All passages in one request                            | 0.567                                                                                           |
+| Only a last pairing of the two best                    | 0.46                                                                                            |
+| Only the passages of the second reading                | 0.555                                                                                           |
+| 12 candidates in two steps                             | 0.520                                                                                           |
+| 4 instead of 8 passages of the second reading          | 0.509                                                                                           |
+| Order inside a document only, all 280 questions        | 0.455 against 0.431                                                                             |
+| Weight 0.5 instead of 0.7                              | 0.596 here, but three questions lost on `funes-memory`                                          |
+| `bge-reranker-base-v2` in place of `bge-reranker-base` | Not measured: Workers AI answered its own documented example with an error on 2026-12-23        |
+
+Variants within a few questions of each other are not ranked; the grouped form was kept because it sends a quarter of the requests.
+
+### Cost and time
+
+The judge cost 16 neurons for a recall on LegalBench-RAG and 10 on conversations, next to 11 and 5 for the reranker. Four requests of four passages at once took 0.14 to 0.31 seconds warm, up to 0.43 after 45 idle seconds and 0.8 for the first, from `wrangler dev` with the real binding. No deployed Worker was timed.
+
+What still limits the score: the judge reads 16 passages at most, so an answer the first two readings leave out stays out, and questions in Japanese over English logs still depend on the embedding.

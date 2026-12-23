@@ -47,6 +47,22 @@ benchmarks/amb/calibrate.py TAG
 
 It fits the reranker's probability scale (`shift`, `temp`), `accept` and `floor` on the memory benchmarks and writes `benchmarks/calibration/bge-reranker-base.json`, named by the calibration key (the model name after its last `/`). Copy the printed values into `defaults.calibration` in `packages/core/src/settings.ts`. `margin`, `band` and `near` are chosen on the development split, not fitted.
 
+## Round 6 held-out results: the judge on documents
+
+Freeze in `benchmarks/FREEZE.md` (core SHA-256 `ab60fb89aacd` at the run), `@cf/google/embeddinggemma-2` and `@cf/cloudflare/clef-flash` on Workers AI, a local copy of `bge-reranker-base` (`scale: "logit"`), no model call when storing, unlimited search budget. The questions are 300 of LegalBench-RAG about contracts that neither LegalBench-RAG mini nor any development question uses, over the full bank of 714 documents. They ran once with the judge (`docs/architecture.md`) and once without it, scored by the scorer of the benchmark with the reply cut at 4,096 tokens.
+
+| Questions   |   n | Without the judge | With the judge | Difference in recall@5, 95% interval | Up / down |
+| ----------- | --: | ----------------: | -------------: | ------------------------------------ | --------- |
+| ContractNLI | 100 |            0.3640 |         0.5750 | +0.211 [+0.125, +0.301]              | 24 / 2    |
+| CUAD        | 100 |            0.4930 |         0.6490 | +0.156 [+0.083, +0.233]              | 20 / 4    |
+| MAUD        | 100 |            0.2800 |         0.4420 | +0.162 [+0.102, +0.228]              | 28 / 2    |
+| **All**     | 300 |            0.3791 |     **0.5552** | **+0.176 [+0.132, +0.221]**          | 72 / 8    |
+
+- By the rule set before the run, the judge improves documents. The gain on the development questions was +0.154.
+- These questions are not those of LegalBench-RAG mini, so neither column can be compared with the mini scores below or with those of other systems. The mini questions did not run again.
+- The judge cost 16.4 neurons a question, so the 10,000 free neurons of a day hold about 370 such recalls together with the reranker. The default search budget is smaller and charges the judge's tokens before they are sent, by an estimate about 1.5 times the real count. It stops the judge after about 40 such recalls a day; the reranker goes on alone.
+- On conversations the judge cannot change found@8, because it orders what the gate admitted, so their held-out questions did not run. On the development questions the answer came first more often (`benchmarks/TUNING.md`, round 6).
+
 ## Round 5 held-out and full results
 
 Freeze in `benchmarks/FREEZE.md` (core SHA-256 `4b6f86f2c065`), `--rerank on`, local `multilingual-e5-base` and `BAAI/bge-reranker-base` (`scale: "logit"`), no model call when storing, unlimited search budget. Every official question ran once with the full banks in the new engine and in the engine of round 4 (`461ff3c`), scored by the scorer of the benchmark. The baseline is the better of two runs of the old engine: sessions with `frame: true`, or fixed 512-token chunks.
@@ -138,7 +154,7 @@ All seven sizes meet the `empty_error <= 0.15` scale target for `--rerank on` (d
 ### Benchmark and production differ
 
 - Production runs on Cloudflare Workers with D1, Vectorize, and Workers AI (`@cf/google/embeddinggemma-2`, `@cf/baai/bge-reranker-base` with `SPIEGEL_RERANK_SCALE="probability"`, `@cf/google/gemma-4-26b-a4b-it`). Live end-to-end smoke checks verified all bindings, probability-to-logit conversion, `fill`, `frame`, Japanese recall, abstention, MCP and nightly dreaming.
-- Full AMB benchmark scores on Workers AI itself have not been measured; the tables above use local `multilingual-e5-base` and `bge-reranker-base` (`logit`) with an unlimited search budget.
+- Round 6 used the embedding model and the judge of Workers AI. Every other table uses local `multilingual-e5-base` and `bge-reranker-base` (`logit`), and all of them an unlimited search budget. No full AMB run has used Workers AI alone, and every run compared vectors exactly where Vectorize returns approximate neighbours.
 - In production each reranked recall reserves the tokens it sends against `search_daily_tokens`, and recall falls back to D1 when the budget is spent. A new deployment starts with `rerank_mode` `on` since migration `0016`; one that was already in use keeps its setting.
 
 ## Full AMB end-to-end evaluation (Spiegel v2)

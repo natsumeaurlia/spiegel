@@ -73,3 +73,20 @@ Every official question of four sets runs once with the full banks, in the new e
 - `funes-memory`, `swe-chat-zh`, `swe-chat-pt` and LegalBench-RAG had held-out scores in the freeze of v2. Those scores were known when round 5 began; the questions and the per-question results were not read.
 
 Correction after the run: the scorer does not cut a reply at the token budget, so the saved hits were scored again with that cut, for both engines alike. No code, configuration or question changed. `docs/benchmarks.md` has the corrected scores.
+
+# Benchmark Freeze (Round 6)
+
+This section freezes round 6 before its held-out questions are opened. The rules above stay: nothing under `packages/core/src/`, no migration and no retrieval default changes because of a held-out score.
+
+- Core source SHA-256, same method as above: `ab60fb89aacd451a0ce4915b0de8feec3ef3aab7f3062f50612ec9542e9f5e85` (`ab60fb89aacd`, 41 files)
+- Core and migrations signature SHA-256, same method as above: `99c491ead2df83f43e4114846113ad03ccfbd438fe92a2c1f12f99bf34228b3f`
+- Models: `@cf/google/embeddinggemma-2` (768 dimensions) and `@cf/cloudflare/clef-flash` on Workers AI, the reranker `BAAI/bge-reranker-base` as a local copy (`scale: "logit"`), rerank `on`, no model call when storing, unlimited search budget
+- Configuration: `defaults` in `packages/core/src/settings.ts`, unmodified
+
+The set is 300 questions of LegalBench-RAG, 100 each from ContractNLI, CUAD and MAUD, over the 714 documents of the full bank. A hash of the contract chose them. None of their contracts is used by a question of LegalBench-RAG mini or by a development question of any round, and no score on them was seen before. They hold no PrivacyQA question, so the result cannot be compared with scores on LegalBench-RAG mini, those of other systems included.
+
+- The questions run once in the frozen engine with the judge and once without it. Everything else is the same, so the difference is what the judge adds. Documents use `chunk: "auto"` and `frame: true`, without file names.
+- Metric: recall@5 of the scorer of the benchmark, the reply cut at 4,096 tokens (`cl100k_base`), and a 95% bootstrap interval of the paired difference. The judge counts as an improvement on documents only when that interval lies above zero.
+- The conversation sets are not opened: found@8 cannot move, since the judge does not change what is admitted.
+
+Change after the run, not caused by a score: the judge's tokens now count at their price against every size of the search budget, and not only against the default one, so that a larger budget cannot turn into a bill nobody expected. Core source SHA-256 `9da57ebb7de50eace1eb258339b9926e9884faa52ccecd1c64104b5199621823` (`9da57ebb7de5`), signature `16a1940b9c900327f57e58019566094018353a75cfd22eb7a297a7e5a7f5022f`. All 300 questions ran again from the stored answers, with and without the judge, and returned the same text in the same order. `docs/benchmarks.md` has the scores.
