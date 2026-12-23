@@ -1545,7 +1545,12 @@ export async function recall(
         return;
       }
       const more = (second?.chunks ?? [])
-          .filter((x) => second!.logits.has(x.id) && safe(x.m))
+          .filter(
+            (x) =>
+              second!.logits.has(x.id) &&
+              safe(x.m) &&
+              !(f.beside && lead.includes(x)),
+          )
           .sort((a, b) => second!.logits.get(b.id)! - second!.logits.get(a.id)!)
           .slice(0, f.extra),
         line = unique([...lead, ...more]),

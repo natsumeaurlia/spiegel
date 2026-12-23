@@ -1397,6 +1397,8 @@ export interface SpiegelConfig {
       top: number;
       /** Passages of the leading document it reads besides, best of the second reading first. */
       extra: number;
+      /** Count only passages towards `extra` that are not among the leading candidates already. */
+      beside?: boolean;
       /** Share of the order taken from its probability; the rest is the score of the passage's document. */
       weight: number;
       /** Characters of the document's opening shown beside a passage. */
