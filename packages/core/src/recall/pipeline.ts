@@ -127,6 +127,8 @@ export interface SearchOptions {
   windows?: number;
   /** Set by the retry when a hard time window left nothing: the window then only ranks. */
   soft?: boolean;
+  /** Nobody sees this result as it is, so it counts neither as a search nor as a use of its memories. */
+  unseen?: boolean;
 }
 /** `starts` are matched by prefix, after the whole terms. */
 function match(
@@ -335,6 +337,7 @@ export async function recall(
     }
     out.abstained = reason;
     explain.gate.abstained = reason;
+    if (options.unseen) return out;
     const k = day(time),
       kept = [...out.memories, ...out.open_questions];
     const data = Object.entries(legs).map(([l, v]) => [

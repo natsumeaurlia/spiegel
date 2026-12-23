@@ -18,6 +18,7 @@ import {
   zeroApprovalSchema,
   cellSchema,
   exchangesSchema,
+  thoughtsSchema,
 } from "../packages/core/src/migration.ts";
 import { d1 } from "../packages/core/src/drivers/d1.ts";
 import { ensureSchema } from "../packages/core/src/schema.ts";
@@ -96,6 +97,10 @@ try {
     exchangesSchema.join("").replace(/\s/g, ""),
     file("0016_exchanges.sql"),
   );
+  assert.equal(
+    thoughtsSchema.join("").replace(/\s/g, ""),
+    file("0018_thoughts.sql"),
+  );
   // Wrangler may apply a file that ensureSchema already ran, which must change nothing.
   for (const s of [
     ...hardeningSchema,
@@ -113,6 +118,7 @@ try {
     ...zeroApprovalSchema,
     ...cellSchema,
     ...exchangesSchema,
+    ...thoughtsSchema,
   ])
     await db.run(s);
   const migrations = await db.all(
@@ -137,6 +143,7 @@ try {
       "0014_zero_approval",
       "0015_cell",
       "0016_exchanges",
+      "0018_thoughts",
     ],
   );
   console.log("A0", migrations.map((x) => x.name).join(" "));

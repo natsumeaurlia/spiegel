@@ -1468,8 +1468,28 @@ export interface SpiegelConfig {
   retrieval?: RetrievalConfig;
   /** Phase 4 zero-approval learning controls (slow path defaults OFF). */
   learning?: LearningConfig;
+  /** Limits of the memories a session is told about unasked. The host sets them. */
+  thoughts?: ThoughtLimits;
   /** Default value for auto-approving clean MCP/agent writes when unset in sp_settings.config_json. */
   autoApproveAgentWrites?: boolean;
+}
+export interface ThoughtLimits {
+  /** Thoughts one session gets. */
+  perSession: number;
+  /** Calls of the decision model for one session. */
+  sessionCalls: number;
+  /** Checks of one session, most of which end without a model. */
+  sessionChecks: number;
+  /** Calls of the decision model a day, over all sessions. */
+  dailyCalls: number;
+  /** Share of `daily_calls` and `daily_tokens` after which no thought is looked for, so that learning lasts the day. */
+  budgetShare: number;
+  /** What the model must at least be sure of its pick. */
+  minConfidence: number;
+  /** Pause between two checks that no request of the user started, in ms. */
+  gapMs: number;
+  /** Turns after which the model may be asked about the same memory again. */
+  askAgainTurns: number;
 }
 export interface RuntimeConfig {
   preset: "paid" | "free";

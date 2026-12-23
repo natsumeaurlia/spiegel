@@ -36,6 +36,16 @@ import {
 } from "./sessions";
 import { settingsStatement, unpack, type SettingsRow } from "./settings";
 import { fold, redactSourceRef } from "./redact";
+import {
+  checkNow,
+  followSession,
+  readThoughts,
+  thinkingOf,
+  thoughtInput,
+  type SessionThought,
+  type SessionThoughtsResult,
+  type ThoughtOutcome,
+} from "./session-thoughts";
 
 export interface SessionConfigInput {
   document?: boolean;
@@ -45,6 +55,8 @@ export interface SessionConfigInput {
   chunking?: "fixed" | "scan";
   title?: string;
   metadata?: Record<string, unknown>;
+  /** Tell the agent about relevant memories unasked. Off until a request sets it; any later append can change it. */
+  thoughts?: boolean;
 }
 export interface SessionToolCall {
   id?: string;
@@ -69,6 +81,10 @@ export interface SessionAppendRequest {
   status?: "proposed";
   /** Applied when the request creates the session. */
   session?: SessionConfigInput;
+  /** The highest `seq` of the thoughts the agent was shown. They are not sent again. */
+  ackedThought?: number;
+  /** Memories the agent already has in front of it, up to 100. No thought is made of them. */
+  knownMemories?: number[];
 }
 export interface SessionAppendResult {
   sessionId: string;
@@ -80,6 +96,10 @@ export interface SessionAppendResult {
   flushed: boolean;
   retained: number;
   truncated?: boolean;
+  /** Only for a session with `thoughts` on. */
+  thoughts?: SessionThought[];
+  /** A check of this session started, so a later append or read may bring a thought. */
+  checking?: boolean;
 }
 export interface SessionView {
   id: number;
@@ -99,6 +119,7 @@ export interface SessionView {
   flushBatch: number;
   lastActivityAt: number;
   createdAt: number;
+  thoughts: boolean;
 }
 export interface SessionTurnView {
   seq: number;
@@ -204,6 +225,18 @@ export interface SessionsApi {
     sessionId: string,
     opts?: { scope?: string[] },
   ): Promise<{ removed: number; memories?: number }>;
+  /** The thoughts that wait for an acknowledgement, after taking one. */
+  thoughts(
+    p: Principal,
+    sessionId: string,
+    opts?: { scope?: string[]; ackedThought?: number },
+  ): Promise<SessionThoughtsResult | null>;
+  /** Checks a session for a thought now. Hosts with `waitUntil` need not call it: an append starts the check. */
+  think(
+    p: Principal,
+    sessionId: string,
+    opts?: { scope?: string[] },
+  ): Promise<ThoughtOutcome>;
 }
 export interface SessionScanTurn {
   role: string;
@@ -235,6 +268,7 @@ interface SessionRow {
   flush_batch: number;
   last_activity_at: number;
   created_at: number;
+  thinking?: number | null;
 }
 interface TurnRow {
   session_pk: number;
@@ -475,6 +509,7 @@ const sessionView = (s: SessionRow): SessionView => ({
   flushBatch: s.flush_batch,
   lastActivityAt: s.last_activity_at,
   createdAt: s.created_at,
+  thoughts: s.thinking === 1,
 });
 const turnView = (t: TurnRow): SessionTurnView => ({
   seq: t.seq,
@@ -525,6 +560,7 @@ function configOf(c: SessionConfigInput = {}) {
   return {
     document: flag(c.document, true),
     index: flag(c.indexToolOutput, true),
+    thoughts: flag(c.thoughts, false),
     drop: flag(c.dropSavedTurns, false),
     retention: c.retentionDays ?? 7,
     chunking: c.chunking ?? "fixed",
@@ -1688,7 +1724,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       db,
       stmt(
         "session.find",
-        sql`SELECT s.* FROM sp_sessions s WHERE s.session_id=${sessionId} AND ${access(d, p, scopeOf(scope))} LIMIT 2`,
+        sql`SELECT s.*,${thinkingOf("s")} FROM sp_sessions s WHERE s.session_id=${sessionId} AND ${access(d, p, scopeOf(scope))} LIMIT 2`,
         "visible",
       ),
     );
@@ -1716,7 +1752,8 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         (req.status === undefined || req.status === "proposed"),
     );
     const config = configOf(req.session),
-      input = req.messages.map(messageOf);
+      input = req.messages.map(messageOf),
+      noted = thoughtInput(req);
     const decision = await d.scope.writable(p, req.scope, {
       scope: req.scope,
       body: "session",
@@ -2085,7 +2122,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         ),
         stmt(
           "session.open",
-          sql`SELECT s.* FROM sp_sessions s WHERE ${at} AND ${access(d, p)} LIMIT 1`,
+          sql`SELECT s.*,${thinkingOf("s")} FROM sp_sessions s WHERE ${at} AND ${access(d, p)} LIMIT 1`,
           "visible",
         ),
         stmt(
@@ -2114,7 +2151,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         retained: 0,
         ...(anyTruncated ? { truncated: true } : {}),
       };
-      if (!fresh.length) return result;
+      if (!fresh.length) return followSession(d, p, s, req, noted, result, []);
       const prevSeq = s.last_seq;
       const nextSeq = prevSeq + fresh.length;
       const callerActive = sql`NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended')`;
@@ -2204,7 +2241,15 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         } catch {
           /* The turns are stored; the idle flush learns from them later. */
         }
-      return result;
+      return followSession(
+        d,
+        p,
+        s,
+        req,
+        noted,
+        result,
+        fresh.map((m) => ({ role: m.role, content: m.content.text })),
+      );
     }
   }
   return {
@@ -2222,7 +2267,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         db,
         stmt(
           "session.list",
-          sql`SELECT s.* FROM sp_sessions s WHERE ${access(d, p, scopeOf(req.scope))} AND ${after} ORDER BY s.last_activity_at DESC,s.id DESC LIMIT ${limit + 1}`,
+          sql`SELECT s.*,${thinkingOf("s")} FROM sp_sessions s WHERE ${access(d, p, scopeOf(req.scope))} AND ${after} ORDER BY s.last_activity_at DESC,s.id DESC LIMIT ${limit + 1}`,
           "visible",
         ),
       );
@@ -2385,6 +2430,19 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         ),
       );
       return { removed: rows.length, memories: left.n };
+    },
+    async thoughts(p, sessionId, opts = {}) {
+      const { acked } = thoughtInput(opts);
+      if (p.kind === "link") return null;
+      if (acked) writer(p);
+      const s = await find(p, sessionId, opts.scope);
+      return s ? readThoughts(d, p, s, acked) : null;
+    },
+    async think(p, sessionId, opts = {}) {
+      writer(p);
+      const s = await find(p, sessionId, opts.scope);
+      check(s, "FORBIDDEN");
+      return checkNow(d, p, s);
     },
   };
 }

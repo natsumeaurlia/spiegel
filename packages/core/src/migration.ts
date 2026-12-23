@@ -355,3 +355,11 @@ export const exchangesSchema = [
   "UPDATE sp_settings SET rerank_mode='on', search_daily_calls=2000, search_daily_tokens=10000000\nWHERE id=1 AND consent_at IS NULL AND rerank_mode='off' AND search_daily_calls=500 AND search_daily_tokens=500000 AND consent_generation=0\n  AND NOT EXISTS (SELECT 1 FROM sp_audit_log WHERE action IN ('consent.grant', 'consent.withdraw')\n    OR (action='settings.update' AND (target LIKE '%rerank_mode%' OR target LIKE '%search_daily_%')))\n  AND NOT EXISTS (SELECT 1 FROM sp_migrations WHERE name='0016_exchanges');",
   "INSERT OR IGNORE INTO sp_migrations (name) VALUES ('0016_exchanges');",
 ];
+// Generated from migrations/0018_thoughts.sql.
+export const thoughtsSchema = [
+  "CREATE TABLE IF NOT EXISTS sp_session_thinking (\n  session_pk INTEGER PRIMARY KEY REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),\n  last_thought INTEGER NOT NULL DEFAULT 0,\n  acked INTEGER NOT NULL DEFAULT 0,\n  checked_seq INTEGER NOT NULL DEFAULT 0,\n  checked_at INTEGER NOT NULL DEFAULT 0,\n  holder TEXT,\n  lease_until INTEGER NOT NULL DEFAULT 0,\n  paid INTEGER NOT NULL DEFAULT 0 CHECK (paid IN (0, 1)),\n  checks INTEGER NOT NULL DEFAULT 0,\n  calls INTEGER NOT NULL DEFAULT 0,\n  day TEXT,\n  day_calls INTEGER NOT NULL DEFAULT 0\n);",
+  "CREATE INDEX IF NOT EXISTS idx_sp_session_thinking_day\n  ON sp_session_thinking(day, day_calls);",
+  "CREATE TABLE IF NOT EXISTS sp_session_thoughts (\n  session_pk INTEGER NOT NULL REFERENCES sp_sessions(id) ON DELETE CASCADE,\n  memory_id INTEGER NOT NULL REFERENCES sp_memories(id) ON DELETE CASCADE,\n  memory_version INTEGER,\n  seq INTEGER,\n  known INTEGER NOT NULL DEFAULT 0 CHECK (known IN (0, 1)),\n  asked_seq INTEGER,\n  lang TEXT,\n  quote_from INTEGER,\n  quote_to INTEGER,\n  offer TEXT,\n  offered_at INTEGER NOT NULL DEFAULT 0,\n  created_at INTEGER,\n  PRIMARY KEY (session_pk, memory_id)\n) WITHOUT ROWID;",
+  "CREATE INDEX IF NOT EXISTS idx_sp_session_thoughts_memory\n  ON sp_session_thoughts(memory_id);",
+  "INSERT OR IGNORE INTO sp_migrations (name) VALUES ('0018_thoughts');",
+];

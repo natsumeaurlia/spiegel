@@ -13,6 +13,7 @@ import type {
   DistillResult,
   TrajectoryInput,
   Generator,
+  Settings,
 } from "./types";
 import {
   and,
@@ -184,6 +185,8 @@ export async function decide(
   d: SpiegelDeps,
   p: Principal,
   req: DecideRequest,
+  /** `reserve` takes the place of the ordinary charge, for a caller with limits of its own. */
+  opts: { reserve?: (s: Settings, tokens: number) => Promise<boolean> } = {},
 ): Promise<DecideResult> {
   check(can(p, "read"), "FORBIDDEN");
   validateQuestions(req.questions);
@@ -227,7 +230,11 @@ export async function decide(
     (scrubbed.text.length + JSON.stringify(questions).length) / 3,
   );
   const share = can(p, "write") ? 1 : 0.25;
-  if (!(await reserve(d.db, s, now(d), false, estTokens, 1, share))) {
+  if (
+    !(await (opts.reserve
+      ? opts.reserve(s, estTokens)
+      : reserve(d.db, s, now(d), false, estTokens, 1, share)))
+  ) {
     return {
       model: model.model,
       degraded: true,

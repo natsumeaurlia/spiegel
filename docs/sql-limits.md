@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 967 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 67 and the largest parameter count was 52. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 997 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 69 and the largest parameter count was 52. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -9,7 +9,7 @@ The harness captures statement shapes exercised by the SDK, HTTP, contract and b
 A1 checks vocabulary availability, A2 checks JSON joins and membership, A12 checks cascading removal and A14 checks indexed loop order. Plans below include the actual graph statements.
 
 ```text
-A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions 0007_efficiency 0008_sessions_hardening 0009_sessions_review 0010_session_window 0011_session_boundaries 0012_session_review_boundaries 0013_containment 0014_zero_approval 0015_cell 0016_exchanges
+A0 0001_init 0002_hardening 0003_indexes 0004_profile 0005_v3 0006_sessions 0007_efficiency 0008_sessions_hardening 0009_sessions_review 0010_session_window 0011_session_boundaries 0012_session_review_boundaries 0013_containment 0014_zero_approval 0015_cell 0016_exchanges 0018_thoughts
 A1 {"fts5vocab":true}
 A2 JOIN and IN passed
 A12 FK cascade and pruning passed
@@ -45,7 +45,7 @@ queue.target SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING PRIM
 recall.exchange SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH x USING COVERING INDEX idx_sp_memory_exchange (thread=? AND exchange=? AND part=? AND piece=?) -> SEARCH n USING COVERING INDEX idx_sp_memory_exchange (thread=? AND exchange>?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
 recall.openings SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
-checked_shapes 967
+checked_shapes 997
 A15 sweep_boundaries rows_read bounded passed
 A16 packages/cell onD1 probe passed
 optimize available
@@ -91,7 +91,7 @@ optimize available
 | brief.total                   |      2 |    41 |    12 | visible |
 | budget.expire                 |      1 |     2 |     1 | system  |
 | budget.open                   |      1 |     1 |     1 | system  |
-| budget.reserve                |     10 |    65 |    21 | system  |
+| budget.reserve                |     11 |    65 |    21 | system  |
 | commit.add                    |      1 |     4 |     4 | write   |
 | commit.fact                   |      1 |     4 |     4 | write   |
 | commit.skill                  |      2 |    13 |     6 | system  |
@@ -471,6 +471,11 @@ optimize available
 | schema.0016.2                 |      1 |     2 |     0 | system  |
 | schema.0016.3                 |      1 |    14 |     0 | system  |
 | schema.0016.4                 |      1 |     1 |     0 | system  |
+| schema.0018.0                 |      1 |     2 |     0 | system  |
+| schema.0018.1                 |      1 |     1 |     0 | system  |
+| schema.0018.2                 |      1 |     2 |     0 | system  |
+| schema.0018.3                 |      1 |     1 |     0 | system  |
+| schema.0018.4                 |      1 |     1 |     0 | system  |
 | schema.1                      |      1 |     2 |     0 | system  |
 | schema.10                     |      1 |     1 |     0 | system  |
 | schema.11                     |      1 |     1 |     0 | system  |
@@ -675,6 +680,23 @@ optimize available
 | terms.list                    |      1 |     2 |     0 | system  |
 | terms.names                   |      1 |     3 |     1 | system  |
 | terms.private                 |      1 |     3 |     1 | system  |
+| thought.ack                   |      1 |     4 |     3 | write   |
+| thought.asked                 |      1 |    12 |     5 | write   |
+| thought.before                |      1 |     2 |     1 | system  |
+| thought.candidates            |      2 |    40 |    13 | visible |
+| thought.checking              |      1 |     4 |     2 | system  |
+| thought.claim                 |      2 |    69 |    28 | write   |
+| thought.count                 |      1 |    13 |    11 | write   |
+| thought.keep                  |      2 |    64 |    23 | write   |
+| thought.known                 |      1 |     5 |     2 | write   |
+| thought.offer                 |      2 |    67 |    18 | write   |
+| thought.release               |      1 |     9 |     3 | write   |
+| thought.request               |      1 |    14 |     4 | system  |
+| thought.seen                  |      1 |    17 |     3 | system  |
+| thought.session               |      1 |    12 |     3 | system  |
+| thought.switch                |      1 |     3 |     2 | write   |
+| thought.turns                 |      1 |    13 |     5 | system  |
+| thought.waiting               |      4 |    42 |    15 | visible |
 | tokens.list                   |      1 |     4 |     0 | system  |
 | trigrams.store                |      5 |    40 |    12 | write   |
 | undo.fact_prune               |      1 |    21 |     2 | write   |

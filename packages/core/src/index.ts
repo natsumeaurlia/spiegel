@@ -89,6 +89,11 @@ export { consolidateProfiles } from "./profiles";
 export { media, detectImageMime } from "./media";
 export * from "./session-store";
 export { sessionMessage } from "./session-input";
+export type {
+  SessionThought,
+  SessionThoughtsResult,
+  ThoughtOutcome,
+} from "./session-thoughts";
 export { detectInstructionInjection } from "./poisoning";
 export { salienceScore } from "./decisions";
 export {

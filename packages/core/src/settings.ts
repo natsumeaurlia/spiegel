@@ -175,6 +175,16 @@ export const defaults: SpiegelConfig = {
     cooldownDays: 30,
     consecutiveRollbackLimit: 2,
   },
+  thoughts: {
+    perSession: 5,
+    sessionCalls: 12,
+    sessionChecks: 200,
+    dailyCalls: 50,
+    budgetShare: 0.5,
+    minConfidence: 0.7,
+    gapMs: 20_000,
+    askAgainTurns: 20,
+  },
 };
 /** Fits the Workers Free plan: small cron batches, one Vectorize namespace per visibility and fewer vectors. */
 export const freePreset = (): Partial<SpiegelConfig> => ({
