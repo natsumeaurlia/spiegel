@@ -77,6 +77,20 @@ export function isJapanese(query: string) {
 export const mostlyJapanese = (terms: string[]) =>
   // The index folds katakana into hiragana.
   terms.filter((x) => /[ぁ-ん]/.test(x)).length * 2 > terms.length;
+/** Tells whether index terms hold a word of the question that is not written in Latin letters. */
+export const holdsHan = ({
+  body,
+  starts,
+}: {
+  body: string[];
+  starts: string[];
+}) => {
+  const own = new Set(body.filter((x) => /[^a-z0-9]/.test(x)));
+  return (terms: string) =>
+    terms
+      .split(" ")
+      .some((x) => own.has(x) || starts.some((s) => x.startsWith(s)));
+};
 export function stem(w: string, lang = "en") {
   if (w.length < 5) return w;
   const r =

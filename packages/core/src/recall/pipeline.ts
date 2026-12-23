@@ -38,6 +38,7 @@ import { now, scopeClause, clean } from "../store";
 import { detectInstructionInjection } from "../poisoning";
 import { tagPlan } from "../tags";
 import {
+  holdsHan,
   isJapanese,
   mostlyJapanese,
   normTag,
@@ -1036,10 +1037,15 @@ export async function recall(
       }
     }
   }
-  // What the records that hold its words are written in tells a question without kana from a Chinese one.
+  // What the records that hold its words are written in tells a question without kana from a Chinese one. A record that
+  // only shares a Latin name with it says nothing about that.
   let language =
     (japanese ??
-    mostlyJapanese([...lexical.values()].map((x) => x.body_tokens ?? "")))
+    mostlyJapanese(
+      [...lexical.values()]
+        .map((x) => x.body_tokens ?? "")
+        .filter(holdsHan(wordings[0]!)),
+    ))
       ? "ja"
       : null;
   explain.query.language = language;

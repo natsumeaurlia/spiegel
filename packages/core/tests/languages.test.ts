@@ -436,3 +436,19 @@ test("a Japanese word in a question does not make it Japanese", async () => {
   expect(await ask({})).toEqual(await ask({ languages: {} }));
   expect((await ask({}))[1]!.length).toBeGreaterThan(0);
 });
+
+test("records that only share a Latin name have no vote on the language of a question", async () => {
+  const s = await boot(
+    [
+      "認証方法は鍵とパスワードの二つにする。",
+      "認証方法の変更は総務に知らせる。",
+      ...["limits", "errors", "pages", "keys", "hosts"].map(
+        (x) => `The API documents its ${x} in the handbook.`,
+      ),
+    ],
+    () => 0.5,
+    { logit: () => 2 },
+  );
+  for (const q of ["API 認証方法", "認証方法"])
+    expect((await s.ask(q)).explain!.query.language).toBe("ja");
+});
