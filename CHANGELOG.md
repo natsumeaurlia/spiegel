@@ -6,11 +6,17 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ### A judge reads the leading candidates last
 
-- `SPIEGEL_JUDGE_MODEL` names a Clef decision model on Workers AI. After the reranker it reads the leading candidates, each beside the opening of its document, and orders them. What is admitted, and how much of each document, stays as the gate decided. Both wrangler configs set it to `@cf/cloudflare/clef-flash`; without the variable nothing changes. SDK callers pass `judge` in the dependencies and tune `rerank.final`.
+- `SPIEGEL_JUDGE_MODEL` names a Clef decision model on Workers AI. After the reranker it reads the leading candidates, each beside the opening of its document, and orders them. How many places each document gets stays as the gate decided; which of its passages take them can change. Both wrangler configs set it to `@cf/cloudflare/clef-flash`; without the variable nothing changes. SDK callers pass `judge` in the dependencies and tune `rerank.final`.
 - Each of its tokens counts 12 against the search budget, and it stops when half of the day's search tokens or calls are spent. With the default budget a day holds about a third fewer reranked recalls than without the judge; `docs/deployment.md` has the numbers.
+- Three failed readings one after another rest the judge for five minutes. Readings that failed together count once, and a caller that waited less than a second does not count.
 - `explain.results[].judge_chance` and `models.judge` in `GET /api/settings` are new.
 - On 300 LegalBench-RAG questions never used before, recall@5 rose from 0.379 to 0.555. `docs/benchmarks.md` has the results, with the production embedding model for the first time, and Round 6 of `benchmarks/TUNING.md` the development runs.
 - CI builds before it runs the tests, which start the built hook of the harness.
+
+### Links between near memories work on Vectorize
+
+- `knn` (off by default) compared the scores Vectorize estimates, about 0.2 too low, with `knn.minScore`: of 1,320 pairs above 0.78 in a test index it would have linked 20. It now asks for exact scores and links 1,320, 1,303 of them the true ones. `VectorIndex.query` takes `exact` for this.
+- Recall keeps the estimated scores. On 412 questions exact ones brought no clear gain (MRR +0.010, 95% interval -0.006 to +0.027); Round 6 of `benchmarks/TUNING.md` has the measurement.
 
 ### Recall by exchange, other languages and named documents
 

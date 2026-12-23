@@ -578,7 +578,7 @@ Round 6 asked whether a decision model on Workers AI, reading the leading passag
 
 (e5) marks sets whose vectors are still those of `multilingual-e5-base`. Up / down counts questions; for the rows with MRR it counts questions whose first answer moved.
 
-- **found@8 did not move on any of the three conversation sets** (0.847, 0.900, 0.569), and it cannot: the judge orders what the gate admitted. What improves is how early the answer comes, which matters for small budgets.
+- **found@8 did not move on any of the three conversation sets** (0.847, 0.900, 0.569). The judge keeps the number of places the gate gave to each document, but not which passages take them, so it can move; on 238 further questions it rose (below). What improves most is how early the answer comes, which matters for small budgets.
 - **PrecisionMemBench is identical**: 60 of 77 with an empty error of 0.12, and 60 of 77 with 0.16 among 60 LoCoMo sessions. The first version let the judge decide what is admitted; it lost two questions here, so the number of places of each document now stays with the gate. The first review found that the status could still change when a place moved, so the status is now decided before the judge. The second compared 3,200 random stores with and without a judge.
 - The documents and the first place of `funes-memory` are clear gains. Japanese questions over English logs gain four first places of 72 and `swe-chat-zh` five of 30, with intervals that start at or just above zero.
 
@@ -603,5 +603,45 @@ Variants within a few questions of each other are not ranked; the grouped form w
 ### Cost and time
 
 The judge cost 16 neurons for a recall on LegalBench-RAG and 10 on conversations, next to 11 and 5 for the reranker. Four requests of four passages at once took 0.14 to 0.31 seconds warm, up to 0.43 after 45 idle seconds and 0.8 for the first, from `wrangler dev` with the real binding. No deployed Worker was timed.
+
+### Estimated and exact scores in Vectorize
+
+Every run above compared vectors exactly. Vectorize estimates its scores unless a query asks for the stored values as well (`returnValues: true`), which also makes it look at more candidates. A temporary index with the vectors of `funes-memory` (17,886) and `swe-chat-zh` (45,876) answered 412 questions both ways: 240, 100, and the 72 in Japanese over the English logs.
+
+| The 50 neighbours it returned  | Estimated | Exact  |
+| ------------------------------ | --------- | ------ |
+| hold the true nearest          | 93.7%     | 100%   |
+| hold, of the true 10 nearest   | 93.7%     | 99.1%  |
+| hold, of the true 50 nearest   | 73.9%     | 76.3%  |
+| put the true nearest first     | 65.5%     | 99.5%  |
+| score, against the true cosine | -0.22     | 0      |
+| size of the reply              | 5 KB      | 831 KB |
+
+The engine then ran on the recorded lists. After the first 174 questions with the judge, the rule was set: recall takes exact scores if they raise MRR on the other 238, which had only run without the judge, and the interval over all 412 lies above zero.
+
+| With the judge              | MRR estimated | MRR exact | Difference, 95% interval | found@8        |
+| --------------------------- | ------------- | --------- | ------------------------ | -------------- |
+| Development questions (174) | 0.619         | 0.642     | +0.023 [-0.006, +0.053]  | 0.770 to 0.764 |
+| The other questions (238)   | 0.652         | 0.653     | +0.001 [-0.019, +0.021]  | 0.803 to 0.794 |
+| All (412)                   | 0.638         | 0.648     | +0.010 [-0.006, +0.027]  | 0.789 to 0.782 |
+
+- **Recall keeps the estimated scores.** Keywords and the reranker make up for the missing neighbours, in Japanese over English logs too (found@8 0.667 estimated, 0.625 exact, three questions).
+- Reranked but not judged, found@8 on all 412 was 0.774 with the estimated lists and 0.772 with a full comparison, so the conversation tables above hold for Vectorize at these sizes.
+- The larger collection lost the true nearest more often: 85.0% of its questions had it among the 50, against 97.1% for `funes-memory` and 94.4% in Japanese. Two collections in two languages do not show whether size is the reason.
+- LegalBench-RAG was only simulated, since 79,000 more vectors would have cost about $0.60. Two settings of product quantization lie on either side of the recorded lists on most measures. Recall@5 on 280 questions without the judge was 0.451 with the finer one (+0.021 [+0.003, +0.041] against exact neighbours, a direction nothing explains) and 0.424 with the coarser one (-0.007 [-0.028, +0.015]). That shows no large loss, and not what the real index would do on documents.
+- PrecisionMemBench with errors of the measured size answered 58 to 59 of 77 against 60 in three trials, and the empty error did not rise.
+- **Linking near memories did not work on Vectorize.** Of 1,320 pairs above `knn.minScore` around 220 stored memories, the estimated scores let 20 pass. The link step now asks for exact scores, which let 1,320 pass, 1,303 of them the true ones. All six neighbours of every memory passed 0.78, so with `embeddinggemma-2` that limit selects nothing; choose another before turning `knn` on.
+- **The judge on conversations it was not developed on.** The same runs compare it with the reranker alone, on the estimated lists:
+
+| Questions                 | Answer first   | MRR                     | found@8                                 |
+| ------------------------- | -------------- | ----------------------- | --------------------------------------- |
+| `funes-memory`, other 168 | 0.417 to 0.482 | +0.058 [+0.015, +0.103] | 0.714 to 0.750, +0.036 [+0.012, +0.066] |
+| `swe-chat-zh`, other 70   | 0.614 to 0.771 | +0.093 [+0.023, +0.162] | 0.914 to 0.929, +0.014 [+0.000, +0.043] |
+| Both (238)                | 0.475 to 0.567 | +0.068 [+0.032, +0.106] | 0.773 to 0.803, +0.029 [+0.008, +0.055] |
+
+Round 5 had scored these questions, and this comparison was made after the runs, so it is not a held-out result.
+
+- A new index answers exactly at first. The lists turned into estimates only minutes after the upload, so a measurement made at once shows no loss.
+- Not measured: 256 dimensions, more than 64,000 vectors, and the time a deployed Worker needs for the larger reply.
 
 What still limits the score: the judge reads 16 passages at most, so an answer the first two readings leave out stays out, and questions in Japanese over English logs still depend on the embedding.

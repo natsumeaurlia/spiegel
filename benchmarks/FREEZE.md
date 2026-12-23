@@ -87,6 +87,8 @@ The set is 300 questions of LegalBench-RAG, 100 each from ContractNLI, CUAD and 
 
 - The questions run once in the frozen engine with the judge and once without it. Everything else is the same, so the difference is what the judge adds. Documents use `chunk: "auto"` and `frame: true`, without file names.
 - Metric: recall@5 of the scorer of the benchmark, the reply cut at 4,096 tokens (`cl100k_base`), and a 95% bootstrap interval of the paired difference. The judge counts as an improvement on documents only when that interval lies above zero.
-- The conversation sets are not opened: found@8 cannot move, since the judge does not change what is admitted.
+- The conversation sets are not opened: found@8 cannot move, since the judge does not change what is admitted. (Note after the run: it can. The judge keeps the number of places, not the passages in them. The conversation questions ran later for another comparison; see Round 6 of `benchmarks/TUNING.md`.)
 
 Change after the run, not caused by a score: the judge's tokens now count at their price against every size of the search budget, and not only against the default one, so that a larger budget cannot turn into a bill nobody expected. Core source SHA-256 `9da57ebb7de50eace1eb258339b9926e9884faa52ccecd1c64104b5199621823` (`9da57ebb7de5`), signature `16a1940b9c900327f57e58019566094018353a75cfd22eb7a297a7e5a7f5022f`. All 300 questions ran again from the stored answers, with and without the judge, and returned the same text in the same order. `docs/benchmarks.md` has the scores.
+
+Second change after the run, not caused by a score: linking near memories (`knn`, off by default) asks the vector index for exact scores. It touches `queue.ts` and the type of the port; recall does not run either. Core source SHA-256 `443b04c4b066edbee7a1aa2ca9fdff6e74e9aae8a81816f8ac6600c741f2498c` (`443b04c4b066`), signature `0fe3bd9d466623a360e8cb051fb511956323bf4078751d17de72d29fc6c9c5c1`.
