@@ -274,6 +274,18 @@ const page = (c: C) => ({
   cursor: c.req.query("cursor"),
   limit: number(c.req.query("limit")),
 });
+/**
+ * Lets the check for a thought go on after an append was answered. Only appends get it, so every other request still
+ * finishes its writes before it answers.
+ */
+function background(c: C) {
+  try {
+    const ctx = c.executionCtx;
+    c.var.deps.waitUntil = (promise) => ctx.waitUntil(promise);
+  } catch {
+    /* No execution context, as in a test: nothing runs in the background. */
+  }
+}
 type Run = (api: Spiegel, p: P, b: any, c: C) => Promise<object | null>;
 const json = (run: Run) => async (c: C) =>
   c.json(await run(c.var.api, c.var.p, c.var.body, c));
@@ -391,6 +403,7 @@ app.post("/api/session", async (c) => {
   return c.json({ ok: true });
 });
 app.post("/mcp", (c) => {
+  if (c.var.body?.params?.name === "spiegel_append_session") background(c);
   const version = c.req.header("MCP-Protocol-Version");
   check(!version || versions.includes(version));
   return mcp(c.var.api, c.var.p, c.var.body, {
@@ -518,9 +531,28 @@ app.post(
 );
 app.post(
   "/api/sessions/:sessionId/append",
-  json((api, p, b, c) =>
-    api.sessions.append(p, { ...b, sessionId: c.var.sid }),
-  ),
+  json((api, p, b, c) => {
+    background(c);
+    return api.sessions.append(p, { ...b, sessionId: c.var.sid });
+  }),
+);
+app.get(
+  "/api/sessions/:sessionId/thoughts",
+  json(async (api, p, _, c) => {
+    const r = await api.sessions.thoughts(p, c.var.sid, {
+      scope: c.req.queries("scope"),
+    });
+    check(r, "NOT_FOUND");
+    return r;
+  }),
+);
+app.post(
+  "/api/sessions/:sessionId/thoughts",
+  json(async (api, p, b, c) => {
+    const r = await api.sessions.thoughts(p, c.var.sid, b);
+    check(r, "NOT_FOUND");
+    return r;
+  }),
 );
 app.get(
   "/api/sessions/:sessionId",

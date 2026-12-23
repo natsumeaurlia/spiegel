@@ -124,6 +124,7 @@ const sessionConfig = z.looseObject({
   chunking: z.enum(["fixed", "scan"]).optional(),
   title: str.max(200).optional(),
   metadata: z.looseObject({}).optional(),
+  thoughts: z.boolean().optional(),
 });
 type ToolContext = {
   autoApprove: () => Promise<boolean>;
@@ -564,6 +565,15 @@ const tools = {
     }),
     (api, p, { sessionId, ...a }) => api.sessions.get(p, sessionId, a),
   ),
+  session_thoughts: tool(
+    z.looseObject({
+      sessionId,
+      scope: strs.optional(),
+      ackedThought: z.int().min(0).optional(),
+    }),
+    (api, p, { sessionId, scope, ackedThought }) =>
+      api.sessions.thoughts(p, sessionId, { scope, ackedThought }),
+  ),
   append_session: tool(
     z.looseObject({
       scope: sessionScope,
@@ -571,6 +581,8 @@ const tools = {
       messages: z.array(message).min(1).max(100),
       turnEnd: z.boolean().optional(),
       session: sessionConfig.optional(),
+      ackedThought: z.int().min(0).optional(),
+      knownMemories: z.array(z.int().min(1)).max(100).optional(),
     }),
     // Unattended MCP session auto-flushes copy only published fields. What they teach applies at once unless the scope asks a person first.
     async (api, p, a, ctx) => {
@@ -630,6 +642,9 @@ const tools = {
             ...(a.session.metadata !== undefined
               ? { metadata: a.session.metadata }
               : {}),
+            ...(a.session.thoughts !== undefined
+              ? { thoughts: a.session.thoughts }
+              : {}),
           }
         : undefined;
       const input: SessionAppendRequest = {
@@ -638,6 +653,12 @@ const tools = {
         messages,
         ...(a.turnEnd !== undefined ? { turnEnd: a.turnEnd } : {}),
         ...(session !== undefined ? { session } : {}),
+        ...(a.ackedThought !== undefined
+          ? { ackedThought: a.ackedThought }
+          : {}),
+        ...(a.knownMemories !== undefined
+          ? { knownMemories: a.knownMemories }
+          : {}),
         ...(!auto || a.status === "proposed" ? { status: "proposed" } : {}),
       };
       const writer =
@@ -672,7 +693,9 @@ const about: Partial<Record<keyof typeof tools, string>> = {
   get_session:
     "read a session's turns in order; afterSeq pages forward from a sequence number",
   append_session:
-    "append messages to a session; a retried message ID is skipped, and turn ends make a learning session flush into memories",
+    "append messages to a session; a retried message ID is skipped, and turn ends make a learning session flush into memories. With session.thoughts true, the answer to a later append carries thoughts: memories that may matter now, quoted word for word. Send the highest seq you read back as ackedThought, and list memory IDs you already have in knownMemories",
+  session_thoughts:
+    "read the thoughts of a session that wait for you, and acknowledge the ones you read with ackedThought so that they are not sent again",
 };
 const listed = Object.entries(tools).map(([name, t]) => {
   // MCP clients get a plain object schema: no draft marker and no open-object flag.
