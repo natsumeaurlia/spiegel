@@ -1,6 +1,6 @@
 # SQL limits
 
-The local SQLite shell and a separate Python SQLite connection compiled 1071 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 69 and the largest parameter count was 52. The migration also ran with these limits.
+The local SQLite shell and a separate Python SQLite connection compiled 1074 distinct registered statements. Both used expression depth 70, 100 parameters and five compound terms. The largest observed minimum depth was 69 and the largest parameter count was 52. The migration also ran with these limits.
 
 The harness captures statement shapes exercised by the SDK, HTTP, contract and bilingual tests, including a maximal filter. Depth is the smallest parser limit that accepts EXPLAIN with prepared statement caching off. This is coverage of the exercised shapes. Host SQL fragments need their own integration tests.
 
@@ -50,7 +50,8 @@ recall.profile_df SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING
 media.thumb SEARCH t USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
 recall.timeline_replies SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH x USING COVERING INDEX idx_sp_memory_exchange (thread=? AND exchange=? AND part=? AND piece=?) -> SEARCH m USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
 recall.openings SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH s USING PRIMARY KEY (memory_id=?)
-checked_shapes 1071
+recall.passages SEARCH s USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH m USING INDEX idx_sp_memories_scope_source_seq (scope_key=? AND source_ref=? AND source_seq>? AND source_seq<?) -> SEARCH e USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH g USING PRIMARY KEY (digest_id=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH b USING INTEGER PRIMARY KEY (rowid=?) -> SEARCH q USING PRIMARY KEY (scope_key=?) -> SEARCH s USING PRIMARY KEY (memory_id=?) -> SEARCH x USING INTEGER PRIMARY KEY (rowid=?) LEFT-JOIN -> SEARCH g USING PRIMARY KEY (digest_id=?)
+checked_shapes 1074
 A15 sweep_boundaries rows_read bounded passed
 A16 packages/cell onD1 probe passed
 optimize available
@@ -143,8 +144,8 @@ optimize available
 | fact.visibility               |      1 |     9 |     1 | system  |
 | fact.waits                    |      1 |    10 |     1 | system  |
 | fts.store                     |      5 |    39 |    13 | write   |
-| graph.G1                      |      3 |    41 |    15 | visible |
-| graph.G2                      |      2 |    43 |    52 | visible |
+| graph.G1                      |      5 |    41 |    15 | visible |
+| graph.G2                      |      4 |    43 |    52 | visible |
 | graph.links                   |      1 |    41 |    21 | visible |
 | graph.mentions                |      1 |    40 |    10 | visible |
 | graph.uses                    |      1 |     5 |     1 | system  |
@@ -181,15 +182,15 @@ optimize available
 | memory.around                 |      1 |    41 |    28 | visible |
 | memory.decide                 |      4 |    62 |    31 | write   |
 | memory.decide_finish          |      1 |     3 |     2 | write   |
-| memory.edit                   |      1 |    35 |    28 | write   |
+| memory.edit                   |      2 |    35 |    28 | write   |
 | memory.finish                 |      1 |     4 |     2 | write   |
 | memory.forget                 |      2 |    35 |     8 | write   |
 | memory.forget_copies          |      2 |    37 |     8 | visible |
 | memory.fp_prior               |      1 |     3 |     2 | system  |
 | memory.insert                 |     19 |    65 |    50 | write   |
 | memory.list                   |      5 |    36 |    10 | visible |
-| memory.listed                 |      1 |    35 |     9 | visible |
-| memory.manage                 |      3 |    35 |     9 | review  |
+| memory.listed                 |      2 |    35 |     9 | visible |
+| memory.manage                 |      4 |    35 |     9 | review  |
 | memory.place                  |      1 |     2 |     1 | system  |
 | memory.receipt                |      7 |    20 |    14 | write   |
 | memory.refs                   |      1 |     2 |     1 | system  |
@@ -237,22 +238,22 @@ optimize available
 | queue.standing                |      3 |    13 |     3 | write   |
 | queue.sync                    |      7 |    40 |    13 | write   |
 | queue.target                  |      1 |    11 |     1 | system  |
-| recall.companions             |      3 |    41 |    20 | visible |
+| recall.companions             |      5 |    41 |    20 | visible |
 | recall.drilldown              |      6 |    43 |    31 | visible |
 | recall.exchange               |      3 |    45 |    13 | visible |
 | recall.exchange_of            |      1 |     3 |     1 | system  |
 | recall.frame                  |      3 |    42 |    14 | visible |
-| recall.imprint                |      9 |    42 |    15 | visible |
-| recall.ledger                 |      4 |    42 |    32 | visible |
+| recall.imprint                |     11 |    42 |    15 | visible |
+| recall.ledger                 |      6 |    42 |    32 | visible |
 | recall.linked                 |      5 |    41 |    13 | visible |
 | recall.opening                |      4 |    42 |    16 | visible |
 | recall.openings               |      1 |    42 |    13 | visible |
 | recall.passages               |      3 |    42 |    14 | visible |
 | recall.profile_cards          |      4 |    42 |    14 | visible |
 | recall.profile_df             |      3 |    41 |    12 | visible |
-| recall.recheck                |     13 |    42 |    30 | visible |
-| recall.standing               |      3 |    42 |    14 | visible |
-| recall.standing_rules         |      3 |    41 |    15 | visible |
+| recall.recheck                |     15 |    42 |    30 | visible |
+| recall.standing               |      5 |    42 |    14 | visible |
+| recall.standing_rules         |      5 |    41 |    15 | visible |
 | recall.timeline_replies       |      1 |    45 |    12 | visible |
 | recall.vector_scopes          |      1 |    11 |     1 | system  |
 | recall.within                 |      4 |    42 |    25 | visible |
@@ -696,8 +697,8 @@ optimize available
 | supersedes.stale              |      2 |    60 |    10 | review  |
 | sweep.cursor                  |      1 |     2 |     1 | system  |
 | sweep.next                    |      1 |     8 |     7 | system  |
-| tag.exact                     |      5 |    61 |    11 | visible |
-| tag.fuzzy                     |      5 |    63 |    11 | visible |
+| tag.exact                     |      7 |    61 |    11 | visible |
+| tag.fuzzy                     |      7 |    63 |    11 | visible |
 | tags.list                     |      3 |    41 |    12 | visible |
 | tags.store                    |      5 |    40 |    12 | write   |
 | terms.clear                   |      1 |     1 |     0 | system  |
@@ -734,7 +735,7 @@ optimize available
 | undo.left                     |      1 |     6 |     1 | system  |
 | undo.mark                     |      1 |    13 |     5 | write   |
 | undo.memories                 |      1 |    21 |     5 | write   |
-| undo.restored                 |      2 |    38 |    11 | visible |
+| undo.restored                 |      3 |    38 |    11 | visible |
 | undo.skill_current            |      1 |    31 |     1 | write   |
 | undo.skill_state              |      1 |     9 |     1 | write   |
 | undo.skills                   |      1 |    12 |     2 | write   |
