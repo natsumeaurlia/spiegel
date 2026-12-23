@@ -645,7 +645,45 @@ test("Clef reads a few passages a request, those of one document together", asyn
   await expect(odd[1]!.read("why?", list.slice(0, 1))).rejects.toThrow();
   await expect(odd[2]!.read("why?", list.slice(0, 1))).rejects.toThrow();
   expect(judge(byText).ready!()).toBe(true);
-  // Callers with a deadline notice an outage too, if they gave the model a fair time.
-  await expect(slow.read("why?", list, 500)).rejects.toThrow();
+  // A caller with a deadline notices an outage too, if it gave the model a fair time.
+  await expect(slow.read("why?", list, 1000)).rejects.toThrow();
   expect(judge(byText).ready!()).toBe(false);
+});
+test("a slow moment does not rest Clef, only failures one after another do", async () => {
+  const judge = (run: (input: any) => Promise<unknown>) =>
+    service(
+      env({
+        SPIEGEL_JUDGE_MODEL: "@cf/cloudflare/clef-flash",
+        AI: { run: (_, input) => run(input) },
+      }),
+    ).deps.judge!;
+  const list = [{ text: "a" }],
+    good = async () => ({ answers: { p1: { noul: 0.5 } } }),
+    later = judge(() => Bun.sleep(800).then(good)),
+    broken = judge(async () => {
+      await Bun.sleep(5);
+      throw Error("busy");
+    }),
+    start = Date.now(),
+    clock = Date.now;
+  // The test before this one left the judge resting.
+  Date.now = () => clock() + 301_000;
+  try {
+    // The first request to a cold model took 0.8 seconds. Callers that cannot wait so long do not speak for the others.
+    for (let i = 0; i < 3; i++)
+      await expect(later.read("why?", list, 520)).rejects.toThrow("TIMEOUT");
+    expect(later.ready!()).toBe(true);
+    expect(await later.read("why?", list)).toEqual([0.5]);
+    // Recalls that ran into the same trouble together count once.
+    const together = () =>
+      Promise.allSettled([1, 2, 3].map(() => broken.read("why?", list)));
+    await together();
+    await together();
+    expect(broken.ready!()).toBe(true);
+    await together();
+    expect(broken.ready!()).toBe(false);
+  } finally {
+    Date.now = clock;
+  }
+  expect(clock() - start).toBeLessThan(4000);
 });

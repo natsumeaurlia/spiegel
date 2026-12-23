@@ -99,17 +99,21 @@ const CLEF_COST: Record<string, number> = {
 const CLEF_GROUP = 4;
 /** How long a request may take, in ms. */
 const CLEF_WAIT = 1500;
-/** Most requests take 100 to 450 ms. A caller that waits less than this says nothing about the model by giving up. */
-const CLEF_FAIR = 500;
+/**
+ * Most requests take 100 to 450 ms, the first one 800. A caller that waits less than this says nothing about the model by
+ * giving up.
+ */
+const CLEF_FAIR = 1000;
 /** After three failed readings in a row this isolate stops asking for a while, so an outage does not slow every recall. */
-const clefRest = { failures: 0, until: 0 };
+const clefRest = { failures: 0, last: 0, until: 0 };
 function clef(ai: NonNullable<Env["AI"]>, model: string): Judge {
   return {
     model,
     tokenCost: CLEF_COST[model]!,
     ready: () => Date.now() >= clefRest.until,
     async read(query, passages, ms = Infinity) {
-      const met = new Map<string, number>(),
+      const from = Date.now(),
+        met = new Map<string, number>(),
         placeOf = (i: number) => {
           const { opening } = passages[i]!;
           if (!opening) return i;
@@ -179,9 +183,13 @@ function clef(ai: NonNullable<Env["AI"]>, model: string): Judge {
       } catch (e) {
         const hurried =
           ms < CLEF_FAIR && e instanceof Error && e.message === "TIMEOUT";
-        if (!hurried && ++clefRest.failures >= 3) {
-          clefRest.failures = 0;
-          clefRest.until = Date.now() + 300_000;
+        // Readings that were under way together met the same trouble, so they count once.
+        if (!hurried && from >= clefRest.last) {
+          clefRest.last = Date.now();
+          if (++clefRest.failures >= 3) {
+            clefRest.failures = 0;
+            clefRest.until = clefRest.last + 300_000;
+          }
         }
         throw e;
       }
