@@ -422,6 +422,11 @@ export interface RecallRequest {
   standing?: boolean;
   /** `false` leaves out `history` where `values.enabled` turned it on. */
   history?: boolean;
+  /**
+   * `timeline` comes with questions about an order or a whole where `topics.enabled` turned it on. `true` asks for it with
+   * any question, `false` leaves it out.
+   */
+  timeline?: boolean;
   /** Enable 2-stage within-source chunk drilldown before reranking (default true). */
   drilldown?: boolean;
   /** Preserve verbatim bodies without truncation when enforcing token budgets. */
@@ -457,6 +462,8 @@ export interface ReflectRequest {
   standing?: boolean;
   /** `false` leaves out `history`. */
   history?: boolean;
+  /** As in `RecallRequest`. */
+  timeline?: boolean;
   audience?: string[];
   explain?: boolean;
 }
@@ -467,6 +474,8 @@ export interface ReflectResult {
   standing_omitted?: number;
   history?: HistoryItem[];
   history_omitted?: number;
+  timeline?: TimelineItem[];
+  timeline_omitted?: number;
   context?: RecalledMemory[];
   subqueries: string[];
   missing_aspects: string[];
@@ -666,6 +675,22 @@ export interface HistoryItem {
   }[];
 }
 
+/** One thing somebody brought up, in the opening words of that request. */
+export interface TimelineItem {
+  id: number;
+  version: number;
+  scope: string;
+  text: string;
+  said_at: number;
+  /** How many later requests were about the same, and when the last one was. */
+  again?: number;
+  until?: number;
+  by?: string;
+  /** For a question about a whole: how the assistant's reply began, and the memory that holds it. */
+  reply?: string;
+  reply_id?: number;
+}
+
 export interface RecallResult {
   memories: RecalledMemory[];
   /**
@@ -678,6 +703,9 @@ export interface RecallResult {
   /** Values the question is about that were stated differently over time. Only while `values.enabled` is on. */
   history?: HistoryItem[];
   history_omitted?: number;
+  /** What was brought up and when, oldest first. Only while `topics.enabled` is on. */
+  timeline?: TimelineItem[];
+  timeline_omitted?: number;
   /** Non-admitted candidates returned when `fill` is requested; excluded from `grounded` and `match_confidence`. */
   context?: RecalledMemory[];
   open_questions: RecalledMemory[];
@@ -1471,6 +1499,12 @@ export interface SpiegelConfig {
   values?: {
     enabled?: boolean;
     /** Most tokens it may take of one recall, and never more than 10% of `maxTokens`. */
+    tokens?: number;
+  };
+  /** What was brought up and when, for questions about an order or a whole. Off by default. */
+  topics?: {
+    enabled?: boolean;
+    /** Most tokens it may take of one recall, and never more than 25% of `maxTokens`. */
     tokens?: number;
   };
   decay: Record<string, number>;

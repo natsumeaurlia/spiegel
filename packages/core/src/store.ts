@@ -136,7 +136,7 @@ export const storeStanding = (
     : [];
 };
 /** Whether a ledger that is off by default is on: by the host, or else in the stored configuration. */
-export const ledgerOn = (d: SpiegelDeps, name: "values") => {
+export const ledgerOn = (d: SpiegelDeps, name: "values" | "topics") => {
   const own = d.config?.[name]?.enabled;
   return own === undefined
     ? sql`EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND json_extract(config_json,${"$." + name + ".enabled"})=1)`
@@ -147,7 +147,7 @@ const storeLedger = (
   d: SpiegelDeps,
   where: SqlFragment,
   body: string,
-  name: "values",
+  name: "values" | "topics",
   rows: { text: string; terms: string[] }[],
 ) => {
   if (!rows.length || d.config?.[name]?.enabled === false) return [];
@@ -158,7 +158,7 @@ const storeLedger = (
     ? [
         put(
           "ledger.store",
-          sql`INSERT OR IGNORE INTO sp_ledger(scope_key,kind,term,said_at,memory_id,version,at,len) SELECT m.scope_key,'value',j.value->>'term',coalesce(m.mentioned_at,m.created_at),m.id,m.version,j.value->>'at',j.value->>'len' FROM sp_memories m CROSS JOIN json_each(${JSON.stringify(places)}) j WHERE ${where} AND ${ledgerOn(d, name)}`,
+          sql`INSERT OR IGNORE INTO sp_ledger(scope_key,kind,term,said_at,memory_id,version,at,len) SELECT m.scope_key,${name === "values" ? "value" : "topic"},j.value->>'term',coalesce(m.mentioned_at,m.created_at),m.id,m.version,j.value->>'at',j.value->>'len' FROM sp_memories m CROSS JOIN json_each(${JSON.stringify(places)}) j WHERE ${where} AND ${ledgerOn(d, name)}`,
         ),
       ]
     : [];
@@ -176,6 +176,20 @@ export const storeValues = (
     "values",
     said.values.map((text) => ({ text, terms: valueTerms(text) })),
   );
+/** Each topic is also kept under no word, for a question about all of them. */
+export const storeTopics = (
+  d: SpiegelDeps,
+  where: SqlFragment,
+  body: string,
+  said: Said,
+) =>
+  storeLedger(
+    d,
+    where,
+    body,
+    "topics",
+    said.topics.map(({ text, terms }) => ({ text, terms: ["", ...terms] })),
+  );
 /** Everything read from a person's words in one text. */
 const storeSaid = (
   d: SpiegelDeps,
@@ -185,6 +199,7 @@ const storeSaid = (
 ) => [
   ...storeStanding(where, body, said),
   ...storeValues(d, where, body, said),
+  ...storeTopics(d, where, body, said),
 ];
 /** The rules left sentences open, and the owner lets a model read them. */
 const enqueueStanding = (
@@ -208,6 +223,7 @@ export const mergeSaid = (texts: string[], kind: string): Said => {
     quotes: whole ? [] : each.flatMap((x) => x.quotes),
     open: !whole && each.some((x) => x.open),
     values: each.flatMap((x) => x.values),
+    topics: each.flatMap((x) => x.topics),
   };
 };
 const MARK = /^\[m\d+ v\d+\] /gm;
@@ -1286,7 +1302,7 @@ export function store(d: SpiegelDeps) {
     );
     const said =
       hasInj || state === "held"
-        ? { quotes: [], open: false, values: [] }
+        ? { quotes: [], open: false, values: [], topics: [] }
         : mergeSaid(
             personText({
               ...old,

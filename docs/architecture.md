@@ -127,9 +127,13 @@ A statement leaves with its source, as an entry of `standing` does. The field ta
 
 Turning it on, here or for the topics, lets the five-minute sweep read the stored memories again from the newest on.
 
-### Planned: topic timeline
+### Topic timeline
 
-- **Topic timeline** (`sp_topics`: scope, session, topic label, first and last exchange, day). The label comes from the first user request of an exchange group, so order questions can be answered without a model. Summaries need one background call per closed session (about 1,500 tokens in and 150 out: 4 neurons on `granite-4.0-h-micro`, 18 on `gemma-4-26b-a4b-it`) whose lines must each point to an exchange. It would be delivered only for the query shapes `timeline` and `set`, at most 600 tokens, and dropped for all others.
+Off by default (`topics.enabled`), since its gain on questions is not measured. Search returns the passages nearest to "summarize how the parser work went" and leaves out most of the way. `topics.ts` keeps one entry for each request of a person: the place of its opening sentence, at most 140 characters, past greetings and pasted material. It lies in `sp_ledger` under up to eight of its words, and once under the empty word for questions about everything.
+
+A recall returns `timeline` when the question asks for an order, a history or a summary, in English, Japanese or Chinese, or when the request says `timeline: true`. It reads up to 100 requests for each of the four longest words that name the subject, or the newest 400 when the question names none. Requests about the same thing become one step at the first mention, with `again` and `until` for the later ones. When the steps do not fit, the way is cut into equal stretches and each gives its best step, so the end is not lost to the beginning. The field takes at most `topics.tokens` (600) and 25% of `maxTokens`, oldest first; `timeline_omitted` counts the rest.
+
+For a question about an order the requests are enough. One about a whole (a summary, an overview) also gets `reply`, how the assistant's last reply in the exchange of each step began, at most 240 characters. That takes one more D1 call and leaves room for fewer steps. A reply is not the person's word, so it stands beside the step and never becomes an entry of any ledger. A written summary would need a model call for each session and could no longer be checked against one sentence, so there is none.
 
 ## Nightly review
 

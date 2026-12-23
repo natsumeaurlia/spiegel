@@ -16,6 +16,10 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 - `values.enabled` (off) keeps the sentences in which a person stated a value or what they did and never did, in English, Japanese and Chinese, without a model. A recall about one of them returns `history`: the statements oldest first, marked as `changed` or as `conflict`. It takes at most 200 tokens and 10% of `maxTokens`. Its gain is not measured yet.
 
+### Topic timeline
+
+- `topics.enabled` (off) keeps the opening sentence of each request. A question about an order, a history or a summary, or a request with `timeline: true`, returns `timeline`: what was brought up and when, oldest first, in the person's own words and spread over the whole time. It takes at most 600 tokens and 25% of `maxTokens` and needs no model. Its gain is not measured yet.
+
 ### Extraction no longer takes a memory's vector on the free preset
 
 - The free preset set `vector.skipExtractedParent`, so a memory lost its own vector once one of its extracted facts had one, and whatever the facts left out could only be found by its exact words. The preset now leaves the option off, as the default does; it stays available. Memories that already lost their vector get it back when they are next synced (`POST /api/sync` with `{"what":"copies"}`, a page at a time, or an edit).

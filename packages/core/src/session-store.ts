@@ -1063,6 +1063,7 @@ async function flushSession(
               quotes: own.flatMap((x) => x.quotes),
               open: !u.chunkIdx && own.some((x) => x.open),
               values: own.flatMap((x) => x.values),
+              topics: own.flatMap((x) => x.topics),
             },
           };
         });

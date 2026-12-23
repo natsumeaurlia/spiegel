@@ -201,7 +201,11 @@ async function run() {
             };
             return Array.isArray(h?.statements)
               ? [
-                  `- ${h.state === "conflict" ? "contradictory" : "changed"}: ` +
+                  `- ${
+                    h.state === "conflict"
+                      ? "contradictory, and nothing said which one holds"
+                      : "changed"
+                  }: ` +
                     h.statements
                       .map(
                         (s) =>
@@ -212,17 +216,31 @@ async function run() {
               : [];
           })
           .join("\n");
+        // What was brought up and when, for a question about an order or a whole.
+        const timeline = (Array.isArray(data.timeline) ? data.timeline : [])
+          .map((x) => {
+            const s = x as {
+              text?: unknown;
+              said_at?: unknown;
+              reply?: unknown;
+            };
+            return `- (${new Date(Number(s.said_at) || 0).toISOString().slice(0, 10)}) ${String(s.text)}${s.reply ? " => " + String(s.reply) : ""}`;
+          })
+          .join("\n");
         cache.recall = {
           turnId: envelope.turnId ?? `t_${nowMs}`,
           recallId: `rc_${nowMs}`,
           text:
             (standing
-              ? "What the user asked for earlier, newest first:\n" +
+              ? "The user's standing wishes, newest first. Apply those that fit; what the user says now wins:\n" +
                 standing +
                 "\n\n"
               : "") +
             (history
               ? "Said differently over time, oldest first:\n" + history + "\n\n"
+              : "") +
+            (timeline
+              ? "Brought up, oldest first:\n" + timeline + "\n\n"
               : "") +
             (text || "(no matching memories)"),
         };

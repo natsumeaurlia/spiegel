@@ -90,6 +90,14 @@ import {
   historyStatements,
   type Said,
 } from "./history";
+import { asksWhole } from "../topics";
+import {
+  timelineBudget,
+  timelineCost,
+  timelineItems,
+  timelineStatements,
+  withReplies,
+} from "./timeline";
 const PROFILE_DF_CAP = 2000;
 const PROFILE_ROW_LIMIT = 60000;
 const ARMS = ["ident", "dense", "imprint", "graph", "tag", "body_strict"];
@@ -416,6 +424,12 @@ export async function recall(
     !scopeKeys.length
       ? []
       : historyStatements(d, p, scopeKeys, time, until, asked);
+  const timeline =
+    req.timeline === false ||
+    d.config?.topics?.enabled === false ||
+    !scopeKeys.length
+      ? []
+      : timelineStatements(d, p, scopeKeys, time, until, asked, req.timeline);
   const base = [
     settingsStatement(),
     stmt(
@@ -434,9 +448,11 @@ export async function recall(
     ...plan.statements,
     ...standing,
     ...history,
+    ...timeline,
   ];
   const standingAt = 4 + plan.statements.length,
-    historyAt = standingAt + standing.length;
+    historyAt = standingAt + standing.length,
+    timelineAt = historyAt + history.length;
   // "絵はどこ" leaves one short noun, which the index holds only at the start of longer terms. It is written "絵*".
   const openers = unique(
     wordings.flatMap((x) =>
@@ -510,6 +526,23 @@ export async function recall(
       out.history = items;
       if (omitted) out.history_omitted = omitted;
       spent += tokens;
+    }
+  }
+  if (timeline.length && c.topics?.enabled) {
+    const { items, omitted } = timelineItems(
+      p,
+      batch[timelineAt].rows as Said[],
+      asked,
+      timelineBudget(c.topics, cap),
+    );
+    if (items.length) {
+      const whole = asksWhole(asked);
+      if (whole) explain.d1_round_trips++;
+      out.timeline = whole
+        ? await withReplies(d, p, items, time, until)
+        : items;
+      if (omitted) out.timeline_omitted = omitted;
+      spent += timelineCost(out.timeline);
     }
   }
   const fallback = async () => {

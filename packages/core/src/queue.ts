@@ -15,8 +15,10 @@ import {
   indexStatements,
   mergeSaid,
   storeStanding,
+  storeTopics,
   storeValues,
 } from "./store";
+import { TOPIC_RULES } from "./topics";
 import { VALUE_RULES } from "./values";
 import { STANDING_RULES, personText } from "./standing";
 import { placeOpenStanding } from "./standing-model";
@@ -822,7 +824,8 @@ const STANDING_WINDOW = 40;
 const saidCursor = (c: Settings["config"]) =>
   "$.standing_cursor_" +
   STANDING_RULES +
-  (c.values?.enabled ? "_values_" + VALUE_RULES : "");
+  (c.values?.enabled ? "_values_" + VALUE_RULES : "") +
+  (c.topics?.enabled ? "_topics_" + TOPIC_RULES : "");
 /**
  * Walks digests and task proposals a window at a time, so each run reads a bounded number of rows. A digest whose
  * members changed is removed; a proposal is removed once none of its source memories remain.
@@ -850,7 +853,9 @@ async function sweep(
   // Memories stored before standing wishes were read are read once, newest first. At zero there are none left.
   const unread =
     at?.standing !== 0 &&
-    (config.standing?.enabled !== false || !!config.values?.enabled);
+    (config.standing?.enabled !== false ||
+      !!config.values?.enabled ||
+      !!config.topics?.enabled);
   const [nextStats, older] = await d.db.batch([
     stmt(
       "stats.backfill.next",
@@ -884,6 +889,7 @@ async function sweep(
         said,
       ),
       ...storeValues(d, same, m.body, said),
+      ...storeTopics(d, same, m.body, said),
     ];
   });
   const digests = sql`SELECT DISTINCT g.digest_id id FROM sp_digest_members g WHERE g.digest_id>${at?.digest ?? 0} ORDER BY g.digest_id LIMIT ${limit}`,

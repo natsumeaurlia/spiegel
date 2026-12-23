@@ -101,6 +101,7 @@ export const defaults: SpiegelConfig = {
   profiles: { enabled: true, maxMembers: 20 },
   standing: { enabled: true, tokens: 400, model: false },
   values: { enabled: false, tokens: 200 },
+  topics: { enabled: false, tokens: 600 },
   decay: { rule: 1, denial: 1, observation: 0.8, handoff: 0.7 },
   time: {
     soft: { weekDays: 3, monthDays: 15, yearDays: 183, recentDays: 14 },

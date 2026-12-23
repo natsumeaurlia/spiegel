@@ -266,7 +266,8 @@ try {
       "recall.profile_cards": "SEARCH ",
       "recall.standing": "SEARCH sp_standing USING INDEX idx_sp_standing",
       "recall.standing_rules": "SEARCH m USING INDEX idx_sp_memories_reviewed",
-      "recall.history": "SEARCH sp_ledger USING PRIMARY KEY",
+      "recall.ledger": "SEARCH sp_ledger USING PRIMARY KEY",
+      "recall.timeline_replies": "SEARCH e USING INTEGER PRIMARY KEY",
       "standing.backfill.next": "SEARCH m USING INTEGER PRIMARY KEY",
       "session.search": "SEARCH t USING INTEGER PRIMARY KEY",
       "session.flush_due": "SEARCH s USING INDEX idx_sp_sessions_flush",
@@ -368,9 +369,9 @@ try {
         return true;
       // The at most 120 entries that recall.standing picks through its index.
       if (name === "recall.standing" && detail === "SCAN w") return true;
-      // At most 40 entries for each of four words, picked through the primary key.
+      // At most 400 entries (100 for each word of a timeline, 40 of a history), picked through the primary key.
       if (
-        name === "recall.history" &&
+        name === "recall.ledger" &&
         /^SCAN (?:w|\(subquery-\d+\))$/.test(detail)
       )
         return true;

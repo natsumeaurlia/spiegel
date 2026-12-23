@@ -41,18 +41,18 @@ export function ledgerStatement(
   scopes: string[],
   time: number,
   at: number,
-  ledger: { name: "values"; kind: "value"; label: string },
+  ledger: "values" | "topics",
   words: string[],
   limit = READ,
 ): Statement {
   const arms = words.map(
     (w) =>
-      sql`SELECT * FROM (SELECT memory_id,version,at,len,said_at FROM sp_ledger WHERE scope_key IN ${ids(scopes)} AND kind=${ledger.kind} AND term=${w} AND said_at<=${at} ORDER BY said_at DESC LIMIT ${limit})`,
+      sql`SELECT * FROM (SELECT memory_id,version,at,len,said_at FROM sp_ledger WHERE scope_key IN ${ids(scopes)} AND kind=${ledger === "values" ? "value" : "topic"} AND term=${w} AND said_at<=${at} ORDER BY said_at DESC LIMIT ${limit})`,
   );
   const all = arms.reduce((a, b) => sql`${a} UNION ALL ${b}`);
   return stmt(
-    ledger.label,
-    sql`SELECT m.id,m.version,m.scope_key scope,m.proposed_by "by",m.owner_ref IS NULL shared,substr(m.body,w.at+1,w.len) text,w.said_at FROM (SELECT DISTINCT * FROM (${all}) WHERE ${ledgerOn(d, ledger.name)}) w CROSS JOIN sp_memories m ON m.id=w.memory_id AND m.version=w.version WHERE ${visible(d, p, "m", "visible", time, at)} AND m.lifecycle='current' AND ${holdsAt(at)} AND iif(m.authority='observed',NOT ${asksFirst(d, sql`m.scope_key`)},1) ORDER BY w.said_at,m.id,w.at`,
+    "recall.ledger",
+    sql`SELECT m.id,m.version,m.scope_key scope,m.proposed_by "by",m.owner_ref IS NULL shared,substr(m.body,w.at+1,w.len) text,w.said_at FROM (SELECT DISTINCT * FROM (${all}) WHERE ${ledgerOn(d, ledger)}) w CROSS JOIN sp_memories m ON m.id=w.memory_id AND m.version=w.version WHERE ${visible(d, p, "m", "visible", time, at)} AND m.lifecycle='current' AND ${holdsAt(at)} AND iif(m.authority='observed',NOT ${asksFirst(d, sql`m.scope_key`)},1) ORDER BY w.said_at,m.id,w.at`,
     "visible",
   );
 }
@@ -70,17 +70,7 @@ export function historyStatements(
 ): Statement[] {
   const terms = standingTerms(query);
   return terms.size
-    ? [
-        ledgerStatement(
-          d,
-          p,
-          scopes,
-          time,
-          at,
-          { name: "values", kind: "value", label: "recall.history" },
-          lookupWords(terms),
-        ),
-      ]
+    ? [ledgerStatement(d, p, scopes, time, at, "values", lookupWords(terms))]
     : [];
 }
 export const historyBudget = (config: SpiegelConfig["values"], cap: number) =>

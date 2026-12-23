@@ -17,6 +17,7 @@ import { queryTerms } from "../text";
 import { isProfileOrTimeline, recall } from "./pipeline";
 import { historyCost } from "./history";
 import { standingCost } from "./standing";
+import { timelineCost } from "./timeline";
 
 export interface BridgeCandidate {
   term: string;
@@ -196,6 +197,7 @@ export async function reflect(
     explain: req.explain,
     standing: false,
     history: false,
+    timeline: false,
   };
   const susp = await read<{ n: number }>(
     d.db,
@@ -230,6 +232,7 @@ export async function reflect(
       ...base,
       standing: req.standing,
       history: req.history,
+      timeline: req.timeline,
     }),
     passes: RecallResult[] = [first],
     subqueries = [req.query];
@@ -512,7 +515,10 @@ export async function reflect(
     new Set(),
   );
   let budget =
-    maxTokens - standingCost(first.standing) - historyCost(first.history);
+    maxTokens -
+    standingCost(first.standing) -
+    historyCost(first.history) -
+    timelineCost(first.timeline);
   const fits = (m: RecalledMemory, keep = false) => {
     const cost = readerTokens(m.title + m.body);
     if (cost > budget && !keep) return false;
@@ -680,6 +686,10 @@ export async function reflect(
     ...(first.standing ? { standing: first.standing } : {}),
     ...(first.standing_omitted
       ? { standing_omitted: first.standing_omitted }
+      : {}),
+    ...(first.timeline ? { timeline: first.timeline } : {}),
+    ...(first.timeline_omitted
+      ? { timeline_omitted: first.timeline_omitted }
       : {}),
     ...(first.history ? { history: first.history } : {}),
     ...(first.history_omitted
