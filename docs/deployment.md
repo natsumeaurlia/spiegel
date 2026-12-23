@@ -25,7 +25,7 @@ bun packages/cli/src/index.ts deploy --name my-spiegel --free
 
 1. creates or reuses the D1 database named after the deployment,
 2. creates the optional resources given with `--with` (`vectorize`, `r2`, `agent-memory`); `--free` always adds Vectorize,
-3. applies the D1 migrations (`0001_init.sql` to `0016_exchanges.sql`),
+3. applies the D1 migrations (`0001_init.sql` to `0019_standing.sql`),
 4. stores a fresh random `SETUP_TOKEN` secret and prints it once,
 5. deploys the Worker and checks `/api/status`.
 
@@ -47,6 +47,7 @@ v3 adds these migrations and no required binding:
 - `0014_zero_approval.sql`: adds `sp_scope_modes` (no row means `auto`; owner opt-in `approve` for shared/organization scopes), `sp_commits` (ledger of auto-applied memories and skills with `run` IDs for `undo`), `sp_covers` (replacement stack preserving locked/person-approved rows underneath), `idx_sp_memories_learned`, and the `sp_cover_replaced` trigger.
 - `0015_cell.sql`: adds the additive, idempotent `sg_*` vNext cell schema (123 statements, leaving all v3 `sp_*` tables intact).
 - `0016_exchanges.sql`: adds `sp_memory_exchange` (the exchange of a conversation a chunk belongs to) and `sp_session_exchange` (the exchange still open at the next flush). It also turns reranking on and raises the search budget to 2,000 calls and 10,000,000 tokens a day, only where AI was never turned on and none of these values was ever changed. Any other deployment keeps its settings; to follow, set Rerank to `on` and the budget on the Settings page.
+- `0019_standing.sql`: adds `sp_standing`, the places of lasting instructions and preferences in what people said, and `sp_ledger`, which stays empty until `values.enabled` or `topics.enabled` is set. The five-minute cron reads the memories stored before, 40 a run.
 
 All of them are additive and idempotent. Running `spiegel deploy` again, or `wrangler d1 migrations apply DB --remote`, applies them; otherwise the Worker checks `sp_migrations` in a single query on cold start and applies any missing migration on its first request. Existing memories get no context header, no extracted facts and no place in an exchange until they are written again, and a conversation stored before `0016` is found as before. After upgrading, verify `GET /api/settings`: environments that explicitly persisted `auto_approve_agent_writes: false` stay OFF until flipped with `PATCH /api/settings`.
 
@@ -73,7 +74,7 @@ The vNext `sg_*` cell stays dormant by default (`runtime.cellMode = "off"`, DO b
 | D1 call budget guard per cron run (`d1Budget`)                    | 400                        | 44 (invocation-wide budget counting `open`/`ensureSchema` and `pruneSessions`, reserving trailing calls for deletes/state/lease)                 |
 | Scopes per nightly consolidation                                  | `night.scopes` (4)         | `runtime.nightlyScopes` (1)                                                                                                                      |
 | Nightly consolidation runs from                                   | the daily trigger          | tail of the queue cron when `done === 0` and > 2 s remain (`nightlyInCron`); 24 hours after the last one, every other run skips the queue for it |
-| Vector of a fully extracted memory (`vector.skipExtractedParent`) | kept                       | dropped while one of its facts has a vector                                                                                                      |
+| Vector of a fully extracted memory (`vector.skipExtractedParent`) | kept                       | kept; `true` drops it while one of its facts has a vector                                                                                        |
 | Vectors of superseded and historical memories (`purgeInactive`)   | kept                       | dropped; full-text search still finds them                                                                                                       |
 | Dense leg (`lazyDense`)                                           | runs with the lexical legs | skipped when the lexical legs settle the question                                                                                                |
 | Vectorize partitions (`partitionMode`)                            | one per scope              | one public and one internal (`coarse`)                                                                                                           |

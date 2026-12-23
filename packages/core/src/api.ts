@@ -596,6 +596,9 @@ export async function brief(
             scope: r.scope,
             referenceTime: r.referenceTime,
             timeZone: r.timeZone,
+            standing: false,
+            history: false,
+            timeline: false,
           },
         )
       ).memories,
@@ -1610,6 +1613,13 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
                 ...Object.values(m.exchange?.ids ?? {}),
                 ...m.supporting.map((x) => x.id),
               ]),
+              ...(res.standing ?? []).map((x) => x.id),
+              ...(res.timeline ?? []).flatMap((x) =>
+                x.reply_id ? [x.id, x.reply_id] : [x.id],
+              ),
+              ...(res.history ?? []).flatMap((x) =>
+                x.statements.map((s) => s.id),
+              ),
             ]);
           const mapped = d.cell.mappedMemoryIds
             ? await d.cell.mappedMemoryIds(allIds)
@@ -1641,6 +1651,19 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
             if (res.context)
               res.context = res.context.filter((m) => keep(m.id));
             res.open_questions = res.open_questions.filter((m) => keep(m.id));
+            if (res.standing)
+              res.standing = res.standing.filter((x) => keep(x.id));
+            if (res.timeline)
+              res.timeline = res.timeline
+                .filter((x) => keep(x.id))
+                .map(({ reply, reply_id, ...x }) =>
+                  reply_id && keep(reply_id) ? { ...x, reply, reply_id } : x,
+                );
+            // A history with a statement missing would say something else.
+            if (res.history)
+              res.history = res.history.filter((x) =>
+                x.statements.every((s) => keep(s.id)),
+              );
             for (const m of rows) {
               m.supporting = m.supporting.filter((x) => keep(x.id));
               if (m.frame) m.frame = kept(m.frame, keep);

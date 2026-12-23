@@ -245,12 +245,73 @@ async function run() {
           .filter(Boolean)
           .join("\n");
         if (follow)
-          for (const m of data.memories as ({ id?: unknown } | null)[])
+          for (const m of [
+            ...(data.memories as ({ id?: unknown } | null)[]),
+            ...((Array.isArray(data.standing) ? data.standing : []) as ({
+              id?: unknown;
+            } | null)[]),
+          ])
             if (Number.isSafeInteger(m?.id)) shown.push(Number(m!.id));
+        // What the user asked for once and for all holds whether or not a memory matched.
+        const standing = (Array.isArray(data.standing) ? data.standing : [])
+          .map((x) =>
+            typeof x === "object" && x && "text" in x
+              ? "- " + String((x as { text: unknown }).text)
+              : "",
+          )
+          .filter(Boolean)
+          .join("\n");
+        // Values stated differently over time, where the server keeps them.
+        const history = (Array.isArray(data.history) ? data.history : [])
+          .flatMap((x) => {
+            const h = x as {
+              state?: unknown;
+              statements?: { text?: unknown; said_at?: unknown }[];
+            };
+            return Array.isArray(h?.statements)
+              ? [
+                  `- ${
+                    h.state === "conflict"
+                      ? "contradictory, and nothing said which one holds"
+                      : "changed"
+                  }: ` +
+                    h.statements
+                      .map(
+                        (s) =>
+                          `(${new Date(Number(s.said_at) || 0).toISOString().slice(0, 10)}) ${String(s.text)}`,
+                      )
+                      .join(" -> "),
+                ]
+              : [];
+          })
+          .join("\n");
+        // What was brought up and when, for a question about an order or a whole.
+        const timeline = (Array.isArray(data.timeline) ? data.timeline : [])
+          .map((x) => {
+            const s = x as {
+              text?: unknown;
+              said_at?: unknown;
+              reply?: unknown;
+            };
+            return `- (${new Date(Number(s.said_at) || 0).toISOString().slice(0, 10)}) ${String(s.text)}${s.reply ? " => " + String(s.reply) : ""}`;
+          })
+          .join("\n");
         cache.recall = {
           turnId: envelope.turnId ?? `t_${nowMs}`,
           recallId: `rc_${nowMs}`,
-          text: text || "(no matching memories)",
+          text:
+            (standing
+              ? "The user's standing wishes, newest first. Apply those that fit; what the user says now wins:\n" +
+                standing +
+                "\n\n"
+              : "") +
+            (history
+              ? "Said differently over time, oldest first:\n" + history + "\n\n"
+              : "") +
+            (timeline
+              ? "Brought up, oldest first:\n" + timeline + "\n\n"
+              : "") +
+            (text || "(no matching memories)"),
         };
       } else {
         cache.unavailable = true;

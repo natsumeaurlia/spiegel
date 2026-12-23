@@ -99,6 +99,9 @@ export const defaults: SpiegelConfig = {
   knn: { enabled: false, topK: 6, minScore: 0.78 },
   extract: { enabled: false, maxFacts: 12 },
   profiles: { enabled: true, maxMembers: 20 },
+  standing: { enabled: true, tokens: 400, model: false },
+  values: { enabled: false, tokens: 200 },
+  topics: { enabled: false, tokens: 600 },
   decay: { rule: 1, denial: 1, observation: 0.8, handoff: 0.7 },
   time: {
     soft: { weekDays: 3, monthDays: 15, yearDays: 183, recentDays: 14 },
@@ -208,7 +211,7 @@ export const freePreset = (): Partial<SpiegelConfig> => ({
     cellMode: "off",
   },
   vector: {
-    skipExtractedParent: true,
+    skipExtractedParent: false,
     purgeInactive: true,
     lazyDense: true,
     partitionMode: "coarse",

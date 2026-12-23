@@ -418,6 +418,15 @@ export interface RecallRequest {
   maxTokens?: number;
   /** Include valid current profile and timeline cards (`card:profile`, `card:timeline`) in scope. */
   includeProfile?: boolean;
+  /** `false` leaves out `standing`, the instructions and preferences that otherwise come with every recall. */
+  standing?: boolean;
+  /** `false` leaves out `history` where `values.enabled` turned it on. */
+  history?: boolean;
+  /**
+   * `timeline` comes with questions about an order or a whole where `topics.enabled` turned it on. `true` asks for it with
+   * any question, `false` leaves it out.
+   */
+  timeline?: boolean;
   /** Enable 2-stage within-source chunk drilldown before reranking (default true). */
   drilldown?: boolean;
   /** Preserve verbatim bodies without truncation when enforcing token budgets. */
@@ -489,11 +498,24 @@ export interface ReflectRequest {
   maxSubqueries?: number;
   synthesize?: boolean;
   includeProfile?: boolean;
+  /** `false` leaves out `standing`. */
+  standing?: boolean;
+  /** `false` leaves out `history`. */
+  history?: boolean;
+  /** As in `RecallRequest`. */
+  timeline?: boolean;
   audience?: string[];
   explain?: boolean;
 }
 export interface ReflectResult {
   memories: RecalledMemory[];
+  /** As in `RecallResult`. */
+  standing?: StandingItem[];
+  standing_omitted?: number;
+  history?: HistoryItem[];
+  history_omitted?: number;
+  timeline?: TimelineItem[];
+  timeline_omitted?: number;
   context?: RecalledMemory[];
   subqueries: string[];
   missing_aspects: string[];
@@ -662,8 +684,68 @@ export interface RetrievalConfig {
   deadlineMs?: number;
 }
 
+/** One lasting instruction or preference, in the words of the memory it was said in. */
+export interface StandingItem {
+  /** The memory that holds the words. */
+  id: number;
+  version: number;
+  scope: string;
+  kind: "instruction" | "preference";
+  text: string;
+  said_at: number;
+  /** Who said it, when it was somebody else in a shared scope. */
+  by?: string;
+}
+
+/** What people said a value was, one after the other, or what somebody said they did and never did. */
+export interface HistoryItem {
+  scope: string;
+  /**
+   * `changed`: the later statements say that something changed, or something not done before was done later. `conflict`:
+   * two statements do not fit together and none of them says that anything changed.
+   */
+  state: "changed" | "conflict";
+  /** Oldest first, each in the words of the memory it was said in. */
+  statements: {
+    id: number;
+    version: number;
+    text: string;
+    said_at: number;
+    by?: string;
+  }[];
+}
+
+/** One thing somebody brought up, in the opening words of that request. */
+export interface TimelineItem {
+  id: number;
+  version: number;
+  scope: string;
+  text: string;
+  said_at: number;
+  /** How many later requests were about the same, and when the last one was. */
+  again?: number;
+  until?: number;
+  by?: string;
+  /** For a question about a whole: how the assistant's reply began, and the memory that holds it. */
+  reply?: string;
+  reply_id?: number;
+}
+
 export interface RecallResult {
   memories: RecalledMemory[];
+  /**
+   * What the user asked for once and for all and what they like, whatever the question was. It says nothing about the
+   * question, so `grounded` and `abstained` do not look at it.
+   */
+  standing?: StandingItem[];
+  /** How many more hold but did not fit the field's budget. */
+  standing_omitted?: number;
+  /** Values the question is about that were stated differently over time. Only while `values.enabled` is on. */
+  history?: HistoryItem[];
+  history_omitted?: number;
+  /** What was brought up and when, oldest first. Only while `topics.enabled` is on. */
+  timeline?: TimelineItem[];
+  timeline_omitted?: number;
   /** Non-admitted candidates returned when `fill` is requested; excluded from `grounded` and `match_confidence`. */
   context?: RecalledMemory[];
   open_questions: RecalledMemory[];
@@ -1454,6 +1536,26 @@ export interface SpiegelConfig {
   knn?: { enabled: boolean; topK: number; minScore: number };
   extract?: { enabled: boolean; maxFacts: number };
   profiles?: { enabled: boolean; maxMembers: number };
+  /** What the user asked for once and for all, delivered with every recall. */
+  standing?: {
+    enabled?: boolean;
+    /** Most tokens it may take of one recall, and never more than 15% of `maxTokens`. */
+    tokens?: number;
+    /** Let the model place the sentences the rules leave open. Needs AI and consent, and spends the learning budget. */
+    model?: boolean;
+  };
+  /** Old and new values of what a question is about, with contradictions marked. Off by default. */
+  values?: {
+    enabled?: boolean;
+    /** Most tokens it may take of one recall, and never more than 10% of `maxTokens`. */
+    tokens?: number;
+  };
+  /** What was brought up and when, for questions about an order or a whole. Off by default. */
+  topics?: {
+    enabled?: boolean;
+    /** Most tokens it may take of one recall, and never more than 25% of `maxTokens`. */
+    tokens?: number;
+  };
   decay: Record<string, number>;
   time: {
     soft: {

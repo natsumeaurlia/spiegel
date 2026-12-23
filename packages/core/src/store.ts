@@ -77,6 +77,14 @@ import {
   type ExchangeUnit,
 } from "./sessions";
 import { parseTimeIntent } from "./time";
+import {
+  personText,
+  placeQuotes,
+  placeStanding,
+  type SaidStanding,
+} from "./standing";
+import { readSaid, type Said } from "./said";
+import { valueTerms } from "./values";
 import { redactSourceRef } from "./redact";
 export const now = (d: SpiegelDeps) => (d.clock ?? Date.now)();
 export const scopeClause = (scope?: string[]) =>
@@ -109,6 +117,114 @@ const enqueueExtract = (d: SpiegelDeps, where: SqlFragment) => {
  SELECT 'extract_facts','memory',m.id,m.scope_generation FROM sp_memories m WHERE ${eligible} AND m.status='approved' AND ${clean} AND EXISTS(SELECT 1 FROM sp_settings WHERE consent_at IS NOT NULL AND enabled=1 AND json_extract(config_json,'$.extract.enabled')=1) ON CONFLICT(task,target_type,target_id) DO UPDATE SET state='pending',generation=excluded.generation,attempts=0,run_after=0`,
     ),
   ];
+};
+/** Keeps the places of what a person asked for once and for all. They hold for the version they were read in. */
+export const storeStanding = (
+  where: SqlFragment,
+  body: string,
+  said: SaidStanding,
+  by: "rules" | "model" = "rules",
+) => {
+  const places = placeStanding(body, said.quotes);
+  return places.length
+    ? [
+        put(
+          "standing.store",
+          sql`INSERT OR IGNORE INTO sp_standing(memory_id,n,version,scope_key,said_at,kind,op,at,len,found_by) SELECT m.id,j.key+${by === "model" ? 100 : 0},m.version,m.scope_key,coalesce(m.mentioned_at,m.created_at),j.value->>'kind',j.value->>'op',j.value->>'at',j.value->>'len',${by} FROM sp_memories m CROSS JOIN json_each(${JSON.stringify(places)}) j WHERE ${where}`,
+        ),
+      ]
+    : [];
+};
+/** Whether a ledger that is off by default is on: by the host, or else in the stored configuration. */
+export const ledgerOn = (d: SpiegelDeps, name: "values" | "topics") => {
+  const own = d.config?.[name]?.enabled;
+  return own === undefined
+    ? sql`EXISTS(SELECT 1 FROM sp_settings WHERE id=1 AND json_extract(config_json,${"$." + name + ".enabled"})=1)`
+    : raw(own ? "1" : "0");
+};
+/** Keeps the places of sentences by the words they are looked up with. */
+const storeLedger = (
+  d: SpiegelDeps,
+  where: SqlFragment,
+  body: string,
+  name: "values" | "topics",
+  rows: { text: string; terms: string[] }[],
+) => {
+  if (!rows.length || d.config?.[name]?.enabled === false) return [];
+  const places = placeQuotes(body, rows).flatMap(({ at, len, terms }) =>
+    terms.map((term) => ({ term, at, len })),
+  );
+  return places.length
+    ? [
+        put(
+          "ledger.store",
+          sql`INSERT OR IGNORE INTO sp_ledger(scope_key,kind,term,said_at,memory_id,version,at,len) SELECT m.scope_key,${name === "values" ? "value" : "topic"},j.value->>'term',coalesce(m.mentioned_at,m.created_at),m.id,m.version,j.value->>'at',j.value->>'len' FROM sp_memories m CROSS JOIN json_each(${JSON.stringify(places)}) j WHERE ${where} AND ${ledgerOn(d, name)}`,
+        ),
+      ]
+    : [];
+};
+export const storeValues = (
+  d: SpiegelDeps,
+  where: SqlFragment,
+  body: string,
+  said: Said,
+) =>
+  storeLedger(
+    d,
+    where,
+    body,
+    "values",
+    said.values.map((text) => ({ text, terms: valueTerms(text) })),
+  );
+/** Each topic is also kept under no word, for a question about all of them. */
+export const storeTopics = (
+  d: SpiegelDeps,
+  where: SqlFragment,
+  body: string,
+  said: Said,
+) =>
+  storeLedger(
+    d,
+    where,
+    body,
+    "topics",
+    said.topics.map(({ text, terms }) => ({ text, terms: ["", ...terms] })),
+  );
+/** Everything read from a person's words in one text. */
+const storeSaid = (
+  d: SpiegelDeps,
+  where: SqlFragment,
+  body: string,
+  said: Said,
+) => [
+  ...storeStanding(where, body, said),
+  ...storeValues(d, where, body, said),
+  ...storeTopics(d, where, body, said),
+];
+/** The rules left sentences open, and the owner lets a model read them. */
+const enqueueStanding = (
+  d: SpiegelDeps,
+  where: SqlFragment,
+  said: SaidStanding,
+) =>
+  !said.open || d.config?.standing?.model === false
+    ? []
+    : [
+        put(
+          "queue.standing",
+          sql`INSERT INTO sp_queue(task,target_type,target_id,generation) SELECT 'standing','memory',m.id,m.scope_generation FROM sp_memories m WHERE ${where} AND m.status='approved' AND ${clean} AND EXISTS(SELECT 1 FROM sp_settings WHERE consent_at IS NOT NULL AND enabled=1 AND ai_enabled=1 AND ${d.config?.standing?.model ? raw("1") : raw("json_extract(config_json,'$.standing.model')=1")}) ON CONFLICT(task,target_type,target_id) DO UPDATE SET state='pending',generation=excluded.generation,attempts=0,run_after=0`,
+        ),
+      ];
+/** A rule or preference is delivered whole, so its sentences are not kept a second time. */
+export const mergeSaid = (texts: string[], kind: string): Said => {
+  const each = texts.map(readSaid),
+    whole = directs(kind);
+  return {
+    quotes: whole ? [] : each.flatMap((x) => x.quotes),
+    open: !whole && each.some((x) => x.open),
+    values: each.flatMap((x) => x.values),
+    topics: each.flatMap((x) => x.topics),
+  };
 };
 const MARK = /^\[m\d+ v\d+\] /gm;
 export const audit = (actor: string, action: string, target: unknown = "") =>
@@ -554,6 +670,8 @@ export interface RetainInternal {
   requireAutoApprove?: boolean;
   actorIndependentKey?: boolean;
   extraGuard?: SqlFragment;
+  /** What a person said in this text, found where the speakers were still known. */
+  said?: Said;
   extraStatements?: (fresh: SqlFragment) => Statement[];
   afterReceipt?: (fresh: SqlFragment, existing: SqlFragment) => Statement[];
   onAfterResults?: (results: BatchResult[]) => void;
@@ -939,6 +1057,24 @@ export function store(d: SpiegelDeps) {
         ),
       );
     }
+    // An injected or held text asks for nothing, and only a person's own words count as their wish.
+    const said =
+      injection || state === "held" || inert
+        ? null
+        : (derived?.said ??
+          (derived && !derived.exchange?.thread
+            ? null
+            : mergeSaid(
+                personText({
+                  ...f,
+                  ...derived?.exchange,
+                  origin,
+                  authority: observed ? "observed" : "stated",
+                  source_ref: source?.ref ?? null,
+                }),
+                f.kind,
+              )));
+    if (said) ss.push(...storeSaid(d, fresh, f.body, said));
     if (derived?.extraStatements) ss.push(...derived.extraStatements(fresh));
     if (observed)
       ss.push(
@@ -970,6 +1106,7 @@ export function store(d: SpiegelDeps) {
           i.labels,
         ),
         enqueue(fresh),
+        ...(said ? enqueueStanding(d, fresh, said) : []),
       );
       if (!isDerived && origin !== "ai" && i.extractFacts !== false) {
         if (i.extractFacts === true || d.config?.extract?.enabled)
@@ -1086,13 +1223,17 @@ export function store(d: SpiegelDeps) {
     const t = await safeTerms(d.privacy),
       o = view(old);
     // An edit keeps the hold of a stored source reference.
-    const refs = await read<{ source_ref: string }>(
-      db,
+    const [refsRes, placeRes] = await db.batch([
       stmt(
         "memory.refs",
         sql`SELECT source_ref FROM sp_memory_sources WHERE memory_id=${id} LIMIT 200`,
       ),
-    );
+      stmt(
+        "memory.place",
+        sql`SELECT thread,part,piece FROM sp_memory_exchange WHERE memory_id=${id} LIMIT 1`,
+      ),
+    ]);
+    const refs = refsRes.rows as { source_ref: string }[];
     const nextTitle = patch.title ?? o.title,
       nextBody = patch.body ?? o.body,
       nextMentioned =
@@ -1159,6 +1300,18 @@ export function store(d: SpiegelDeps) {
       sql`m.id=${id} AND m.version=${old.version}`,
       visible(d, p, "m", "manage"),
     );
+    const said =
+      hasInj || state === "held"
+        ? { quotes: [], open: false, values: [], topics: [] }
+        : mergeSaid(
+            personText({
+              ...old,
+              ...f,
+              authority: "stated",
+              ...(placeRes.rows[0] as object | undefined),
+            }),
+            f.kind,
+          );
     const result = await db.batch([
       put(
         "memory.edit",
@@ -1184,6 +1337,16 @@ export function store(d: SpiegelDeps) {
       ),
       revision(where, tags, p.ref),
       storeHeader(where, header),
+      put(
+        "standing.clear",
+        sql`DELETE FROM sp_standing WHERE memory_id=${id} AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where})`,
+      ),
+      put(
+        "ledger.clear",
+        sql`DELETE FROM sp_ledger WHERE memory_id=${id} AND EXISTS(SELECT 1 FROM sp_memories m WHERE ${where})`,
+      ),
+      ...storeSaid(d, where, f.body, said),
+      ...enqueueStanding(d, where, said),
       ...indexStatements(
         d,
         t,

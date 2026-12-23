@@ -18,6 +18,7 @@ import {
   cellSchema,
   exchangesSchema,
   thoughtsSchema,
+  standingSchema,
 } from "./migration.ts";
 export const vocabSQL =
   "CREATE VIRTUAL TABLE IF NOT EXISTS sp_memory_fts_vocab USING fts5vocab(sp_memory_fts, 'row')";
@@ -38,6 +39,7 @@ const MIGRATIONS = [
   ["0015_cell", cellSchema],
   ["0016_exchanges", exchangesSchema],
   ["0018_thoughts", thoughtsSchema],
+  ["0019_standing", standingSchema],
 ] as const;
 export async function ensureSchema(db: SqlDriver) {
   let names: Set<string>;

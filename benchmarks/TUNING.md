@@ -724,3 +724,73 @@ All 872 questions were recognized, three of them without kana by the records. No
 The judge now reads for a Japanese question even when the gate admitted nothing: 868 of 872 questions instead of 542, 11.5 neurons a question instead of 6.6. The reranker's share does not change.
 
 Not measured: a deployed Worker and real Vectorize neighbours for these sets, English questions over Japanese records (`languages.ja.passages`, off for that reason), Japanese questions over Chinese records, `also` under these settings, `plamo-embedding-1b` on `xor` and `k8s`, the other embedding models on `funes_ja`, and whether the local copies of `bge-m3` and `qwen3-embedding-0.6b` equal those of Workers AI.
+
+### Standing wishes
+
+A second part of round 7 measured the rules that find standing instructions and preferences (`packages/core/src/standing.ts`). No benchmark question was scored and no paid model was called.
+
+#### How the rules were measured
+
+- Three sets of synthetic conversations in English, Japanese and Chinese (108, 100 and 100), each written by an author who had not seen the rules. They hold planted wishes, changes and withdrawals, traps (quotations, tool output, injected instructions, tasks and passing opinions) and unrelated chatter. The sets are not in the repository.
+- The rules were written on half of the first set, measured blind on the other half, tuned on both, measured blind on the second set, tuned again, frozen, and measured once on the third. Nothing was changed after that. Only the blind numbers say how the rules do on new text.
+- An entry is right when it overlaps a planted wish by half or more. "Delivered" means that every wish a question needs is among those that hold.
+- BEAM served for error analysis only: conversations 2, 14 and 19 of the 100k split, chosen by hash. The other conversations stayed unread.
+
+#### Blind results
+
+| Rules     | Set         | Entries right | Wishes found   |
+| --------- | ----------- | ------------- | -------------- |
+| Version 1 | First, half | 20/26 (76.9%) | 21/87 (24.1%)  |
+| Version 2 | Second      | 76/86 (88.4%) | 80/163 (49.1%) |
+| Final     | Third       | 57/64 (89.1%) | 54/162 (33.3%) |
+
+The third set in detail:
+
+| Slice                                  | Result       |
+| -------------------------------------- | ------------ |
+| English: entries right, wishes found   | 24/26, 24/74 |
+| Japanese: entries right, wishes found  | 26/30, 23/63 |
+| Chinese: entries right, wishes found   | 7/8, 7/25    |
+| Explicit wording ("from now on …")     | 42/94 found  |
+| Plain wording ("I like short answers") | 12/44 found  |
+| Only hinted at                         | 0/24 found   |
+| Traps taken                            | 5/128        |
+| Withdrawals noticed                    | 6/20         |
+| Replaced or withdrawn wishes shown     | 11/30        |
+| Questions with every wish delivered    | 13/75        |
+
+- On the sets the rules were tuned on they find 64% and 72% of the wishes and are right 99% of the time. The gap to the blind numbers is overfitting, and more cues would widen it.
+- 149 of the 162 wishes of the third set are either found or among the sentences left for the model, so the model path could reach 92% at most. It is not measured, which is why it is off.
+- In the three BEAM conversations the rules found all 13 instructions worded "Always …" and all five "I prefer …", 18 entries in all and none seen to be false. Wishes worded as a choice ("I chose …") are missed.
+
+#### Why the default is on
+
+The entries are few, right about nine times in ten and marked as what the user said, with the memory to check. The cost is small, and ranking and abstention stay identical with the field on or off. A wish the rules miss is found by search as before. The price is a missed withdrawal: 14 of 20 were not noticed and 11 of 30 replaced or withdrawn wishes were still delivered, and such a wish now comes with every recall. The dates in the field, and the newest first, are all a reader has against that.
+
+#### Cost of the ledgers
+
+Measured on local D1 with the first set, which is far denser than real conversations:
+
+| Cost                                   | Value                                                      |
+| -------------------------------------- | ---------------------------------------------------------- |
+| Per entry stored                       | 2 rows written, about 40 bytes                             |
+| Entries per 1,000 stored tokens        | 6.8 in the first set, about 0.04 in the BEAM conversations |
+| Per recall, 30 entries in one scope    | 1,710 to 1,897 rows read, no further round trip            |
+| Per recall, 99 entries in three scopes | 2,134 to 2,747 rows read, no further round trip            |
+| Added to a reply                       | at most 400 tokens and 15% of `maxTokens`                  |
+| Reading 159,000 characters             | 36 to 54 ms                                                |
+
+### Value history and topic timeline
+
+Both came after the measurement above and are off by default, because no question was scored with them. Their rules were checked on the first two sets only by reading what they took, so there is no precision or recall to report. Rows on local D1, the first 36 conversations of the first set (4,397 tokens in short turns):
+
+| Cost                                             | Value                                                       |
+| ------------------------------------------------ | ----------------------------------------------------------- |
+| Value history, stored                            | 4 sentences, 5 rows each, two rows written for each of them |
+| Topic timeline, stored                           | 124 requests, 6.7 rows and about 200 bytes each             |
+| All rows written, with both on                   | 11,043 against 9,343 (+18%)                                 |
+| A question about a value, both on                | 260 to 278 rows read, no further call                       |
+| "Summarize everything", 124 requests, 6 replies  | 701 to 1,544 rows read, one further call                    |
+| An order question whose words matched no request | 1,595 to 1,629 rows read, no further call                   |
+
+A deployment on the free plan writes at most 100,000 rows a day. With 13 rows for each request, the timeline takes about 1,300 of them for 100 requests.

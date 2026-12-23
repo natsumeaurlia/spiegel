@@ -34,6 +34,7 @@ import {
   splitExchanges,
   type ExchangePart,
 } from "./sessions";
+import { readSaid, type Said } from "./said";
 import { settingsStatement, unpack, type SettingsRow } from "./settings";
 import { fold, redactSourceRef } from "./redact";
 import {
@@ -648,6 +649,8 @@ interface FlushUnit {
   forceProposed: boolean;
   exchange?: number;
   part?: ExchangePart;
+  /** What the ledgers keep of the user's words, read from whole turns and kept where the unit holds the words. */
+  said?: Said;
 }
 
 function sliceLongTurn(t: FlushTurn, max: number): FlushUnit[] {
@@ -824,7 +827,7 @@ type FlushRow = TurnRow & { force_proposed: number; readable: number };
 /** Unflushed rows. One that may not be read, held for privacy or expired, comes without its text. */
 const flushRows = (time: number) => {
   const readable = sql`(${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}))`;
-  return sql`t.seq,t.role,iif(${readable},t.content,'') content,iif(${readable},t.tool_calls_json,'[]') tool_calls_json,t.turn_end,t.created_at,${readable} readable,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed`;
+  return sql`t.seq,t.role,iif(${readable},t.content,'') content,iif(${readable},t.tool_calls_json,'[]') tool_calls_json,t.tool_call_id,t.tool_name,t.turn_end,t.created_at,${readable} readable,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed`;
 };
 
 const unseenAt = (seq: number): FlushTurn => ({
@@ -860,7 +863,8 @@ function sliceFlushBatch(rows: FlushRow[], maxSeq: number, after: number) {
         seq: r.seq,
         role: r.role,
         text,
-        said: r.content,
+        // Some clients save what a tool returned under the role of the user.
+        said: r.tool_call_id || r.tool_name ? "" : r.content,
         createdAt: r.created_at,
         forceProposed: !!r.force_proposed,
       });
@@ -1090,7 +1094,27 @@ async function flushSession(
               fresh.chunking,
             );
         open = exchangeAfter(r.turns, open);
-        return units.map((u) => ({ ...u, author: r.author }));
+        // Only the turns the client saved as the user's; a label inside another turn is text somebody could have written.
+        const said = r.turns.flatMap((t) =>
+          t.role === "user" && !t.unseen
+            ? [{ seq: t.seq, ...readSaid(t.said) }]
+            : [],
+        );
+        return units.map((u) => {
+          const own = said.filter(
+            (x) => x.seq >= u.startSeq && x.seq <= u.endSeq,
+          );
+          return {
+            ...u,
+            author: r.author,
+            said: {
+              quotes: own.flatMap((x) => x.quotes),
+              open: !u.chunkIdx && own.some((x) => x.open),
+              values: own.flatMap((x) => x.values),
+              topics: own.flatMap((x) => x.topics),
+            },
+          };
+        });
       });
     };
     const activeProgress =
@@ -1478,6 +1502,7 @@ async function flushSession(
           run: "flush:" + fresh.id + ":" + nextBatch,
           author: u.author?.ref ?? null,
           actorIndependentKey: true,
+          said: u.said,
           ...(u.exchange !== undefined && u.part
             ? {
                 exchange: {

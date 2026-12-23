@@ -15,6 +15,9 @@ import { languageTokens, reserveStatements, settings } from "../settings";
 import { readerTokens } from "../sessions";
 import { queryTerms } from "../text";
 import { isProfileOrTimeline, recall } from "./pipeline";
+import { historyCost } from "./history";
+import { standingCost } from "./standing";
+import { timelineCost } from "./timeline";
 
 export interface BridgeCandidate {
   term: string;
@@ -192,6 +195,9 @@ export async function reflect(
     fill: true,
     dedupe: "none",
     explain: req.explain,
+    standing: false,
+    history: false,
+    timeline: false,
   };
   const susp = await read<{ n: number }>(
     d.db,
@@ -221,7 +227,13 @@ export async function reflect(
       },
     };
   }
-  const first = await recall(d, p, base),
+  // What holds for every question is read once, with the first pass.
+  const first = await recall(d, p, {
+      ...base,
+      standing: req.standing,
+      history: req.history,
+      timeline: req.timeline,
+    }),
     passes: RecallResult[] = [first],
     subqueries = [req.query];
   let missing: string[] = [],
@@ -502,7 +514,11 @@ export async function reflect(
     passes.map((x) => x.memories),
     new Set(),
   );
-  let budget = maxTokens;
+  let budget =
+    maxTokens -
+    standingCost(first.standing) -
+    historyCost(first.history) -
+    timelineCost(first.timeline);
   const fits = (m: RecalledMemory, keep = false) => {
     const cost = readerTokens(m.title + m.body);
     if (cost > budget && !keep) return false;
@@ -667,6 +683,18 @@ export async function reflect(
       : "grounded";
   return {
     memories,
+    ...(first.standing ? { standing: first.standing } : {}),
+    ...(first.standing_omitted
+      ? { standing_omitted: first.standing_omitted }
+      : {}),
+    ...(first.timeline ? { timeline: first.timeline } : {}),
+    ...(first.timeline_omitted
+      ? { timeline_omitted: first.timeline_omitted }
+      : {}),
+    ...(first.history ? { history: first.history } : {}),
+    ...(first.history_omitted
+      ? { history_omitted: first.history_omitted }
+      : {}),
     context,
     subqueries,
     missing_aspects: missing,

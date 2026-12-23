@@ -30,6 +30,26 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 - The models stay the same for every language. `bge-reranker-v2-m3`, the judge as the only reranker, `plamo-embedding-1b`, `bge-m3` and `qwen3-embedding-0.6b` were compared and none was clearly better overall.
 - `explain.query.language` is new.
 
+### Standing instructions and preferences come with every recall
+
+- What a person asked for once and for all ("from now on, answer in metric units", `今後は結論から書いて`) is found when it is stored, in English, Japanese and Chinese, without a model. `recall` and `reflect` return what still holds in `standing`, whatever the question, with the memory it was said in. A later wish replaces an earlier one, and an entry goes with its source.
+- Only a person's own words count: never tool output, assistant turns, quotations or texts flagged for injection.
+- The field takes at most 400 tokens and 15% of `maxTokens`; `standing_omitted` counts what did not fit. Ranking and abstention do not change. `standing: false` in a request, or `standing.enabled: false` in the configuration, turns it off.
+- The harness hook and MCP recall show it. `0019_standing.sql` adds the table; memories stored before are read by the cron.
+- `standing.model` (off) lets the decision model place the sentences the rules leave open. The rules alone found 54 of 162 wishes in unseen conversations, with 57 of 64 entries right. `docs/architecture.md` has the design and Round 7 of `benchmarks/TUNING.md` the measurement.
+
+### Value history
+
+- `values.enabled` (off) keeps the sentences in which a person stated a value or what they did and never did, in English, Japanese and Chinese, without a model. A recall about one of them returns `history`: the statements oldest first, marked as `changed` or as `conflict`. It takes at most 200 tokens and 10% of `maxTokens`. Its gain is not measured yet.
+
+### Topic timeline
+
+- `topics.enabled` (off) keeps the opening sentence of each request. A question about an order, a history or a summary, or a request with `timeline: true`, returns `timeline`: what was brought up and when, oldest first, in the person's own words and spread over the whole time. It takes at most 600 tokens and 25% of `maxTokens` and needs no model. Its gain is not measured yet.
+
+### Extraction no longer takes a memory's vector on the free preset
+
+- The free preset set `vector.skipExtractedParent`, so a memory lost its own vector once one of its extracted facts had one, and whatever the facts left out could only be found by its exact words. The preset now leaves the option off, as the default does; it stays available. Memories that already lost their vector get it back when they are next synced (`POST /api/sync` with `{"what":"copies"}`, a page at a time, or an edit).
+
 ### A judge reads the leading candidates last
 
 - `SPIEGEL_JUDGE_MODEL` names a Clef decision model on Workers AI. After the reranker it reads the leading candidates, each beside the opening of its document, and orders them. How many places each document gets stays as the gate decided; which of its passages take them can change. Both wrangler configs set it to `@cf/cloudflare/clef-flash`; without the variable nothing changes. SDK callers pass `judge` in the dependencies and tune `rerank.final`.
