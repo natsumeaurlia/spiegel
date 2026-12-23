@@ -8,10 +8,12 @@ import {
   defaultPrivacy,
   redactText,
   redactSourceRef,
+  sessionMessage,
   type RetainInput,
   type Health,
   type MediaMimeType,
   type ScopeModeView,
+  type SessionMessageInput,
   type UndoResult,
 } from "@natsumeaurlia/spiegel-core";
 import { deploy } from "./deploy";
@@ -27,7 +29,7 @@ const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|reflect|brief|recent|undo|mode|dream|health|sync|principals|revoke|sessions|index-git|init|doctor|verify|lint-claims|deploy [--free] [--url URL] [--json]\nlint-claims --sources FILE --claims FILE [--max N] checks up to 30 claims against allowlisted primary sources (proposals only)\nindex-git --scope SCOPE [--repo PATH] [--diff] [--max-commits N] indexes commits without author/email, deduped by patch-id\ninit prints starter config and hook template (0600); doctor [--live] checks Node >=20, hook bundle, and local health\nverify [--replay N] [--repo PATH] [--guards FILE] replays declarative guard rules on git commit history\nrecent [--scope SCOPE] [--limit N] [--cursor TOKEN] lists what applied without a person\nundo c12 | m34 | s5 | RUN takes back one change, one memory, one skill version or a whole run\nmode [SCOPE auto|approve] shows or sets which scopes wait for a person\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor TOKEN | --after REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+  "spiegel retain|recall|reflect|brief|recent|undo|mode|dream|health|sync|principals|revoke|sessions|index-git|init|doctor|verify|lint-claims|deploy [--free] [--url URL] [--json]\nlint-claims --sources FILE --claims FILE [--max N] checks up to 30 claims against allowlisted primary sources (proposals only)\nindex-git --scope SCOPE [--repo PATH] [--diff] [--max-commits N] indexes commits without author/email, deduped by patch-id\ninit prints starter config and hook template (0600); doctor [--live] checks Node >=20, hook bundle, and local health\nverify [--replay N] [--repo PATH] [--guards FILE] replays declarative guard rules on git commit history\nrecent [--scope SCOPE] [--limit N] [--cursor TOKEN] lists what applied without a person\nundo c12 | m34 | s5 | RUN takes back one change, one memory, one skill version or a whole run\nmode [SCOPE auto|approve] shows or sets which scopes wait for a person\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor TOKEN | --after REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\n  a tool call: --role assistant --tool-calls JSON (an array of id, name and arguments); its result: --role tool --tool-call-id c1 --tool-name shell --tool-output TEXT (- reads stdin)\nsessions append ID --scope SCOPE --messages FILE (- reads stdin) sends a JSON array of messages, chat-completions names included\nrecall QUERY --sessions [--exclude-session ID] also returns matching session turns and tool output, as unchecked evidence\nLocal session-ID checks cover e-mail and phone patterns; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
 /** The raster type named by the leading bytes, which the server checks again. */
 function rasterType(b: Uint8Array): MediaMimeType | undefined {
   const head = Buffer.from(b.subarray(0, 12)).toString("latin1");
@@ -104,6 +106,13 @@ export async function main(args: string[]) {
       id: string,
       content: string,
       "turn-end": flag,
+      "tool-name": string,
+      "tool-call-id": string,
+      "tool-calls": string,
+      "tool-output": string,
+      messages: string,
+      sessions: flag,
+      "exclude-session": string,
       "search-only": flag,
       chunking: string,
       by: string,
@@ -356,6 +365,102 @@ export async function main(args: string[]) {
   const count = (
     k: "limit" | "context-turns" | "max-tokens" | "max-subqueries",
   ) => (v[k] ? Number(v[k]) : undefined);
+  /** `-` is standard input, so a long output needs no shell quoting. */
+  const given = async (x?: string) => (x === "-" ? text(process.stdin) : x);
+  const scrubDeep = (x: unknown): unknown =>
+    typeof x === "string"
+      ? scrub(x)
+      : Array.isArray(x)
+        ? x.map(scrubDeep)
+        : x && typeof x === "object"
+          ? Object.fromEntries(
+              Object.entries(x).map(([k, y]) => [k, scrubDeep(y)]),
+            )
+          : x;
+  /** Clean what was said, called and returned. IDs and names stay as written; the server refuses a private one. */
+  function cleanMessage(raw: unknown) {
+    const m = sessionMessage(raw) as SessionMessageInput;
+    if (!m || typeof m !== "object" || !m.id || !m.role)
+      throw Error("Each message needs an id and a role");
+    return {
+      id: m.id,
+      role: m.role,
+      ...(m.content !== undefined ? { content: scrub(m.content) } : {}),
+      ...(m.toolCalls !== undefined
+        ? {
+            toolCalls: m.toolCalls.map((c) => ({
+              id: c.id,
+              name: c.name,
+              arguments: scrubDeep(c.arguments),
+            })),
+          }
+        : {}),
+      toolCallId: m.toolCallId,
+      toolName: m.toolName,
+      ...(m.toolOutput !== undefined
+        ? { toolOutput: scrub(m.toolOutput) }
+        : {}),
+      createdAt: m.createdAt,
+    };
+  }
+  async function append(path: string) {
+    let messages: unknown;
+    if (v.messages !== undefined) {
+      messages = JSON.parse(
+        v.messages === "-"
+          ? await text(process.stdin)
+          : await readFile(v.messages, "utf8"),
+      );
+      if (!v.scope || !Array.isArray(messages) || !messages.length)
+        throw Error("--scope and a JSON array of messages are required");
+    } else {
+      if (
+        !v.scope ||
+        !v.role ||
+        !v.id ||
+        [v.content, v["tool-output"], v["tool-calls"]].every(
+          (x) => x === undefined,
+        )
+      )
+        throw Error(
+          "--scope, --role, --id and one of --content, --tool-output and --tool-calls are required",
+        );
+      messages = [
+        {
+          id: v.id,
+          role: v.role,
+          content: await given(v.content),
+          toolCalls: v["tool-calls"] ? JSON.parse(v["tool-calls"]) : undefined,
+          toolCallId: v["tool-call-id"],
+          toolName: v["tool-name"],
+          toolOutput: await given(v["tool-output"]),
+        },
+      ];
+    }
+    // Everything is cleaned before anything is sent, so a hold stops the whole file.
+    const clean = (messages as unknown[]).map(cleanMessage);
+    // One request takes 100 messages and 256 KB.
+    const batches: (typeof clean)[] = [];
+    let size = Infinity;
+    for (const m of clean) {
+      const bytes = Buffer.byteLength(JSON.stringify(m)) + 1;
+      if (size + bytes > 250000 || batches.at(-1)!.length === 100) {
+        batches.push([]);
+        size = 0;
+      }
+      batches.at(-1)!.push(m);
+      size += bytes;
+    }
+    let last: unknown;
+    for (const [i, messages] of batches.entries())
+      last = await call(path, {
+        scope: v.scope,
+        messages,
+        turnEnd: i === batches.length - 1 ? v["turn-end"] : undefined,
+        session: { document: !v["search-only"], chunking: v.chunking },
+      });
+    return last;
+  }
   async function sessions([sub, id, ...words]: string[]) {
     const path = () => "sessions/" + encodeURIComponent(session(id));
     const query = (q: Record<string, string | undefined>) => {
@@ -385,14 +490,7 @@ export async function main(args: string[]) {
         });
       }
       case "append":
-        if (!v.scope || !v.role || !v.id || v.content === undefined)
-          throw Error("--scope, --role, --id and --content are required");
-        return call(path() + "/append", {
-          scope: v.scope,
-          messages: [{ id: v.id, role: v.role, content: scrub(v.content) }],
-          turnEnd: v["turn-end"],
-          session: { document: !v["search-only"], chunking: v.chunking },
-        });
+        return append(path() + "/append");
       case "flush":
         return call(path() + "/flush", { scope });
     }
@@ -442,6 +540,10 @@ export async function main(args: string[]) {
           frameTokens: v["frame-tokens"]
             ? Number(v["frame-tokens"])
             : undefined,
+          sessions:
+            v["exclude-session"] !== undefined
+              ? { excludeSessionId: session(v["exclude-session"]) }
+              : v.sessions,
           explain: v.explain,
         }),
       );

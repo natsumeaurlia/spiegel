@@ -55,3 +55,93 @@ test("deploy dry-run parses wrangler.jsonc and optional binding configs", async 
     features: ["vectorize"],
   });
 });
+
+test("sessions append sends tool calls and outputs, cleaned, and splits a long file", async () => {
+  const sent: any[] = [];
+  using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(r) {
+      sent.push(await r.json());
+      return Response.json({});
+    },
+  });
+  const run = (...args: string[]) =>
+    main([...args, "--url", server.url.origin, "--token", "t", "--json"]);
+  const to = ["sessions", "append", "task-1", "--scope", "space"];
+  const calls = [
+    {
+      id: "c1",
+      name: "shell",
+      arguments: { command: "mail taro@example.com" },
+    },
+  ];
+  await run(
+    ...to,
+    "--role",
+    "assistant",
+    "--id",
+    "m1",
+    "--tool-calls",
+    JSON.stringify(calls),
+  );
+  await run(
+    ...to,
+    "--role",
+    "tool",
+    "--id",
+    "m2",
+    "--tool-call-id",
+    "c1",
+    "--tool-name",
+    "shell",
+    "--tool-output",
+    "sent to taro@example.com",
+  );
+  expect(sent.map((x) => x.messages[0])).toEqual([
+    {
+      id: "m1",
+      role: "assistant",
+      toolCalls: [
+        { id: "c1", name: "shell", arguments: { command: "mail [メール]" } },
+      ],
+    },
+    {
+      id: "m2",
+      role: "tool",
+      toolCallId: "c1",
+      toolName: "shell",
+      toolOutput: "sent to [メール]",
+    },
+  ]);
+  sent.length = 0;
+  const file = join(await mkdtemp(join(tmpdir(), "spiegel-cli-")), "m.json");
+  const chat = Array.from({ length: 120 }, (_, i) => ({
+    id: "x" + i,
+    role: "tool",
+    tool_call_id: "c" + i,
+    content: "ok",
+  }));
+  await writeFile(file, JSON.stringify(chat));
+  await run(...to, "--messages", file, "--turn-end");
+  expect(sent.map((x) => [x.messages.length, x.turnEnd])).toEqual([
+    [100, undefined],
+    [20, true],
+  ]);
+  expect(sent[0].messages[3]).toEqual({
+    id: "x3",
+    role: "tool",
+    toolCallId: "c3",
+    content: "ok",
+  });
+  await expect(run(...to, "--role", "tool", "--id", "m3")).rejects.toThrow(
+    "--tool-output",
+  );
+  sent.length = 0;
+  await run("recall", "deploy error", "--sessions");
+  await run("recall", "deploy error", "--exclude-session", "task-1");
+  expect(sent.map((x) => x.sessions)).toEqual([
+    true,
+    { excludeSessionId: "task-1" },
+  ]);
+});
