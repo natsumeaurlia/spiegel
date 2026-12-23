@@ -1386,6 +1386,8 @@ export interface SpiegelConfig {
       maxExtra: number;
       /** How many more chunks of the leading document to read before choosing among them. 0 turns that off. */
       within?: number;
+      /** How many passages the second reading ranks in its one call. Unset, as many as the first (`rerank.max`). */
+      passages?: number;
       /** Read again what `perSource` kept from the first reading of that document. */
       leftOver?: boolean;
       /** Count the tokens of the second reading by script. Otherwise every character costs 0.75, three times too much in English. */

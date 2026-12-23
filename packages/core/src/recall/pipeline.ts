@@ -1463,13 +1463,14 @@ export async function recall(
             c.rerank.max,
           )
         : balanced;
-    /** The passages of each candidate that hold the most of `words`, as many as one rerank call takes. */
+    /** The passages of each candidate that hold the most of `words`, as many as one rerank call takes, `most` at the most. */
     const passages = (
       list: typeof candidates,
       words: Map<string, number>,
       chars: (place: number) => number,
       fit: (m: Row) => boolean = () => true,
       count = (text: string) => Math.ceil(text.length * 0.75),
+      most = c.rerank.max,
     ) => {
       const pairs: { id: number; text: string }[] = [];
       let tokens = 0;
@@ -1506,7 +1507,7 @@ export async function recall(
         for (const span of windows) {
           const snippet = text.text.slice(...span),
             cost = count(snippet);
-          if (pairs.length < c.rerank.max && tokens + cost <= c.rerank.tokens) {
+          if (pairs.length < most && tokens + cost <= c.rerank.tokens) {
             tokens += cost;
             pairs.push({ id: x.id, text: snippet });
           }
@@ -1693,6 +1694,7 @@ export async function recall(
             () => c.rerank.excerptChars,
             undefined,
             dd.tokensByScript ? estimateQueryTokens : undefined,
+            dd.passages,
           );
           if (!more.pairs.length || !hasDeadlineRoom()) return null;
           explain.d1_round_trips++;

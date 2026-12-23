@@ -196,7 +196,9 @@ for (const [lang, t] of [
     expect(s.calls).toHaveLength(2);
     expect(s.calls[0]!.question).toContain(t.names[0]);
     expect(s.calls[1]!.question).toBe(t.left);
-    expect(s.calls[1]!.texts.length).toBeLessThanOrEqual(defaults.rerank.max);
+    expect(s.calls[1]!.texts.length).toBeLessThanOrEqual(
+      defaults.rerank.drilldown!.passages!,
+    );
 
     const plain = await boot(0),
       same = await shelf(plain, t),
@@ -385,4 +387,24 @@ test("the second reading counts its tokens by script and gets further into the d
   expect(exact.tokens).toBeLessThan(
     (exact.one! + exact.two) * 0.75 + 2 * EN.ask.length,
   );
+});
+
+test("a long document is read further than one ordinary call reaches", async () => {
+  // Every chunk matches the question, and sixty of them more than the one that answers it.
+  const read = async (more: object) => {
+    const s = await boot(undefined, more),
+      [name] = EN.names;
+    await shelf(s, { ...EN, answer: "Nothing is written here." });
+    for (let i = 0; i < 60; i++)
+      await s.add(`The price of a late return, note ${i}.`, name!, 100 + i);
+    await s.ask(EN.ask);
+    expect(s.calls).toHaveLength(2);
+    return s.calls.map((x) => x.texts.length);
+  };
+  const [one, wide] = await read({}),
+    [same, narrow] = await read({ within: 40, passages: undefined });
+  expect(one).toBe(same!);
+  expect(narrow).toBeLessThanOrEqual(defaults.rerank.max);
+  expect(wide).toBeGreaterThan(defaults.rerank.max);
+  expect(wide).toBeLessThanOrEqual(80);
 });
