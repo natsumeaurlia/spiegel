@@ -418,7 +418,7 @@ export interface RecallRequest {
   maxTokens?: number;
   /**
    * Also return the texts a model should read as `passages`, in at most this many tokens, 500 to 64000: the whole
-   * scope where it fits, or else the hits that fit, conversations oldest first. Use it when an answer needs more than the best few hits. `limit` and `fill` are 50
+   * scope where it fits, or else the hits that fit and pieces next to them, conversations oldest first. Use it when an answer needs more than the best few hits. `limit` and `fill` are 50
    * and `dedupe` is `"none"` unless given, so `memories` can hold more than without it.
    */
   contextTokens?: number;

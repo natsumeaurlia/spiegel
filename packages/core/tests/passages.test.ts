@@ -196,22 +196,28 @@ test("a scope that fits comes back whole in the order of the text", async () => 
   expect(r.passage_info!.whole).toBe(true);
   expect(r.memories.length).toBeLessThan(12);
 });
-test("a scope that does not fit gives the hits, and their neighbours where asked for", async () => {
-  const s = await boot();
-  await manual(s, 7);
-  const r = await s.read("parser limit", { contextTokens: 1200 });
-  expect(r.passages!.map((x) => x.rank !== null)).not.toContain(false);
-  expect(names(r)).toContain("part 7");
+test("a scope that does not fit gives the hits, and beside them a few neighbours", async () => {
+  const run = async (near: number) => {
+    const s = await boot({ passages: { near, whole: false } } as never);
+    await manual(s, 7);
+    return s.read("parser limit", { contextTokens: 3000 });
+  };
+  const hits = await run(0),
+    more = await run(2);
+  expect(hits.passages!.every((x) => x.rank !== null)).toBe(true);
+  expect(names(hits)).toContain("part 7");
+  const extra = more.passages!.filter((x) => x.rank === null);
+  expect(extra).toHaveLength(1);
+  expect(more.passages!.length).toBe(hits.passages!.length + 1);
+  expect([hits.passage_info!.whole, more.passage_info!.whole]).toEqual([
+    false,
+    false,
+  ]);
+  const tight = await boot();
+  await manual(tight, 7);
+  const r = await tight.read("parser limit", { contextTokens: 1200 });
   expect(r.passage_info!.whole).toBe(false);
-  const more = await boot({ passages: { near: 2, whole: true } } as never);
-  await manual(more, 7);
-  const m = await more.read("parser limit", { contextTokens: 1200 });
-  expect(m.passages!.length).toBeGreaterThan(r.passages!.length);
-  expect(m.passages!.some((x) => x.rank === null)).toBe(true);
-  expect(m.passage_info!.tokens).toBeLessThanOrEqual(1200);
-  const off = await boot({ passages: { near: 0, whole: false } } as never);
-  await manual(off, 7);
-  expect((await off.read("parser limit")).passage_info!.whole).toBe(false);
+  expect(r.passage_info!.tokens).toBeLessThanOrEqual(1200);
 });
 test("a clear lead of the best text ends the passages early", async () => {
   const run = async (scores: (i: number) => number, clear?: null) => {

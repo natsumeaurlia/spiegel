@@ -7,7 +7,7 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 ### Recall says when, who and which day
 
 - Every memory a recall returns now carries `when` (the day it was said, in the reader's time zone), `speakers` (for conversations) and `dates`: what "yesterday", "three weeks ago", 「先週の金曜日」 or 「先月の20日」 meant on that day. The body keeps its own words. Vague words ("recently", "a few days ago", 「数日前」) get no date. English and Japanese. `time.notes: false` turns it off.
-- `contextTokens` on a recall (500 to 64,000) also returns `passages`: the texts to read, none twice, with pieces of conversations oldest first and documents in the order of the ranking. `readPassages` writes them as one text. A scope that fits comes back whole; otherwise the hits that fit, and with `passages.near` also the pieces next to them. Over MCP the reply is then that text instead of the list. CLI: `--context-tokens`. Off unless asked for.
+- `contextTokens` on a recall (500 to 64,000) also returns `passages`: the texts to read, none twice, with pieces of conversations oldest first and documents in the order of the ranking. `readPassages` writes them as one text. A scope that fits comes back whole; otherwise the hits that fit and, in the room they leave, the pieces next to them. Where the reranker puts the best text far ahead of the others, they stop at 7,000 tokens. Over MCP the reply is then that text instead of the list. CLI: `--context-tokens`. Off unless asked for.
 
 ### Spiegel speaks up during a session
 

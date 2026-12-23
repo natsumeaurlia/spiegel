@@ -207,6 +207,8 @@ interface Beside {
   proposed_by: string | null;
   part: string | null;
 }
+/** The part of the budget that texts beside the hits may take. More of it brought little in round 8. */
+const BESIDE = 0.15;
 /** Most rows one recall reads beside its hits. */
 const ROWS = 400;
 /**
@@ -313,7 +315,8 @@ export async function passages(
       ...(m.injection_warning ? { injection_warning: true } : {}),
     }),
   );
-  let all = false;
+  let all = false,
+    withheld = false;
   // What a filter or another point in time leaves out must not come back as a neighbour.
   const f = r.filter,
     plain =
@@ -362,7 +365,7 @@ export async function passages(
           tags: JSON.parse(m.tags_json ?? "[]"),
         })
       ) {
-        all = false;
+        withheld = true;
         continue;
       }
       // Several hits can be close. The one that gives the text the best turn owns it.
@@ -392,7 +395,8 @@ export async function passages(
     left = Math.min(left, clear.tokens);
   const same = new Set<string>(),
     kept: Item[] = [];
-  let missing = false;
+  let missing = false,
+    margin = all ? Infinity : left * BESIDE;
   for (const x of [...items.values()].sort((a, b) =>
     a.turn === b.turn
       ? +(a.rank === null) - +(b.rank === null) || a.id - b.id
@@ -401,15 +405,16 @@ export async function passages(
     const text = x.text.replace(/\s+/g, " ").trim();
     if (!text || same.has(text)) continue;
     const cost = costOf(x);
-    if (cost > left) {
+    if (cost > left || (x.rank === null && cost > margin)) {
       missing = true;
       continue;
     }
+    if (x.rank === null) margin -= cost;
     left -= cost;
     same.add(text);
     kept.push(x);
   }
-  const complete = all && !missing,
+  const complete = all && !missing && !withheld,
     { list, oldest_first } = arranged(kept, all);
   res.passages = list.map(({ at: _a, talk: _t, of: _o, turn: _n, ...x }) => x);
   res.passage_info = {
