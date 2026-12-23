@@ -2175,15 +2175,14 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         ...(anyTruncated ? { truncated: true } : {}),
       };
       if (!fresh.length) return followSession(d, p, s, req, noted, result, []);
-      const prevSeq = s.last_seq;
-      const nextSeq = prevSeq + fresh.length;
       const callerActive = sql`NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref=${p.ref} AND state='suspended')`;
-      const turnGuard = sql`s.id=${s.id} AND s.last_seq=${nextSeq} AND s.flushed_seq<${nextSeq} AND ${callerActive}`;
-      // Each sequence number is taken from the row this batch just advanced, so concurrent appends never share one.
+      // Each sequence number is taken from the row this batch just advanced, so concurrent appends never share one. The
+      // guard holds only after that: the row then stands at least this many turns past what was read above.
+      const turnGuard = sql`s.id=${s.id} AND s.last_seq>=${s.last_seq + fresh.length} AND s.flushed_seq<=s.last_seq-${fresh.length} AND ${callerActive}`;
       const ss = [
         put(
           "session.advance",
-          sql`UPDATE sp_sessions SET last_seq=last_seq+${fresh.length},last_activity_at=${time},pending_turn_ends=pending_turn_ends+${+!!req.turnEnd} WHERE id=${s.id} AND last_seq=${prevSeq} AND EXISTS(SELECT 1 FROM sp_sessions s WHERE s.id=${s.id} AND ${access(d, p)}) AND ${callerActive} RETURNING *`,
+          sql`UPDATE sp_sessions SET last_seq=last_seq+${fresh.length},last_activity_at=${time},pending_turn_ends=pending_turn_ends+${+!!req.turnEnd} WHERE id=${s.id} AND EXISTS(SELECT 1 FROM sp_sessions s WHERE s.id=${s.id} AND ${access(d, p)}) AND ${callerActive} RETURNING *`,
         ),
       ];
       // One row per change of writer, so a flush by the cron still knows who wrote each turn.
