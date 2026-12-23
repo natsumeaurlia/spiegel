@@ -273,6 +273,10 @@ test("an opted-in Claude Code hook receives a thought once, and one that did not
     const first = await hook(prompt, on);
     expect(first.hookSpecificOutput.hookEventName).toBe("UserPromptSubmit");
     expect(first.hookSpecificOutput.additionalContext).not.toContain("6543");
+    // Neither a subagent nor the end of a turn takes the thought that waits for the agent.
+    const stop = { hook_event_name: "Stop", last_assistant_message: "Done." };
+    await hook({ ...read, agent_id: "sub", tool_use_id: "t8" }, on);
+    await hook(stop, on);
     const second = await hook(read, on);
     const { hookEventName, additionalContext } = second.hookSpecificOutput;
     expect(hookEventName).toBe("PostToolUse");

@@ -47,19 +47,70 @@ export function withNotes(
   };
 }
 
-/** Memory IDs in the answer of a Spiegel tool. They count as shown, so no thought repeats them. */
+/**
+ * What one hook leaves in the notes that stand in the state file now: parallel tool calls run their hooks at the same
+ * time, and each started from the notes of before. `sent` are the memories the server has been told of.
+ */
+export function mergeNotes(
+  now: SessionNotes,
+  before: SessionNotes,
+  after: SessionNotes,
+  sent: readonly number[],
+  renewed: boolean,
+): SessionNotes {
+  return {
+    acked: renewed
+      ? after.acked
+      : after.acked > before.acked
+        ? Math.max(now.acked, after.acked)
+        : now.acked,
+    known: [
+      ...new Set([
+        ...now.known.filter((x) => !sent.includes(x)),
+        ...after.known,
+      ]),
+    ].slice(-100),
+  };
+}
+
+/** Tools whose answer shows memories. Others carry IDs of sessions and of whatever a stored text speaks about. */
+const MEMORY_TOOL = /(?:^|_)spiegel_(?:recall|reflect|get_memory)$/;
+/**
+ * IDs of the memories in the answer of a Spiegel tool. They count as shown, so no thought repeats them. An answer that
+ * cannot be read gives none: a memory told twice does less harm than one never told.
+ */
 export function shownMemories(envelope: HarnessEnvelope): number[] {
   if (
     envelope.kind !== "post_read" ||
-    !/spiegel/i.test(envelope.toolName ?? "")
+    !MEMORY_TOOL.test(envelope.toolName ?? "")
   )
     return [];
-  const found = (envelope.externalText ?? "").matchAll(
-    /(?:\\*"id\\*"\s*:|\bid:)\s*(\d{1,15})\b/g,
-  );
-  return [...new Set([...found].map((m) => Number(m[1])))]
-    .filter((x) => x > 0)
-    .slice(0, 100);
+  const text = envelope.externalText ?? "",
+    // The server escapes the three characters inside the tag, so the first end is the end.
+    fenced = /<memory>([\s\S]*?)<\/memory>/.exec(text)?.[1];
+  try {
+    const answer = JSON.parse(
+      fenced
+        ?.replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&amp;/g, "&") ?? text,
+    ) as Record<string, unknown> | null;
+    const list = (x: unknown) => (Array.isArray(x) ? x : []);
+    return [
+      ...new Set(
+        [
+          answer,
+          ...["memories", "context", "open_questions", "standing"].flatMap(
+            (k) => list(answer?.[k]),
+          ),
+        ].map((x) => (x as { id?: unknown } | null)?.id),
+      ),
+    ]
+      .filter((x): x is number => Number.isSafeInteger(x) && Number(x) > 0)
+      .slice(0, 100);
+  } catch {
+    return [];
+  }
 }
 
 /** The thoughts of a response that are well formed and were not handed over yet. */
@@ -78,6 +129,9 @@ export function readThoughts(value: unknown, acked: number): Thought[] {
 }
 
 const wrapped = (t: Thought) => wrapContext("th_" + t.seq, t.text);
+/** The agent reads what is added to these events. Of others, such as the end of a turn, nobody would see a thought. */
+export const tells = (envelope: HarnessEnvelope) =>
+  envelope.kind === "prompt" || envelope.kind === "post_read";
 /** Room to leave for thoughts, so that a full recall does not keep them out. */
 export const thoughtRoom = (thoughts: readonly Thought[]) =>
   thoughts.length ? wrapped(thoughts[0]).length + 1 : 0;
@@ -93,8 +147,7 @@ export function addThoughts(
   thoughts: readonly Thought[],
   shown: readonly number[] = [],
 ): StepResult {
-  // Nobody reads what is added once the turn is over.
-  if (envelope.kind !== "prompt" && envelope.kind !== "post_read") return out;
+  if (!tells(envelope)) return out;
   const max = EVENT_BUDGETS[envelope.kind].maxChars;
   let inject = out.directive.inject ?? "",
     acked = 0,
