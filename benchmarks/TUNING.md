@@ -686,7 +686,7 @@ The third set in detail:
 
 ### Why the default is on
 
-The entries are few, right about nine times in ten and marked as what the user said, with the memory to check. A wish they miss is no worse off than before. The cost is small, and ranking and abstention stay identical with the field on or off.
+The entries are few, right about nine times in ten and marked as what the user said, with the memory to check. The cost is small, and ranking and abstention stay identical with the field on or off. A wish the rules miss is found by search as before. The price is a missed withdrawal: 14 of 20 were not noticed and 11 of 30 replaced or withdrawn wishes were still delivered, and such a wish now comes with every recall. The dates in the field, and the newest first, are all a reader has against that.
 
 ### Cost
 

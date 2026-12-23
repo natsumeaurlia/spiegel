@@ -383,6 +383,12 @@ test("extraction leaves the memory itself its vector on the free preset", async 
   const own = (await memory(db, parent)).vector_id;
   expect(own).not.toBeNull();
   expect(vectors.items.has(own!)).toBe(true);
+  // A memory that lost its vector under the former preset gets it back with a backfill of the copies.
+  await db.run("UPDATE sp_memories SET vector_id=NULL WHERE id=?", [parent]);
+  await api.admin.backfill(owner, "copies");
+  tick(600000);
+  await api.jobs.queue({ limit: 20 });
+  expect((await memory(db, parent)).vector_id).not.toBeNull();
 });
 
 test("fewer vectors: extracted parents and closed memories drop theirs, empty scopes and settled answers skip dense", async () => {

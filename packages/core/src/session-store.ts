@@ -779,7 +779,7 @@ type FlushRow = TurnRow & { force_proposed: number; readable: number };
 /** Unflushed rows. One that may not be read, held for privacy or expired, comes without its text. */
 const flushRows = (time: number) => {
   const readable = sql`(${shown} AND (t.expires_at IS NULL OR t.expires_at>${time}))`;
-  return sql`t.seq,t.role,iif(${readable},t.content,'') content,iif(${readable},t.tool_calls_json,'[]') tool_calls_json,t.turn_end,t.created_at,${readable} readable,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed`;
+  return sql`t.seq,t.role,iif(${readable},t.content,'') content,iif(${readable},t.tool_calls_json,'[]') tool_calls_json,t.tool_call_id,t.tool_name,t.turn_end,t.created_at,${readable} readable,EXISTS(SELECT 1 FROM sp_session_review rv WHERE rv.session_pk=t.session_pk AND rv.seq=t.seq) force_proposed`;
 };
 
 const unseenAt = (seq: number): FlushTurn => ({
@@ -815,7 +815,8 @@ function sliceFlushBatch(rows: FlushRow[], maxSeq: number, after: number) {
         seq: r.seq,
         role: r.role,
         text,
-        said: r.content,
+        // Some clients save what a tool returned under the role of the user.
+        said: r.tool_call_id || r.tool_name ? "" : r.content,
         createdAt: r.created_at,
         forceProposed: !!r.force_proposed,
       });
