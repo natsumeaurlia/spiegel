@@ -587,7 +587,9 @@ test("a document that lost its first chunk is still cut as before when it is sen
 });
 
 test("maxTokens counts Japanese neighbours and merged passes as a reader does", async () => {
-  const f = await boot(),
+  const f = await boot({
+      config: { retrieval: { passages: 0 } } as SpiegelDeps["config"],
+    }),
     page = (i: number) =>
       `第${i}章の手順。` + "棚卸しの記録を担当者が確認する。".repeat(20);
   for (let seq = 0; seq < 5; seq++)

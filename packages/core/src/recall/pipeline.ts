@@ -2,6 +2,7 @@ import {
   balancedPool,
   clipWeight,
   frameTurn,
+  isTalk,
   readerCost,
   readerTokens,
   requestIn,
@@ -89,6 +90,7 @@ import { buildStageCandidates, inferStance } from "./generate";
 import { scoreCandidates } from "./score";
 import { decide } from "./decide";
 import { pack } from "./pack";
+import { openDocument } from "./passages";
 import {
   standingBudget,
   standingItems,
@@ -388,7 +390,7 @@ export async function recall(
       ),
       stmt(
         "usage.retrieved",
-        sql`INSERT INTO sp_usage(target_type,target_id,day,event,count) SELECT 'memory',value,${k},'retrieved',1 FROM json_each(${JSON.stringify(kept.map((x) => x.id))}) WHERE 1 ON CONFLICT DO UPDATE SET count=count+1`,
+        sql`INSERT INTO sp_usage(target_type,target_id,day,event,count) SELECT 'memory',value,${k},'retrieved',1 FROM json_each(${JSON.stringify(kept.flatMap((x) => [x.id, ...(x.frame?.chunks ?? []).flatMap((y) => (y.evidence ? [y.id] : []))]))}) WHERE 1 ON CONFLICT DO UPDATE SET count=count+1`,
       ),
     ]);
     if (d.waitUntil) d.waitUntil(writeUsage.catch(() => {}));
@@ -1323,6 +1325,17 @@ export async function recall(
     counts.set(k, count + 1);
     return count < perSource;
   });
+  const leading = () =>
+    leadingSource(
+      candidates.filter(
+        (x) => !drilled.has(x.id) && !view(x.m).injection_warning,
+      ),
+    );
+  // Reranking changes the scores, and the document that leads before it is right more often than that of the best hit.
+  const opening =
+    req.frame && req.maxTokens !== undefined && c.retrieval?.passages
+      ? leading()
+      : undefined;
   /**
    * A question names its document and then asks for something in it. Every chunk near the name looks good, so the
    * leading document is read once more for what the question asks besides the name.
@@ -1331,11 +1344,7 @@ export async function recall(
     const sought = match("body_tokens", wide, false, starts),
       lead =
         drill && dd.within && hasIdf && sought && hasDeadlineRoom()
-          ? leadingSource(
-              candidates.filter(
-                (x) => !drilled.has(x.id) && !view(x.m).injection_warning,
-              ),
-            )
+          ? leading()
           : undefined;
     // A conversation has no heading that names it.
     if (!lead || lead.source_ref!.startsWith("session:")) return;
@@ -1557,6 +1566,9 @@ export async function recall(
   });
   /** The candidates as the gate left them, once the judge has given places to other passages. */
   let gated: ReturnType<typeof staged>[] | undefined;
+  /** What the second reading made of its chunks, and the judge of all it read. */
+  let further: Second | null = null;
+  const chanceOf = new Map<number, number>();
   /** The judge found no answer in what it read. */
   let refused = false;
   /** Who gave up a place, by which rule it was held, and who took it. */
@@ -1756,6 +1768,7 @@ export async function recall(
             (x) => Number.isFinite(x) && x >= 0 && x <= 1,
           ),
       );
+      for (const [i, x] of read.entries()) chanceOf.set(x.id, chances[i]!);
       const known = new Set(candidates);
       if (trust) {
         for (const [i, x] of read.entries())
@@ -1955,6 +1968,7 @@ export async function recall(
                 Math.max(anchor - logitBand, logitNear ?? -Infinity)
             )
               x.rule = "R6";
+        further = second;
         if (second) reorder(second);
         last = () => finish(second);
         if (s.rerank_failures) await breaker(db, time, true);
@@ -2267,10 +2281,112 @@ export async function recall(
     // What denies or limits the hit is paid for first.
     surround(item);
   }
+  const fillLimit = req.fill === true ? limit : bounded(req.fill || 1, 1, 50),
+    ctxOut: RecalledMemory[] = [];
+  const openLead = async (opening: Row) => {
+    const second = further as Second | null,
+      of = (m: Row) =>
+        m.scope_key === opening.scope_key &&
+        m.source_ref === opening.source_ref &&
+        m.source_seq !== null,
+      most = req.dedupe === "none" ? c.retrieval!.passages! : 1,
+      hits = out.memories.filter(
+        (m) =>
+          m.scope === opening.scope_key &&
+          m.source_ref === opening.source_ref &&
+          m.source_seq !== null &&
+          !m.exchange,
+      ),
+      places = Math.min(
+        most - hits.length,
+        fillLimit,
+        limit - out.memories.length - out.open_questions.length,
+      ),
+      rest = new Map(
+        [...candidates, ...(second?.chunks ?? [])]
+          .filter(
+            (x) =>
+              of(x.m) &&
+              !emitted.has(x.id) &&
+              !tooLow(x) &&
+              !view(x.m).injection_warning,
+          )
+          .map((x) => [x.id, x]),
+      ),
+      by = (x: (typeof candidates)[number]) =>
+        [
+          chanceOf.get(x.id) ?? -1,
+          second?.order.get(x.id) ?? -Infinity,
+          x.score,
+        ] as const,
+      // What the judge liked best comes first, then the second reading, then the search.
+      spare = [...rest.values()].sort((a, b) => {
+        const [p, q] = [by(a), by(b)],
+          i = p.findIndex((v, k) => v !== q[k]);
+        return i < 0 ? a.id - b.id : q[i]! - p[i]!;
+      }),
+      least = Math.min(
+        ...candidates.filter((x) => of(x.m)).map((x) => x.score),
+      ),
+      room = Math.min(cap, c.retrieval!.passageTokens ?? 4096) - spent;
+    if (
+      !hasDeadlineRoom() ||
+      (!hits.length && (!req.fill || places < 1)) ||
+      // A transcript is a conversation too, and most show it before anything is looked up.
+      isTalk(
+        items
+          .filter((x) => of(x.m))
+          .map((x) => x.m.body)
+          .join("\n"),
+      )
+    )
+      return;
+    const found = await openDocument(db, frameWhere, {
+      lead: opening,
+      hits,
+      spare:
+        req.fill && places > 0
+          ? spare.map((x) => ({
+              ...view(x.m),
+              score: candidates.includes(x) ? x.score : least,
+              evidence: "context" as const,
+              match_legs: x.legs.map((l) => l.leg),
+              conflicts: [],
+              denied_by: [],
+              supporting: [],
+            }))
+          : [],
+      elsewhere: new Set(
+        [...emitted].filter((id) => !hits.some((x) => x.id === id)),
+      ),
+      most: Math.max(hits.length, Math.min(most, hits.length + places)),
+      room,
+      beside: req.frameTokens === undefined ? undefined : frameTokens,
+    });
+    explain.d1_round_trips++;
+    if (!found) return;
+    const now = new Map(found.map((x) => [x.id, x]));
+    out.memories = out.memories.flatMap((x) =>
+      hits.includes(x) ? (now.get(x.id) ?? []) : [x],
+    );
+    const old = new Set(hits.map((x) => x.id));
+    for (const x of found) {
+      if (!old.has(x.id)) {
+        ctxOut.push(x);
+        spent += readerTokens(x.title + x.body);
+      }
+      emitted.add(x.id);
+      spent += readerTokens((x.frame?.before ?? "") + (x.frame?.after ?? ""));
+      for (const y of x.frame?.chunks ?? []) emitted.add(y.id);
+    }
+  };
+  if (opening && !opening.source_ref!.startsWith("session:"))
+    await openLead(opening);
   if (req.fill) {
-    const fillLimit = req.fill === true ? limit : bounded(req.fill, 1, 50);
-    const ctxOut: RecalledMemory[] = [];
-    const ctxSources = new Set<string>(sources.keys());
+    const ctxSources = new Set<string>([
+      ...sources.keys(),
+      ...ctxOut.map((x) => sourceKey(x.id, x.source_ref)),
+    ]);
     for (const x of tail) {
       if (ctxOut.length >= fillLimit) break;
       if (emitted.has(x.id)) continue;
@@ -2302,7 +2418,7 @@ export async function recall(
   if (req.frame === true) {
     const targets = [...out.memories, ...(out.context ?? [])]
       .slice(0, 8)
-      .filter((m) => m.source_ref != null && m.source_seq != null);
+      .filter((m) => m.source_ref != null && m.source_seq != null && !m.frame);
     if (targets.length) {
       const typeOf = (t: RecalledMemory) => {
         const matches = t.sources
