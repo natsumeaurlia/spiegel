@@ -516,6 +516,38 @@ test("every adapter gives the session its tool call and the output", () => {
   expect(kept.endsWith("row\n[...]")).toBe(true);
 });
 
+test("long arguments keep their keys, so the server still finds a secret by its name", () => {
+  const args = (toolInput: unknown) =>
+    sessionBatch({
+      kind: "post_read",
+      nowMs: 1,
+      sessionId: "s",
+      toolName: "send",
+      toolInput,
+    })!.messages[0].toolCalls![0].arguments!;
+  const secrets = { passphrase: "tiger lily moon", private_key: "two words" };
+  const body = "a line of text\n".repeat(5000);
+  for (const input of [
+    { ...secrets, body },
+    { list: Array.from({ length: 40 }, () => ({ ...secrets, body })) },
+    JSON.stringify({ ...secrets, body }),
+  ]) {
+    const text = args(input);
+    expect(Buffer.byteLength(JSON.stringify(text))).toBeLessThanOrEqual(40_000);
+    const sent = JSON.parse(text);
+    expect((sent.list?.[0] ?? sent).passphrase).toBe("tiger lily moon");
+    expect((sent.list?.[0] ?? sent).body).toEndWith("[...]");
+  }
+  // A cut would leave text in which no key can be told from its value.
+  expect(
+    JSON.parse(args({ nested: JSON.stringify({ ...secrets, body }) })),
+  ).toEqual({ nested: "[...]" });
+  expect(args('{"passphrase":"' + body)).toBe("[...]");
+  // Arguments that are JSON text already are not wrapped once more.
+  expect(args(JSON.stringify(secrets))).toBe(JSON.stringify(secrets));
+  expect(args(secrets)).toBe(JSON.stringify(secrets));
+});
+
 test("the hook stores turns only when a scope is named", async () => {
   const sent: { path: string; body: any }[] = [];
   using server = Bun.serve({

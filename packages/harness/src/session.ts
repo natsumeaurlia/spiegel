@@ -70,6 +70,38 @@ function clipLines(text: string, max: number): string {
   return [...head, "[...]"].join("\n");
 }
 
+/**
+ * Arguments that are too long keep their shape and lose the ends of long values: the server finds a secret by the name of
+ * its key, which only JSON tells it.
+ */
+function clipArguments(v: unknown): string {
+  for (let max = 8000; max >= 250; max /= 2) {
+    const text = JSON.stringify(v, (_, x: unknown) =>
+      typeof x !== "string" || bytes(x) <= max
+        ? x
+        : // JSON inside a string is read by its keys too, and half of it is no JSON.
+          /^\s*[[{]/.test(x)
+          ? "[...]"
+          : clipLines(x, max),
+    );
+    if (bytes(text) <= MAX_ARGUMENTS) return text;
+  }
+  return "[...]";
+}
+/** The arguments of a call as the server reads them. Some clients hand them over as JSON text already. */
+function argumentsOf(v: unknown): string {
+  if (v === undefined) return "";
+  const text = typeof v === "string" ? v : JSON.stringify(v);
+  if (bytes(text) <= MAX_ARGUMENTS) return text;
+  if (typeof v !== "string") return clipArguments(v);
+  if (!/^\s*[[{]/.test(v)) return clipLines(v, MAX_ARGUMENTS);
+  try {
+    return clipArguments(JSON.parse(v));
+  } catch {
+    return "[...]";
+  }
+}
+
 /** Spiegel's own answers are not sent back: recall would then find its earlier answers instead of what happened. */
 const OWN_TOOL = /(?:^|_)spiegel_\w+$/;
 
@@ -104,7 +136,7 @@ export function sessionBatch(
   if (e.kind === "post_read") {
     if (!e.toolName) return null;
     const name = e.toolName.slice(0, 128),
-      input = e.toolInput === undefined ? "" : JSON.stringify(e.toolInput),
+      input = argumentsOf(e.toolInput),
       output = OWN_TOOL.test(name) ? "" : (e.externalText ?? ""),
       call = id("call", e.toolCallId, e.toolCallId ? "" : name + input);
     return {
@@ -116,14 +148,7 @@ export function sessionBatch(
             {
               id: call,
               name,
-              ...(input
-                ? {
-                    arguments:
-                      bytes(input) <= MAX_ARGUMENTS
-                        ? input
-                        : clipLines(textOf(e.toolInput), MAX_ARGUMENTS),
-                  }
-                : {}),
+              ...(input ? { arguments: input } : {}),
             },
           ],
           createdAt,
