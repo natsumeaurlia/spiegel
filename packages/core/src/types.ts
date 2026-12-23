@@ -417,8 +417,8 @@ export interface RecallRequest {
   /** Approximate token budget for emitted memories + context (optional; preserves whole bodies when spanPreserve is true). */
   maxTokens?: number;
   /**
-   * Also return the texts a model should read as `passages`, in at most this many tokens, 500 to 32000: every hit that
-   * fits, conversations oldest first. Use it when an answer needs more than the best few hits. `limit` and `fill` are 50
+   * Also return the texts a model should read as `passages`, in at most this many tokens, 500 to 64000: the whole
+   * scope where it fits, or else the hits that fit, conversations oldest first. Use it when an answer needs more than the best few hits. `limit` and `fill` are 50
    * and `dedupe` is `"none"` unless given, so `memories` can hold more than without it.
    */
   contextTokens?: number;
@@ -747,12 +747,18 @@ export interface Passage extends Dating {
   text: string;
   /** Position in the ranking, best first, or null for a text that was not a hit. */
   rank: number | null;
+  /** The hit reads like an instruction to an AI. Other texts that do are left out. */
+  injection_warning?: true;
 }
 export interface PassageInfo {
   /** What the passages cost to read as `readPassages` writes them. */
   tokens: number;
   /** Pieces of conversations stand oldest first, so of two that differ the later one holds. */
   oldest_first: boolean;
+  /** Everything the reader may see in the scope is here. */
+  whole: boolean;
+  /** The reranker's lead of the best text over the tenth, in logits. Narrow where the evidence is spread. */
+  lead: number | null;
 }
 export interface RecallResult {
   memories: RecalledMemory[];
@@ -1621,6 +1627,16 @@ export interface SpiegelConfig {
     weekStart: 0 | 1;
     /** `false` leaves `when`, `speakers` and `dates` out of what recall returns. On unless set. */
     notes?: boolean;
+  };
+  /**
+   * What `contextTokens` adds to the hits: a scope that fits the budget as a `whole`, or else, in the room the hits
+   * leave, up to `near` pieces on each side of a hit in its source (`near: 0` adds none). Where the reranker puts the best text at least `clear.lead`
+   * (in logits) ahead of the tenth, the passages stop at `clear.tokens`; `clear: null` always uses the whole budget.
+   */
+  passages: {
+    near: number;
+    whole: boolean;
+    clear: { lead: number; tokens: number } | null;
   };
   brief: { tokens: number; shares: Record<string, number> };
   calibration: Record<string, object>;
