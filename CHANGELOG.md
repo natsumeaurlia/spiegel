@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Recall can show what a tool returned
+
+- `sessions` on a recall (REST, SDK, MCP, CLI `--sessions`) also returns matching session turns, tool output included, as `session_evidence`, with session, sequence number, role and time. It is off by default, calls no model, stays inside `maxTokens` and changes nothing else in the answer.
+- The harness hook stores the conversation with its tool calls and outputs when `--session-scope` names a scope. Before, no hook sent any turn. It also takes tool results that are objects, which Claude Code sends, and `PostToolUseFailure`.
+- `spiegel sessions append` sends tool calls and tool outputs, and whole files with `--messages`. Before, it could send only text.
+- `append` reads `tool_calls` and `tool_call_id` as chat-completions clients write them. Before, it dropped them without an error. `spiegel_append_session` takes texts of up to 200,000 characters, as REST does, instead of refusing more than 20,000.
+- Session search reads matches best first and stops at the limit. With 3,000 matching turns that is 35 D1 rows instead of 12,000 in Miniflare. It also finds words after the first 16,000 characters of a tool output, in turns stored from now on.
+
 ### A judge reads the leading candidates last
 
 - `SPIEGEL_JUDGE_MODEL` names a Clef decision model on Workers AI. After the reranker it reads the leading candidates, each beside the opening of its document, and orders them. How many places each document gets stays as the gate decided; which of its passages take them can change. Both wrangler configs set it to `@cf/cloudflare/clef-flash`; without the variable nothing changes. SDK callers pass `judge` in the dependencies and tune `rerank.final`.
