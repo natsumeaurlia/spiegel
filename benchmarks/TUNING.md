@@ -794,3 +794,39 @@ Both came after the measurement above and are off by default, because no questio
 | An order question whose words matched no request | 1,595 to 1,629 rows read, no further call                   |
 
 A deployment on the free plan writes at most 100,000 rows a day. With 13 rows for each request, the timeline takes about 1,300 of them for 100 requests.
+
+### Long documents
+
+**Not measured yet.** This round changes how the leading document is read. The changes are in the engine and each has a switch, but no score with them is recorded here, and none of the numbers above hold for them. They follow from where the answers of round 6 were lost.
+
+#### Where the answer was lost
+
+The engine of round 6 with the judge ran again on its 280 development questions of LegalBench-RAG (recall@5 0.584). Each marked character that was not returned counts at the last stage its chunk reached.
+
+| Last stage reached                                        | Lost recall |
+| --------------------------------------------------------- | ----------: |
+| The right document is not among the candidates            |       0.036 |
+| Another document leads                                    |       0.053 |
+| In the leading document, but no candidate                 |       0.132 |
+| A candidate that neither reading of the reranker included |       0.052 |
+| Read by the reranker, not shown to the judge              |       0.120 |
+| Read by the judge and ranked too low                      |       0.023 |
+
+The judge orders what it reads well. Most is lost inside the right document before the judge sees it.
+
+#### Changes to measure
+
+| Change                                                                      | Switch, and the value of round 6                               | Now    |
+| --------------------------------------------------------------------------- | -------------------------------------------------------------- | ------ |
+| Chunks the limit for one source kept from the first reading join the second | `rerank.drilldown.leftOver: false`                             | on     |
+| The second reading counts its tokens by script                              | `rerank.drilldown.tokensByScript: false`                       | on     |
+| `extra` counts only passages beside the leading candidates                  | `rerank.final.beside: false`                                   | on     |
+| 80 chunks looked up and 80 passages ranked in the second reading            | `rerank.drilldown.within: 40`, `rerank.drilldown.passages: 40` | 80, 80 |
+| The words that do not name the document help order the second reading       | `rerank.drilldown.words: false`                                | on     |
+| 16 further passages for the judge, six requests at most                     | `rerank.final.extra: 8`                                        | 16     |
+| Untitled chunks are embedded under the opening of their document            | `vector.openingWords: 0`                                       | off    |
+| Coverage in place of BM25 for the word order                                | `rerank.drilldown.wordScore: "bm25"`                           | off    |
+
+The constants of the coverage score come from its authors, who chose them on questions of LegalBench-RAG mini, among them questions this repository keeps out of development. A gain on that benchmark would not be independent evidence for it.
+
+To measure: each switch alone and all together on the development questions, with every answer of the judge a real one; the conversation sets and PrecisionMemBench; the neurons of a recall; and the time of a rerank call with 80 passages (limit 800 ms) and of six judge requests at once. The harness of round 6 embedded the body of a chunk alone, while the engine also puts its context header in front, so `vector.openingWords` needs a harness that embeds what the queue does.

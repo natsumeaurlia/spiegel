@@ -97,6 +97,8 @@ const CLEF_COST: Record<string, number> = {
  * apart as well as one by one, and a recall stays within the six connections a Worker may open at a time.
  */
 const CLEF_GROUP = 4;
+/** A Worker opens at most six connections at a time. More passages than fill six requests make the requests larger. */
+const CLEF_REQUESTS = 6;
 /** How long a request may take, in ms. */
 const CLEF_WAIT = 1500;
 /**
@@ -174,9 +176,10 @@ function clef(ai: NonNullable<Env["AI"]>, model: string): Judge {
           chances[i] = p;
         }
       };
-      const groups = [];
-      for (let i = 0; i < order.length; i += CLEF_GROUP)
-        groups.push(order.slice(i, i + CLEF_GROUP));
+      const groups = [],
+        size = Math.max(CLEF_GROUP, Math.ceil(order.length / CLEF_REQUESTS));
+      for (let i = 0; i < order.length; i += size)
+        groups.push(order.slice(i, i + size));
       try {
         // An order made from some of the answers would say more about which requests failed.
         await Promise.all(groups.map(ask));

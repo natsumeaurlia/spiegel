@@ -10,6 +10,7 @@ import {
   type SpiegelDeps,
 } from "../src";
 import { sqlite } from "../src/drivers/sqlite";
+import { coverScores, joinOrders, wordScores } from "../src/recall/ranking";
 import { queryTerms, withoutNames } from "../src/text";
 
 const owner: Principal = {
@@ -19,9 +20,9 @@ const owner: Principal = {
 };
 
 /** A store whose reranker likes the passages that hold the most of the question's words. */
-async function boot(within?: number) {
+async function boot(within?: number, drilldown = {}, rerank = {}) {
   const calls: { question: string; texts: string[] }[] = [],
-    broken = { again: false, slow: 0 };
+    broken = { again: false, slow: 0, blind: false };
   const raw = sqlite(new Database(":memory:"));
   await ensureSchema(raw);
   const db: typeof raw = {
@@ -43,9 +44,12 @@ async function boot(within?: number) {
       },
       rerank: {
         ...defaults.rerank,
-        ...(within === undefined
-          ? {}
-          : { drilldown: { ...defaults.rerank.drilldown!, within } }),
+        ...rerank,
+        drilldown: {
+          ...defaults.rerank.drilldown!,
+          ...(within === undefined ? {} : { within }),
+          ...drilldown,
+        },
       },
     },
     reranker: {
@@ -54,6 +58,7 @@ async function boot(within?: number) {
       rank: async (question, texts) => {
         calls.push({ question, texts });
         if (broken.again && calls.length > 1) throw new Error("down");
+        if (broken.blind && calls.length > 1) return texts.map(() => 1);
         const words = queryTerms(question).body;
         return texts.map((x) => {
           const held = new Set(queryTerms(x).body);
@@ -97,6 +102,12 @@ async function boot(within?: number) {
   return { api, db, add, ask, calls, broken };
 }
 type Store = Awaited<ReturnType<typeof boot>>;
+const spent = async (x: Store) =>
+  (
+    await x.db.all<{ calls: number; tokens: number }>(
+      "SELECT search_calls calls,search_tokens tokens FROM sp_budget",
+    )
+  )[0]!;
 
 const EN = {
   names: ["Northwind", "Bluebird", "Cedar", "Harbor", "Juniper", "Maple"],
@@ -187,7 +198,9 @@ for (const [lang, t] of [
     expect(s.calls).toHaveLength(2);
     expect(s.calls[0]!.question).toContain(t.names[0]);
     expect(s.calls[1]!.question).toBe(t.left);
-    expect(s.calls[1]!.texts.length).toBeLessThanOrEqual(defaults.rerank.max);
+    expect(s.calls[1]!.texts.length).toBeLessThanOrEqual(
+      defaults.rerank.drilldown!.passages!,
+    );
 
     const plain = await boot(0),
       same = await shelf(plain, t),
@@ -304,12 +317,6 @@ test("the second reading never costs the first one", async () => {
     plain = await boot(0);
   await shelf(s, EN);
   await shelf(plain, EN);
-  const spent = async (x: Store) =>
-    (
-      await x.db.all<{ calls: number; tokens: number }>(
-        "SELECT search_calls calls,search_tokens tokens FROM sp_budget",
-      )
-    )[0]!;
   const off = await plain.ask(EN.ask),
     one = await spent(plain),
     bodies = off.memories.map((x) => x.body);
@@ -339,3 +346,144 @@ test("the second reading never costs the first one", async () => {
   expect(after.calls - before.calls).toBe(one.calls + 1);
   expect(after.tokens - before.tokens).toBeGreaterThan(one.tokens);
 });
+
+test("a passage the limit for one source kept out is read the second time", async () => {
+  // The answer is found, but far behind the pages that repeat the name, because it stands in a long text.
+  const answer = EN.answer + " The rest is wording about shelves.".repeat(30);
+  const read = async (leftOver: boolean) => {
+    const s = await boot(undefined, { leftOver, perSource: 4 }),
+      [name] = EN.names;
+    await shelf(s, { ...EN, answer: "Nothing is written here." });
+    const id = await s.add(answer, name!, 80),
+      res = await s.ask(EN.ask, { explain: true }),
+      seen = res.explain!.results.map((x) => x.id);
+    expect(s.calls).toHaveLength(2);
+    expect(s.calls[0]!.texts.join()).not.toContain(EN.answer);
+    // Found by a leg, so the lookup in the document does not bring it a second time.
+    expect(seen.filter((x) => x === id)).toHaveLength(1);
+    return {
+      first: res.memories[0]!.id === id,
+      read: s.calls[1]!.texts.filter((x) => x.includes(EN.answer)).length,
+    };
+  };
+  expect(await read(true)).toEqual({ first: true, read: 1 });
+  expect(await read(false)).toEqual({ first: false, read: 0 });
+});
+
+test("the second reading counts its tokens by script and gets further into the document", async () => {
+  const read = async (tokensByScript: boolean) => {
+    const s = await boot(undefined, { tokensByScript }, { tokens: 1500 });
+    await shelf(s, EN);
+    await s.ask(EN.ask);
+    expect(s.calls).toHaveLength(2);
+    const [one, two] = s.calls.map((x) => x.texts.join("").length);
+    return { one, two: two!, tokens: (await spent(s)).tokens };
+  };
+  const flat = await read(false),
+    exact = await read(true);
+  // The first reading is as it was, and both stay within the limit by their own count.
+  expect(exact.one).toBe(flat.one);
+  expect(flat.two * 0.75).toBeLessThanOrEqual(1500);
+  expect(exact.two).toBeGreaterThan(flat.two);
+  expect(exact.two * 0.35).toBeLessThanOrEqual(1500);
+  expect(exact.tokens).toBeLessThan(
+    (exact.one! + exact.two) * 0.75 + 2 * EN.ask.length,
+  );
+});
+
+test("a long document is read further than one ordinary call reaches", async () => {
+  // Every chunk matches the question, and sixty of them more than the one that answers it.
+  const read = async (more: object) => {
+    const s = await boot(undefined, more),
+      [name] = EN.names;
+    await shelf(s, { ...EN, answer: "Nothing is written here." });
+    for (let i = 0; i < 60; i++)
+      await s.add(`The price of a late return, note ${i}.`, name!, 100 + i);
+    await s.ask(EN.ask);
+    expect(s.calls).toHaveLength(2);
+    return s.calls.map((x) => x.texts.length);
+  };
+  const [one, wide] = await read({}),
+    [same, narrow] = await read({ within: 40, passages: undefined });
+  expect(one).toBe(same!);
+  expect(narrow).toBeLessThanOrEqual(defaults.rerank.max);
+  expect(wide).toBeGreaterThan(defaults.rerank.max);
+  expect(wide).toBeLessThanOrEqual(80);
+});
+
+test("words are worth their weight, less in a long text, and two orders join by rank", () => {
+  const words = new Map([
+      ["late", 3],
+      ["day", 1],
+    ]),
+    by = wordScores(
+      [
+        { id: 1, tokens: "day of the shelf" },
+        { id: 2, tokens: "late " + "shelf ".repeat(40) },
+        { id: 3, tokens: "late of the shelf" },
+        { id: 4, tokens: "nothing here at all" },
+      ],
+      words,
+    );
+  expect([...by].sort((a, b) => b[1] - a[1]).map(([id]) => id)).toEqual([
+    3, 2, 1, 4,
+  ]);
+  expect(by.get(4)).toBe(0);
+  expect(wordScores([], words).size).toBe(0);
+  const joined = joinOrders(
+    new Map([
+      [1, 0.9],
+      [2, 0.8],
+      [3, 0.1],
+    ]),
+    new Map([
+      [2, 5],
+      [3, 4],
+      [9, 9],
+    ]),
+  );
+  expect([...joined].sort((a, b) => b[1] - a[1]).map(([id]) => id)).toEqual([
+    2, 1, 3,
+  ]);
+});
+
+test("by coverage, a word is as rare as it is in the document, and holding more words beats repeating one", () => {
+  const texts = [
+      { id: 1, tokens: "fee fee fee fee fee fee" },
+      { id: 2, tokens: "fee late" },
+      { id: 3, tokens: "return" },
+      { id: 4, tokens: "late shelf" },
+      { id: 5, tokens: "late shelf" },
+      { id: 6, tokens: "" },
+    ],
+    // In the store "late" is the rare word. In this document "return" is.
+    words = new Map([
+      ["fee", 1],
+      ["late", 9],
+      ["return", 1],
+    ]),
+    order = (by: Map<number, number>) =>
+      [...by].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([id]) => id);
+  expect(order(coverScores(texts, words))).toEqual([2, 1, 3, 4, 5, 6]);
+  expect(order(wordScores(texts, words)).indexOf(3)).toBe(4);
+  expect(coverScores([], words).size).toBe(0);
+});
+
+for (const [lang, t] of [
+  ["English", EN],
+  ["Japanese", JA],
+] as const)
+  test(`the words beside the name find the answer when the reranker cannot (${lang})`, async () => {
+    const first = async (words: boolean, more = {}) => {
+      const s = await boot(undefined, { words, ...more });
+      s.broken.blind = true;
+      const answer = await shelf(s, t),
+        res = await s.ask(t.ask);
+      expect(s.calls).toHaveLength(2);
+      return res.memories[0]!.id === answer;
+    };
+    expect(await first(true)).toBe(true);
+    expect(await first(true, { wordScore: "coverage" })).toBe(true);
+    // Without the words a tie decides, and that is no answer to rely on.
+    if (t === EN) expect(await first(false)).toBe(false);
+  });

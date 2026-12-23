@@ -1517,6 +1517,16 @@ export interface SpiegelConfig {
       maxExtra: number;
       /** How many more chunks of the leading document to read before choosing among them. 0 turns that off. */
       within?: number;
+      /** How many passages the second reading ranks in its one call. Unset, as many as the first (`rerank.max`). */
+      passages?: number;
+      /** Read again what `perSource` kept from the first reading of that document. */
+      leftOver?: boolean;
+      /** Count the tokens of the second reading by script. Otherwise every character costs 0.75, three times too much in English. */
+      tokensByScript?: boolean;
+      /** Order the second reading by the words of the question that do not name the document as well as by the reranker. */
+      words?: boolean;
+      /** How `words` scores a chunk: BM25 with the weights of the store, or by coverage with weights counted in the document. */
+      wordScore?: "bm25" | "coverage";
     };
     /** The last reading, by `judge` when one is configured. */
     final?: {
@@ -1524,6 +1534,8 @@ export interface SpiegelConfig {
       top: number;
       /** Passages of the leading document it reads besides, best of the second reading first. */
       extra: number;
+      /** Count only passages towards `extra` that are not among the leading candidates already. */
+      beside?: boolean;
       /** Share of the order taken from its probability; the rest is the score of the passage's document. */
       weight: number;
       /** Characters of the document's opening shown beside a passage. */
@@ -1649,6 +1661,11 @@ export interface VectorConfig {
   lazyDense: boolean;
   /** `coarse` keeps one public and one internal Vectorize namespace; D1 still applies every visibility rule. */
   partitionMode: "scope" | "coarse";
+  /**
+   * Words of its document's opening that stand in for the title when a chunk without one is embedded. 0 leaves it without.
+   * Stored vectors keep the text they were made of until the memory is embedded again.
+   */
+  openingWords?: number;
 }
 
 export interface RecallExplain {

@@ -732,6 +732,7 @@ optimize available
 | usage.report                  |      2 |    38 |    12 | visible |
 | usage.retrieved               |      1 |     3 |     2 | system  |
 | usage.search                  |      1 |     3 |     4 | system  |
+| vector.opening                |      1 |    26 |     7 | system  |
 | vector.parent                 |      1 |    21 |     1 | system  |
 | vector.purge                  |      1 |    21 |     1 | system  |
 | vector.skip                   |      1 |    21 |     2 | system  |

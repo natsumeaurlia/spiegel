@@ -68,6 +68,9 @@ import {
   safeSpan,
   interleaveTop,
   leadingSource,
+  wordScores,
+  coverScores,
+  joinOrders,
   type Legs,
   type Hit,
   type Detail,
@@ -1378,7 +1381,12 @@ export async function recall(
           !terms.body.some((x) => x !== u && u.startsWith(x)),
       ).length >= 2;
     if (!names.size || !asksMore) return;
-    const chunks = candidates.filter(
+    // What the limit for one source kept from the first reading is read here, but keeps no place it was not given.
+    const first = new Set(candidates),
+      left = dd.leftOver
+        ? items.filter((x) => !first.has(x)).map((x) => ({ ...x, rule: null }))
+        : [];
+    const chunks = [...candidates, ...left].filter(
       (x) =>
         x.m.scope_key === lead.scope_key &&
         x.m.source_ref === lead.source_ref &&
@@ -1403,7 +1411,16 @@ export async function recall(
         }).map((x) => ({ ...x, rule: null })),
       );
     }
-    return { chunks, question, words };
+    // The name of the document is all over it, so only the other words tell its chunks apart.
+    const held = dd.words
+      ? (dd.wordScore === "coverage" ? coverScores : wordScores)(
+          chunks.map((x) => ({ id: x.id, tokens: x.m.body_tokens ?? "" })),
+          words,
+        )
+      : null;
+    if (held)
+      chunks.sort((a, b) => held.get(b.id)! - held.get(a.id)! || a.id - b.id);
+    return { chunks, question, words, held };
   };
   const byScore = (a: { score: number }, b: { score: number }) =>
       b.score - a.score,
@@ -1483,18 +1500,24 @@ export async function recall(
     }
     return { openings, exchanges };
   };
+  /** The second reading: its chunks, what the reranker made of them, and the scores that order them. */
+  type Second = {
+    chunks: typeof candidates;
+    logits: Map<number, number>;
+    order: Map<number, number>;
+  };
   /**
    * The document gets the places it won, two at least. The best of the second reading comes first. What the first reading
    * liked best stays right behind it, since the question may be about the document as a whole.
    */
-  const reorder = (chunks: typeof candidates, logits: Map<number, number>) => {
+  const reorder = ({ chunks, logits, order: by }: Second) => {
     const known = new Set(candidates),
       won = chunks
         .filter((x) => known.has(x) && x.rule)
         .sort((a, b) => b.score - a.score),
       order = chunks
         .filter((x) => logits.has(x.id))
-        .sort((a, b) => logits.get(b.id)! - logits.get(a.id)!);
+        .sort((a, b) => by.get(b.id)! - by.get(a.id)!);
     if (!won.length || !order.length) return;
     const places = won.map((x) => x.score),
       last = places.at(-1)!,
@@ -1509,14 +1532,19 @@ export async function recall(
       }
     for (const [i, x] of taking.entries()) {
       if (!known.has(x)) {
-        drilled.add(x.id);
         x.rerank_logit = logits.get(x.id)!;
-        items.push(x);
-        candidates.push(x);
+        join(x);
       }
       x.score = places[i] ?? last;
       x.rule ??= "R6";
     }
+  };
+  /** A passage of the second reading joins the candidates, in place of its own copy that the first one left out. */
+  const join = (x: (typeof candidates)[number]) => {
+    const at = items.findIndex((y) => y.id === x.id);
+    drilled.add(x.id);
+    items.splice(at < 0 ? items.length : at, 1, x);
+    candidates.push(x);
   };
   const staged = (x: (typeof candidates)[number]) => ({
     id: x.id,
@@ -1581,12 +1609,14 @@ export async function recall(
             c.rerank.max,
           )
         : balanced;
-    /** The passages of each candidate that hold the most of `words`, as many as one rerank call takes. */
+    /** The passages of each candidate that hold the most of `words`, as many as one rerank call takes, `most` at the most. */
     const passages = (
       list: typeof candidates,
       words: Map<string, number>,
       chars: (place: number) => number,
       fit: (m: Row) => boolean = () => true,
+      count = (text: string) => Math.ceil(text.length * 0.75),
+      most = c.rerank.max,
     ) => {
       const pairs: { id: number; text: string }[] = [];
       let tokens = 0;
@@ -1622,8 +1652,8 @@ export async function recall(
         if (!x.excerpt_windows.length) x.excerpt_windows = windows;
         for (const span of windows) {
           const snippet = text.text.slice(...span),
-            cost = Math.ceil(snippet.length * 0.75);
-          if (pairs.length < c.rerank.max && tokens + cost <= c.rerank.tokens) {
+            cost = count(snippet);
+          if (pairs.length < most && tokens + cost <= c.rerank.tokens) {
             tokens += cost;
             pairs.push({ id: x.id, text: snippet });
           }
@@ -1640,9 +1670,7 @@ export async function recall(
       return null;
     };
     /** The judge reads the leading candidates and what else their document offers, and settles the order among them. */
-    const finish = async (
-      second: { chunks: typeof candidates; logits: Map<number, number> } | null,
-    ) => {
+    const finish = async (second: Second | null) => {
       const f = { ...defaults.rerank.final!, ...c.rerank.final },
         safe = (m: Row) => !view(m).injection_warning,
         clear = candidates.filter((x) => !isProfileCardRow(x.m) && safe(x.m)),
@@ -1662,13 +1690,24 @@ export async function recall(
         return;
       }
       const more = (second?.chunks ?? [])
-          .filter((x) => second!.logits.has(x.id) && safe(x.m))
-          .sort((a, b) => second!.logits.get(b.id)! - second!.logits.get(a.id)!)
+          .filter(
+            (x) =>
+              second!.logits.has(x.id) &&
+              safe(x.m) &&
+              !(f.beside && lead.includes(x)),
+          )
+          .sort((a, b) => second!.order.get(b.id)! - second!.order.get(a.id)!)
           .slice(0, f.extra),
         line = unique([...lead, ...more]),
         texts = new Map<number, string>();
-      for (const x of passages(line, weights, () => c.rerank.excerptChars, safe)
-        .pairs)
+      for (const x of passages(
+        line,
+        weights,
+        () => c.rerank.excerptChars,
+        safe,
+        // By script, 24 full excerpts fit the limit, so none is left out for its length.
+        estimateQueryTokens,
+      ).pairs)
         if (!texts.has(x.id)) texts.set(x.id, x.text);
       const read = line.filter((x) => texts.has(x.id));
       if (read.length < 2) return;
@@ -1763,10 +1802,8 @@ export async function recall(
         const { score, admitted } = settled.get(x.id)!;
         if (!known.has(x)) {
           if (!admitted) continue;
-          drilled.add(x.id);
           x.rerank_logit = second!.logits.get(x.id)!;
-          items.push(x);
-          candidates.push(x);
+          join(x);
         }
         if (admitted && !x.rule) {
           const at = leaving.findIndex((y) => owner(y.m) === owner(x.m)),
@@ -1821,12 +1858,24 @@ export async function recall(
         const again = async () => {
           const r = await reading;
           if (!r) return null;
-          const more = passages(r.chunks, r.words, () => c.rerank.excerptChars);
+          const more = passages(
+            r.chunks,
+            r.words,
+            () => c.rerank.excerptChars,
+            undefined,
+            dd.tokensByScript ? estimateQueryTokens : undefined,
+            dd.passages,
+          );
           if (!more.pairs.length || !hasDeadlineRoom()) return null;
           explain.d1_round_trips++;
           const cost = more.tokens + r.question.length;
           if (!(await reserve(db, s, time, true, cost, 1))) return null;
-          return { ...r, logits: await judge(r.question, more.pairs) };
+          const logits = await judge(r.question, more.pairs);
+          return {
+            chunks: r.chunks,
+            logits,
+            order: r.held ? joinOrders(logits, r.held) : logits,
+          };
         };
         const [best, second] = await Promise.all([
           judge(asked, pairs),
@@ -1906,7 +1955,7 @@ export async function recall(
                 Math.max(anchor - logitBand, logitNear ?? -Infinity)
             )
               x.rule = "R6";
-        if (second) reorder(second.chunks, second.logits);
+        if (second) reorder(second);
         last = () => finish(second);
         if (s.rerank_failures) await breaker(db, time, true);
       } catch {

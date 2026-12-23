@@ -330,6 +330,40 @@ test("without leading candidates the second reading of a document alone does not
   expect(await read(0)).toBe(0);
 });
 
+test("the judge reads as many further passages as it was told, whatever leads already", async () => {
+  const read = async (beside: boolean) => {
+    const s = await boot(
+      (list) => list.map(() => 0.5),
+      {},
+      {
+        // The passages that lead after the first reading are the best of the second one too.
+        logit: (x) => (x.includes("late") ? 2 : 0),
+        final: { top: 4, extra: 4, beside },
+      },
+    );
+    for (const name of ["Northwind", "Bluebird", "Cedar", "Harbor"])
+      for (let i = 0; i < 75; i++)
+        await s.add(
+          i < 12
+            ? `Rental agreement of ${name} Machine Hire, page ${i}, signed.`
+            : i < 70
+              ? `Section ${i}: general wording about storage shelf ${i}.`
+              : `When a return is late, day ${i} adds nine dollars.`,
+          name,
+          i,
+        );
+    await s.ask(
+      "In the rental agreement of Northwind Machine Hire, what is the price of a late return?",
+      { fill: true },
+    );
+    const texts = s.asked[0]!.passages.map((x) => x.text);
+    expect(new Set(texts).size).toBe(texts.length);
+    return texts.length;
+  };
+  expect(await read(true)).toBe(8);
+  expect(await read(false)).toBeLessThan(8);
+});
+
 test("whether there is an answer does not depend on which passage the judge prefers", async () => {
   // Long enough to be read without neighbours. Only its words admit the first clause; the reranker thinks little of both.
   const long = (body: string, word: string) =>
