@@ -120,6 +120,10 @@ const enough = (text: string) => {
   const t = queryTerms(text);
   return unique([...t.ident, ...t.body]).length >= 3;
 };
+/** Turns `t` whose writer is not suspended. */
+export const turnNotSuspended = raw(
+  "NOT EXISTS(SELECT 1 FROM sp_session_authors a CROSS JOIN sp_principals u ON u.ref=a.ref WHERE a.session_pk=t.session_pk AND a.seq_from=(SELECT max(a2.seq_from) FROM sp_session_authors a2 WHERE a2.session_pk=t.session_pk AND a2.seq_from<=t.seq) AND u.state='suspended')",
+);
 /** Whether a session asked for thoughts: 1, 0 after it was turned off, NULL when it never did. */
 export const thinkingOf = (alias: string) =>
   raw(
@@ -476,7 +480,7 @@ export async function checkThoughts(
   let held = false;
   const ends: Statement[] = [];
   try {
-    const open = sql`t.session_pk=${pk} AND t.privacy_state IN ('clean','redacted') AND (t.expires_at IS NULL OR t.expires_at>${time}) AND ${mine}`;
+    const open = sql`t.session_pk=${pk} AND t.privacy_state IN ('clean','redacted') AND (t.expires_at IS NULL OR t.expires_at>${time}) AND ${turnNotSuspended} AND ${mine}`;
     const [claimed, set, found, asked, page, before] = await d.db.batch([
       put(
         "thought.claim",

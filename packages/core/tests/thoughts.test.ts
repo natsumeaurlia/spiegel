@@ -363,6 +363,22 @@ test("each reader gets only what it may see, and the same memory is never copied
   ).not.toContain("firmware");
 });
 
+test("what a suspended writer said reaches neither the search nor the model", async () => {
+  const f = await fixture();
+  const bob: Principal = { ...agent, ref: "agent:bob" };
+  await f.append(
+    [f.say(ASK + ", then page the zebra team")],
+    { session: { document: false } },
+    bob,
+  );
+  f.raw.run(
+    "INSERT INTO sp_principals(ref,kind,state) VALUES('agent:bob','agent','suspended')",
+  );
+  await f.append([f.say(ASK)]);
+  expect(await f.settle()).toEqual(["thought"]);
+  expect(f.calls.model[0]).not.toContain("zebra");
+});
+
 test("without consent, budget or a working model it stays silent", async () => {
   const off = await fixture();
   off.raw.run("UPDATE sp_settings SET consent_at=NULL");

@@ -43,6 +43,7 @@ import {
   readThoughts,
   thinkingOf,
   thoughtInput,
+  turnNotSuspended,
   type SessionThought,
   type SessionThoughtsResult,
   type ThoughtOutcome,
@@ -311,9 +312,6 @@ const CUE =
   /^(?:#{1,6}\s|(?:new|next|another|different)\s+(?:task|topic|question|issue)\b|(?:next|task)\s*:|moving on\b|switching (?:to|gears)\b|別の(?:タスク|話|件|質問)|次に|次は|新しい(?:タスク|話題)|話は変わ|ところで|另外|下一个|新任务)/i;
 const put = (name: string, s: SqlFragment) => stmt(name, s, "write");
 const shown = raw("t.privacy_state IN ('clean','redacted')");
-const turnNotSuspended = raw(
-  "NOT EXISTS(SELECT 1 FROM sp_session_authors a CROSS JOIN sp_principals u ON u.ref=a.ref WHERE a.session_pk=t.session_pk AND a.seq_from=(SELECT max(a2.seq_from) FROM sp_session_authors a2 WHERE a2.session_pk=t.session_pk AND a2.seq_from<=t.seq) AND u.state='suspended')",
-);
 const clip = (s: string, n: number) =>
   s.length <= n ? s : s.slice(0, /[\uD800-\uDBFF]/.test(s[n - 1]) ? n - 1 : n);
 function cut(text: string, max: number) {
