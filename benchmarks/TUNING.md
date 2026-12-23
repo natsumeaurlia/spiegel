@@ -676,7 +676,7 @@ Five development sets, 872 questions in Japanese. The first three were split int
 | `bge-reranker-v2-m3`, local          | no    | 0.819   | 0.698 | +0.021 [-0.004, +0.048], MRR +0.018 [-0.011, +0.047] |
 | the judge alone                      | yes   | 0.750   | 0.650 | -0.048 [-0.074, -0.022], MRR -0.030 [-0.052, -0.010] |
 
-`bge-reranker-base` helps Japanese on the whole. Only on the short passages of `jqara` was the order better without it (MRR +0.048 [-0.001, +0.095]). The judge is what orders Japanese well, and it needs the reranker to choose what it reads.
+`bge-reranker-base` helps Japanese on the whole. Only on the short passages of `jqara` was the order better without it (MRR +0.048 [-0.001, +0.095]). The judge is what orders Japanese well, and it needs the reranker to choose what it reads. `@cf/baai/bge-reranker-base-v2` could not be compared: on 2026-12-23 Workers AI still answered it with an error (500, code 4009).
 
 | Embedding (vectors alone, MRR)         | Neurons per million tokens | `jqara` | `xor` | `k8s` | `locomo_ja` |
 | -------------------------------------- | -------------------------: | ------- | ----- | ----- | ----------- |
