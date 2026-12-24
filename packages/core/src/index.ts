@@ -84,6 +84,8 @@ export {
   interleaveTop,
 } from "./recall/ranking";
 export { imprintLeg, imprintScores } from "./recall/imprint";
+export { readPassages, LATER } from "./recall/reading";
+export { datedPhrases } from "./dating";
 export { extractAtomicFacts } from "./extract";
 export { consolidateProfiles } from "./profiles";
 export { media, detectImageMime } from "./media";

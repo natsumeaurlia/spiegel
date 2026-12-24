@@ -570,7 +570,7 @@ function configOf(c: SessionConfigInput = {}) {
     index: flag(c.indexToolOutput, true),
     thoughts: flag(c.thoughts, false),
     drop: flag(c.dropSavedTurns, false),
-    retention: c.retentionDays ?? 7,
+    retention: c.retentionDays ?? 0,
     chunking: c.chunking ?? "fixed",
     title: c.title ?? "",
     metadata: metadataObj,

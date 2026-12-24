@@ -70,6 +70,13 @@ import { media } from "./media";
 import { sessions, type SessionMessageInput } from "./session-store";
 import { sessionMessage } from "./session-input";
 import { evidenceOptions, sessionEvidence } from "./recall/session-evidence";
+import {
+  dated,
+  leadOf,
+  passageRoom,
+  passages,
+  widened,
+} from "./recall/reading";
 import { undo, commits, commitsStatement, commitView, inUse } from "./undo";
 const person = (p: Principal) => can(p, "write:approved") && p.kind !== "agent";
 async function cellModeOf(d: SpiegelDeps): Promise<CellMode> {
@@ -1588,9 +1595,14 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     async recall(p, r) {
       try {
         const pn = narrowed(p, r.audience),
-          evidence = evidenceOptions(r.sessions);
-        const res = placed(p, await recall(d, pn, r));
+          evidence = evidenceOptions(r.sessions),
+          room = passageRoom(r.contextTokens);
+        const found = await recall(d, pn, room === null ? r : widened(r, room)),
+          lead = room === null ? null : leadOf(found);
+        if (!r.explain) delete found.explain;
+        const res = placed(p, found);
         const mode = await cellModeOf(d);
+        let seen: Set<number> | undefined;
         if (
           d.cell &&
           (mode === "shadow_read" || mode === "read" || mode === "write")
@@ -1609,6 +1621,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
               asOf,
             },
           );
+          if (mode !== "shadow_read") seen = cellVisible;
           const rows = [
               ...res.memories,
               ...(res.context ?? []),
@@ -1688,6 +1701,23 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
             }
           }
         }
+        dated(d, r, res);
+        if (room !== null)
+          await passages(
+            d,
+            pn,
+            r,
+            res,
+            room,
+            lead,
+            seen &&
+              (async (list) => {
+                const mapped = d.cell!.mappedMemoryIds
+                  ? await d.cell!.mappedMemoryIds(list)
+                  : new Set(list);
+                return (id) => !mapped.has(id) || seen!.has(id);
+              }),
+          );
         if (evidence)
           res.session_evidence = await sessionEvidence(
             d,

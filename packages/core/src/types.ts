@@ -418,6 +418,12 @@ export interface RecallRequest {
   frameTokens?: number;
   /** Approximate token budget for emitted memories + context (optional; preserves whole bodies when spanPreserve is true). */
   maxTokens?: number;
+  /**
+   * Also return the texts a model should read as `passages`, in at most this many tokens, 500 to 64000: the whole
+   * scope where it fits, or else the hits that fit and pieces next to them, conversations oldest first. Use it when an answer needs more than the best few hits. `limit` and `fill` are 50
+   * and `dedupe` is `"none"` unless given, so `memories` can hold more than without it.
+   */
+  contextTokens?: number;
   /** Include valid current profile and timeline cards (`card:profile`, `card:timeline`) in scope. */
   includeProfile?: boolean;
   /** `false` leaves out `standing`, the instructions and preferences that otherwise come with every recall. */
@@ -740,8 +746,34 @@ export interface TimelineItem {
   reply_id?: number;
 }
 
+/** One text to read. `passages` repeats what `memories` and `context` hold, so a model needs only one of them. */
+export interface Passage extends Dating {
+  id: number;
+  scope: string;
+  source_ref: string | null;
+  source_seq: number | null;
+  title: string;
+  text: string;
+  /** Position in the ranking, best first, or null for a text that was not a hit. */
+  rank: number | null;
+  /** The hit reads like an instruction to an AI. Other texts that do are left out. */
+  injection_warning?: true;
+}
+export interface PassageInfo {
+  /** What the passages cost to read as `readPassages` writes them. */
+  tokens: number;
+  /** Pieces of conversations stand oldest first, so of two that differ the later one holds. */
+  oldest_first: boolean;
+  /** Everything the reader may see in the scope is here. */
+  whole: boolean;
+  /** The reranker's lead of the best text over the tenth, in logits. Narrow where the evidence is spread. */
+  lead: number | null;
+}
 export interface RecallResult {
   memories: RecalledMemory[];
+  /** Only with `contextTokens`. */
+  passages?: Passage[];
+  passage_info?: PassageInfo;
   /**
    * What the user asked for once and for all and what they like, whatever the question was. It says nothing about the
    * question, so `grounded` and `abstained` do not look at it.
@@ -889,7 +921,22 @@ export interface MemoryView {
   approved_at: number | null;
 }
 
-export interface RecalledMemory extends MemoryView {
+/** A relative date in a text and the day, or the first and last day, it meant when the text was written. */
+export interface DatedPhrase {
+  text: string;
+  from: string;
+  to?: string;
+}
+/** Read from the record itself. Each part is left out where the record does not say it. */
+export interface Dating {
+  /** The day it was said, or else the day it is about, `YYYY-MM-DD` in the reader's time zone. */
+  when?: string;
+  /** Who speaks in it, where it is a conversation. */
+  speakers?: string[];
+  /** "Yesterday", "last week", 「先月」. The body keeps its own words. */
+  dates?: DatedPhrase[];
+}
+export interface RecalledMemory extends MemoryView, Dating {
   score: number;
   evidence:
     | "identity"
@@ -1424,6 +1471,8 @@ export interface ProtectApi {
 export interface PrivacyTerms {
   names: string[];
   privateTerms: string[];
+  /** Only credentials, card numbers and `privateTerms` are removed, and nothing is held. */
+  personal?: boolean;
 }
 export interface RedactResult {
   text: string;
@@ -1601,6 +1650,18 @@ export interface SpiegelConfig {
     };
     timeZone: string;
     weekStart: 0 | 1;
+    /** `false` leaves `when`, `speakers` and `dates` out of what recall returns. On unless set. */
+    notes?: boolean;
+  };
+  /**
+   * What `contextTokens` adds to the hits: a scope that fits the budget as a `whole`, or else, in the room the hits
+   * leave, up to `near` pieces on each side of a hit in its source (`near: 0` adds none). Where the reranker puts the best text at least `clear.lead`
+   * (in logits) ahead of the tenth, the passages stop at `clear.tokens`; `clear: null` always uses the whole budget.
+   */
+  passages: {
+    near: number;
+    whole: boolean;
+    clear: { lead: number; tokens: number } | null;
   };
   brief: { tokens: number; shares: Record<string, number> };
   calibration: Record<string, object>;

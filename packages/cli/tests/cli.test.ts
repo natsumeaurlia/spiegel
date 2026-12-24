@@ -1,9 +1,13 @@
-import { test, expect } from "bun:test";
+import { afterAll, beforeAll, test, expect } from "bun:test";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main } from "../src";
 import { deploy, parseConfig } from "../src/deploy";
+
+// These tests cover the strict rules; the CLI itself starts out personal.
+beforeAll(() => void (process.env.SPIEGEL_PRIVACY = "strict"));
+afterAll(() => void delete process.env.SPIEGEL_PRIVACY);
 
 test("retain sends identifier source references as written and replaces an address", async () => {
   const sent: { source?: { ref: string } }[] = [];

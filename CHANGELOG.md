@@ -4,9 +4,20 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### A personal memory keeps what it is told
+
+- `SPIEGEL_PRIVACY=personal`, now set in `wrangler.jsonc`, keeps names, contacts, addresses, dates and numbers. 「田中さん」 used to be stored as 「[人名]さん」, and a note on health or income was held and never found. Credentials and payment card numbers are still removed. A deployment that others read should delete the variable.
+- Conversation turns are kept for good unless a session sets `retentionDays`; the default was 7 days.
+- `recall` over MCP also returns what matched too weakly to count as an answer, in `context`. It used to say nothing about it unless asked with `fill`.
+
 ### A long document fills the reply
 
 - With `frame` and `maxTokens`, recall returns the document that leads the search as up to five longer passages that use the budget, or whole when it fits. `frame.chunks` names every memory that was joined in. The order, the scores and whether there is an answer do not change, conversations stay as they are, and no model is called. `retrieval.passages: 0` turns it off.
+
+### Recall says when, who and which day
+
+- Every memory a recall returns now carries `when` (the day it was said, in the reader's time zone), `speakers` (for conversations) and `dates`: what "yesterday", "three weeks ago", 「先週の金曜日」 or 「先月の20日」 meant on that day. The body keeps its own words. Vague words ("recently", "a few days ago", 「数日前」) get no date. English and Japanese. `time.notes: false` turns it off.
+- `contextTokens` on a recall (500 to 64,000) also returns `passages`: the texts to read, none twice, with pieces of conversations oldest first and documents in the order of the ranking. `readPassages` writes them as one text. A scope that fits comes back whole; otherwise the hits that fit and, in the room they leave, the pieces next to them. Where the reranker puts the best text far ahead of the others, they stop at 7,000 tokens. Over MCP the reply is then that text instead of the list. CLI: `--context-tokens`. Off unless asked for.
 
 ### Spiegel speaks up during a session
 

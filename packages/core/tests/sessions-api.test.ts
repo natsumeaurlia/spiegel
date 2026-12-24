@@ -160,7 +160,7 @@ test("append creates the session, skips retried messages and numbers turns in or
     documentEnabled: true,
     indexToolOutput: true,
     dropSavedTurns: false,
-    retentionDays: 7,
+    retentionDays: 0,
     chunking: "fixed",
     metadata: {},
     lastSeq: 5,
@@ -1274,6 +1274,7 @@ test("P2 S4: flush lease + actor-independent key prevent concurrent duplicates a
   await api.append(owner, {
     scope: "space",
     sessionId: "race.flush",
+    session: { retentionDays: 7 },
     messages: [say("r1", "user", "Concurrent flush deduplication test")],
   });
   await Promise.all([
@@ -4159,6 +4160,7 @@ test("R10-2: pre-check counts empty 500-turn trailing invisible batches so sourc
     await api.append(owner, {
       scope: "space",
       sessionId: sid,
+      session: { retentionDays: 7 },
       messages: [
         {
           id: "t0",

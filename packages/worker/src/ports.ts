@@ -58,6 +58,8 @@ export interface Env {
   SPIEGEL_JUDGE_MODEL?: string;
   /** `free` fits the Workers Free plan: smaller cron batches, shared Vectorize namespaces and 256 dimensions. */
   SPIEGEL_TIER?: "paid" | "free";
+  /** `personal`: only the owner reads this store, so names, contacts and dates stay. Anything else removes them. */
+  SPIEGEL_PRIVACY?: string;
   /** 128, 256, 512 or 768: the leading dimensions an embedding keeps. Must match the Vectorize index. */
   SPIEGEL_EMBEDDING_DIMS?: string;
   /** `true` or `1` defaults clean MCP and agent writes to auto-approval unless overridden in Settings. */
@@ -425,7 +427,9 @@ export function service(
         : baseConfig,
     d: SpiegelDeps = {
       db,
-      privacy: defaultPrivacy(db),
+      privacy: defaultPrivacy(db, {
+        personal: e.SPIEGEL_PRIVACY === "personal",
+      }),
       scope: keysetPolicy({ partitionMode: config?.vector?.partitionMode }),
       cell: createCellBridge(db),
       ...(ctx?.waitUntil ? { waitUntil: (p) => ctx.waitUntil(p) } : {}),

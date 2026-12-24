@@ -39,7 +39,7 @@ exports[`tool names and fields of /mcp stay as published 1`] = `
     "",
   ],
   "recall": [
-    "query,also,referenceTime,timeZone,scope,filter,limit,fill,frame,frameTokens,maxTokens,includeProfile,drilldown,spanPreserve,explain,focus,sessions,audience",
+    "query,also,referenceTime,timeZone,scope,filter,limit,fill,frame,frameTokens,maxTokens,contextTokens,includeProfile,drilldown,spanPreserve,explain,focus,sessions,audience",
     "query",
   ],
   "reflect": [

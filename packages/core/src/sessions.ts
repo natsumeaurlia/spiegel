@@ -213,6 +213,30 @@ function speakerLines(text: string) {
     ),
   };
 }
+const TURN_IN_JSON = /"(?:speaker|role|author)"\s*:\s*"([^"\\\n]{1,40})"/g;
+const TURN_IN_BRACKETS = new RegExp(`^\\[(${LABEL})\\]`, "gimu");
+/**
+ * Who speaks in a text, in the order they first speak, at most eight. Empty for anything that is not a conversation. A
+ * piece of a long chat names a person once or twice, so a name counts here where a JSON turn or a role label shows it.
+ */
+export function speakersIn(text: string) {
+  const { label } = speakerLines(text),
+    lines = new RegExp(label.source, label.flags.replace("g", "") + "gm"),
+    found = [
+      ...text.matchAll(lines),
+      ...text.matchAll(TURN_IN_BRACKETS),
+      ...text.matchAll(TURN_IN_JSON),
+    ].sort((a, b) => a.index - b.index);
+  const out: string[] = [];
+  for (const [, name] of found) {
+    if (out.length >= 8) break;
+    const n = new RegExp(`^(?:${LABEL})$`, "i").test(name)
+      ? name.toLowerCase()
+      : name;
+    if (!out.includes(n)) out.push(n);
+  }
+  return out;
+}
 /** The turns of a stored transcript, or null when the text is not a conversation with a person's requests in it. */
 export function transcriptTurns(text: string): ExchangeTurn[] | null {
   const { split, label } = speakerLines(text);

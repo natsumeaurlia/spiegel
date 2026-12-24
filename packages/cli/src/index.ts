@@ -84,6 +84,7 @@ export async function main(args: string[]) {
       exchange: flag,
       also: repeat,
       "frame-tokens": string,
+      "context-tokens": string,
       explain: flag,
       topic: string,
       tokens: string,
@@ -227,7 +228,7 @@ export async function main(args: string[]) {
     );
   }
   const path = join(homedir(), ".config", "spiegel", "config.json");
-  let config: { url?: string; token?: string } = {};
+  let config: { url?: string; token?: string; privacy?: string } = {};
   try {
     const s = await stat(path);
     if ((s.mode & 0o777) !== 0o600)
@@ -276,7 +277,11 @@ export async function main(args: string[]) {
   const call = async <T = unknown>(path: string, body?: unknown) =>
     (await request(path, body)).json() as Promise<T>;
   const scope = v.scope ? [v.scope] : undefined;
-  const privacy = defaultPrivacy(),
+  // The server applies its own rules again, so this one only decides what leaves the machine.
+  const personal =
+    (process.env.SPIEGEL_PRIVACY ?? config.privacy ?? "personal") ===
+    "personal";
+  const privacy = defaultPrivacy(undefined, { personal }),
     baseTerms = await privacy.terms();
   const osKeep =
     /^(?:shared|public|default|runner|runneradmin|ubuntu|ec2-user|node|vscode|codespace|app|root|user|username|name|you|me)$/i;
@@ -300,6 +305,7 @@ export async function main(args: string[]) {
     const r = redactText(x, {
       members: terms.names,
       private: terms.privateTerms,
+      personal,
     });
     if (r.state !== "held") return r.text;
     if (
@@ -363,7 +369,12 @@ export async function main(args: string[]) {
     return id;
   };
   const count = (
-    k: "limit" | "context-turns" | "max-tokens" | "max-subqueries",
+    k:
+      | "limit"
+      | "context-tokens"
+      | "context-turns"
+      | "max-tokens"
+      | "max-subqueries",
   ) => (v[k] ? Number(v[k]) : undefined);
   /** `-` is standard input, so a long output needs no shell quoting. */
   const given = async (x?: string) => (x === "-" ? text(process.stdin) : x);
@@ -540,6 +551,7 @@ export async function main(args: string[]) {
           frameTokens: v["frame-tokens"]
             ? Number(v["frame-tokens"])
             : undefined,
+          contextTokens: count("context-tokens"),
           sessions:
             v["exclude-session"] !== undefined
               ? { excludeSessionId: session(v["exclude-session"]) }

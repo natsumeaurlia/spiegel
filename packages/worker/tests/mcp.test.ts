@@ -127,8 +127,7 @@ test("MCP accepts boolean or counted fill, strict integer IDs and omits null opt
   for (const fill of [true, false, 5, 50, null]) {
     const res = await call("recall", { query: "q", fill });
     const text = (await res.json()).result.content[0].text;
-    if (fill === null) expect(text).not.toContain('"fill"');
-    else expect(text).toContain(`"fill":${JSON.stringify(fill)}`);
+    expect(text).toContain(`"fill":${JSON.stringify(fill ?? true)}`);
   }
   for (const fill of [0, 51, 1.5, "5"]) {
     const err = await (await call("recall", { query: "q", fill })).json();
@@ -164,6 +163,47 @@ test("MCP accepts boolean or counted fill, strict integer IDs and omits null opt
   expect(badVer.result.isError).toBe(true);
   expect(badVer.result.content[0].text).toMatch(/^INVALID_INPUT:/);
 });
+test("a recall with contextTokens reads as text, each body once and inside the quote", async () => {
+  const h = new Database(":memory:"),
+    db = sqlite(h);
+  await ensureSchema(db);
+  const real = createSpiegel({
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+  });
+  for (const [day, n] of [
+    ["2024-05-15", 20],
+    ["2024-05-13", 10],
+  ] as const)
+    await real.retain(p, {
+      scope: "s",
+      body: `user: The parser limit is ${n} lines since yesterday.`,
+      mentionedAt: day,
+    });
+  const args = { query: "parser limit", abstain: "off" },
+    ask = (more: object) =>
+      text(
+        mcp(real, p, {
+          jsonrpc: "2.0",
+          method: "tools/call",
+          params: {
+            name: "spiegel_recall",
+            arguments: { ...args, ...more },
+          },
+        }),
+      );
+  const out = await ask({ contextTokens: 2000 }),
+    [before, quoted] = out.split("<memory>");
+  expect(before).toContain("the later one holds");
+  expect(quoted.match(/limit is \d+ lines/g)).toEqual([
+    "limit is 10 lines",
+    "limit is 20 lines",
+  ]);
+  expect(quoted).toContain('(Dates: "yesterday" = 2024-05-12)');
+  expect(quoted).toContain('"passage_ids":[2,1]');
+  expect(await ask({})).toContain('"memories":[');
+});
 test("MCP accepts frame and frameTokens and omits null options", async () => {
   const res = await call("recall", {
     query: "q",
@@ -181,6 +221,10 @@ test("MCP accepts frame and frameTokens and omits null options", async () => {
   const omittedText = (await omitted.json()).result.content[0].text;
   // An agent gets the exchange around a hit unless it says otherwise.
   expect(omittedText).toContain('"frame":"exchange"');
+  // It also gets what the gate was unsure of, unless it says otherwise.
+  expect(omittedText).toContain('"fill":true');
+  const bare = await call("recall", { query: "q", fill: false });
+  expect((await bare.json()).result.content[0].text).toContain('"fill":false');
   const off = await call("recall", { query: "q", frame: false });
   expect((await off.json()).result.content[0].text).toContain('"frame":false');
   expect(omittedText).not.toContain('"frameTokens"');

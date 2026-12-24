@@ -12,6 +12,8 @@ export interface PrivacyTerms {
   members?: readonly string[];
   /** Words an administrator never wants shared, such as customer names. */
   private?: readonly string[];
+  /** A store only its owner reads: names, contacts, addresses and dates stay, and nothing is held. See `PERSONAL_RULES`. */
+  personal?: boolean;
 }
 
 export interface PrivacyResult {
@@ -327,6 +329,40 @@ const RULES: readonly Rule[] = [
   ],
 ];
 
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+/** A path, slug or UUID: parts of letters or digits alone, none long enough to be a key. */
+const readable = (m: string) =>
+  UUID.test(m) ||
+  m
+    .split(/[-_/+]/)
+    .every((x) =>
+      /^(?:[A-Za-z]{0,24}|\d{1,14}|[A-Za-z]{1,12}\d{1,4})$/.test(x),
+    );
+/**
+ * What even its owner's own memory leaves out: credentials and payment card numbers. They are of no use when recalled and
+ * do the most harm when a database, a prompt or a log leaks.
+ */
+const PERSONAL_RULES: readonly Rule[] = [
+  ...RULES.filter((r, i) => r[0] === "secret" && i < RULES.length - 1),
+  [
+    "card",
+    /(?<![\d.-])(?:\d[ -]?){13,15}\d(?![\d-])/g,
+    (m) => {
+      const digits = m.replace(/\D/g, "");
+      return /^(?:[45]\d{15}|2[2-7]\d{14}|6\d{15}|35\d{14}|3[47]\d{13}|3[0689]\d{12})$/.test(
+        digits,
+      ) && luhn(digits)
+        ? "[カード番号]"
+        : m;
+    },
+  ],
+  [
+    "secret",
+    RULES[RULES.length - 1][1],
+    (m) => (/^[0-9a-f]{40}$/.test(m) || readable(m) ? m : SECRET),
+  ],
+];
+
 /** Words of special care and identity documents: text naming them is held for a person, even with nothing removed. */
 const SENSITIVE =
   /マイナンバー|個人番号|病歴|病名|診断書|障害者手帳|前科|犯罪歴|信条|宗教|人種|性的指向|妊娠|給与明細|年収|口座番号|暗証番号|パスポート番号|免許証番号|保険証番号|クレジットカード番号|本籍|健康診断/;
@@ -564,6 +600,21 @@ function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
     text.length > PRIVACY_MAX_INPUT ? text.slice(0, PRIVACY_MAX_INPUT) : text;
   const homes = new Set<string>();
   const folded = fold(input);
+  if (terms?.personal) {
+    const out = run(
+      folded,
+      [...PERSONAL_RULES, ...termRules({ private: terms.private })],
+      found,
+    );
+    return Object.keys(found).length
+      ? {
+          text: asWritten(input, folded, out),
+          state: "redacted",
+          found,
+          reasons: [],
+        }
+      : { text: input, state: "clean", found, reasons: [] };
+  }
   let out = folderName(
     run(
       folded,
@@ -657,11 +708,25 @@ const REF_SECRET_RULES: readonly Rule[] = RULES.filter(
  */
 export function redactSourceRef(
   ref: string,
-  terms?: { names?: readonly string[]; privateTerms?: readonly string[] },
+  terms?: {
+    names?: readonly string[];
+    privateTerms?: readonly string[];
+    personal?: boolean;
+  },
 ): PrivacyResult {
   try {
     const found: Record<string, number> = {};
     const homes = new Set<string>();
+    if (terms?.personal) {
+      const text = run(
+        fold(ref),
+        [...REF_SECRET_RULES, ...termRules({ private: terms.privateTerms })],
+        found,
+      );
+      return Object.keys(found).length
+        ? { text, state: "redacted", found, reasons: [] }
+        : { text: ref, state: "clean", found, reasons: [] };
+    }
     const out = folderName(
       run(
         fold(ref),

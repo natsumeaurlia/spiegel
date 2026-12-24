@@ -1,0 +1,113 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { sqlite } from "../src/drivers/sqlite";
+import { defaultPrivacy, keysetPolicy } from "../src/policy";
+import { redactSourceRef, redactText } from "../src/redact";
+import { recall } from "../src/recall/pipeline";
+import { ensureSchema } from "../src/schema";
+import { sessions } from "../src/session-store";
+import { defaults } from "../src/settings";
+import { store } from "../src/store";
+import type { Principal, SpiegelDeps } from "../src/types";
+
+const personal = { personal: true };
+const p: Principal = { kind: "owner", ref: "reader", scopeKeys: ["me"] };
+async function deps(): Promise<SpiegelDeps> {
+  const d: SpiegelDeps = {
+    db: sqlite(new Database(":memory:")),
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(undefined, personal),
+    config: structuredClone(defaults),
+  };
+  await ensureSchema(d.db);
+  return d;
+}
+
+test("a personal memory keeps people, contacts, places, dates and numbers as written", () => {
+  for (const text of [
+    "田中さんは辛い食べ物が苦手です（アレルギー）",
+    "高橋様の電話は 090-1234-5678、メールは taro@example.com",
+    "東京都千代田区丸の内1-2-3 〒100-0005 に引っ越した",
+    "誕生日: 1990-04-12、会員番号: AB12345",
+    "病歴と年収、口座番号 1234567 のメモ",
+    "2026-12-24 10:30:15 に予約 1234567890",
+    "https://example.com/orders/12345678?tab=2#top と 192.168.0.12",
+    "/Users/taro/work/spiegel を見る",
+    "docs/ai/auto-learnings/benchmark-baseline-must-match-2026.md",
+    "id 550e8400-e29b-41d4-a716-446655440000",
+  ])
+    expect(redactText(text, personal)).toMatchObject({ text, state: "clean" });
+});
+
+test("credentials and payment cards are removed from a personal memory too", () => {
+  for (const [text, secret] of [
+    ["パスワードは hunter2xyz です", "hunter2xyz"],
+    ["key sk-abcdefghijklmnop1234", "sk-abcdefghijklmnop1234"],
+    ["OPENAI_API_KEY=abcd1234efgh", "abcd1234efgh"],
+    ["Authorization: Bearer abcdef1234567890abcd", "abcdef1234567890abcd"],
+    ["https://x.example/a?token=abc123def", "abc123def"],
+    [
+      "値は Zk3v9QmX2bT7rLw8Yc5Nd1Hf6Jg4Ps0Ua",
+      "Zk3v9QmX2bT7rLw8Yc5Nd1Hf6Jg4Ps0Ua",
+    ],
+    ["カードは 4242 4242 4242 4242 です", "4242"],
+  ]) {
+    const r = redactText(text, personal);
+    expect(r.state).toBe("redacted");
+    expect(r.text).not.toContain(secret);
+  }
+  expect(redactSourceRef("mail:taro@example.com", personal).state).toBe(
+    "clean",
+  );
+  expect(redactText("田中さん").text).toBe("[人名]さん");
+});
+
+test("a private term is still removed", () => {
+  const t = { personal: true, private: ["極秘計画"], members: ["taro"] };
+  expect(redactText("taro と極秘計画", t).text).toBe("taro と[非公開語]");
+});
+
+test("a person is found by name among people with the same trait", async () => {
+  const d = await deps(),
+    api = store(d);
+  for (const body of [
+    "田中さんは辛い食べ物が苦手です",
+    "高橋さんは甘い食べ物が苦手です",
+    "佐々木さんの病歴を聞いた",
+  ])
+    expect(
+      (await api.retain(p, { scope: "me", body, extractFacts: false }))
+        .privacy_state,
+    ).toBe("clean");
+  const r = await recall(d, p, {
+    query: "高橋さんが苦手なものは？",
+    scope: ["me"],
+  });
+  expect(r.memories[0].body).toBe("高橋さんは甘い食べ物が苦手です");
+});
+
+test("turns stay for good, with names, and a session may still set an end", async () => {
+  const d = await deps(),
+    api = sessions(d);
+  const add = (sessionId: string, session = {}) =>
+    api.append(p, {
+      scope: "me",
+      sessionId,
+      session,
+      messages: [{ id: "1", role: "user", content: "田中さんと移転の相談" }],
+    });
+  await add("taro@example.com");
+  await add("short", { retentionDays: 1 });
+  const rows = await d.db.batch([
+    {
+      sql: "SELECT content,expires_at FROM sp_session_turns ORDER BY id",
+      params: [],
+      name: "test.turns",
+    } as never,
+  ]);
+  const turns = JSON.stringify(rows);
+  expect(turns).toContain("田中さんと移転の相談");
+  expect((await api.get(p, "taro@example.com"))?.session.retentionDays).toBe(0);
+  expect((await api.get(p, "short"))?.session.retentionDays).toBe(1);
+  expect((await api.search(p, { query: "田中さん" })).hits.length).toBe(2);
+});

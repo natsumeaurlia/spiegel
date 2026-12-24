@@ -114,7 +114,11 @@ export function briefAppendBudget(s: {
   const max = Math.max(200, Math.min(s.config.brief.tokens, 8000)) * 3;
   return Math.floor(max * (s.config.brief.shares.append ?? 0));
 }
-export function defaultPrivacy(db?: SqlDriver): PrivacyPolicy {
+/** `personal` keeps everything but credentials and card numbers, for a store that only its owner reads. */
+export function defaultPrivacy(
+  db?: SqlDriver,
+  opts: { personal?: boolean } = {},
+): PrivacyPolicy {
   return {
     async terms() {
       const t = db
@@ -130,12 +134,14 @@ export function defaultPrivacy(db?: SqlDriver): PrivacyPolicy {
       return {
         names: t.filter((x) => x.kind === "name").map((x) => x.term),
         privateTerms: t.filter((x) => x.kind === "private").map((x) => x.term),
+        ...(opts.personal ? { personal: true } : {}),
       };
     },
     redact(text, terms) {
       const r = redactText(text, {
         members: terms.names,
         private: terms.privateTerms,
+        personal: terms.personal,
       });
       return {
         text: r.text,
