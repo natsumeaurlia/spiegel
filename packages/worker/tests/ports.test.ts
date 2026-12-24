@@ -9,6 +9,25 @@ const env = (extra: Partial<Env> = {}) =>
     SETUP_TOKEN: "x".repeat(32),
     ...extra,
   }) as Env;
+test("only SPIEGEL_PRIVACY=personal keeps the names of people", async () => {
+  const none = { results: [], meta: {} };
+  const statement = {
+    bind: () => statement,
+    all: async () => none,
+    run: async () => none,
+  };
+  const DB = {
+    prepare: () => statement,
+    batch: async (list: unknown[]) => list.map(() => none),
+  } as unknown as Env["DB"];
+  const kept = async (SPIEGEL_PRIVACY?: string) => {
+    const { privacy } = service(env({ DB, SPIEGEL_PRIVACY })).deps;
+    return privacy.redact("田中さん", await privacy.terms()).text;
+  };
+  expect(await kept()).toBe("[人名]さん");
+  expect(await kept("strict")).toBe("[人名]さん");
+  expect(await kept("personal")).toBe("田中さん");
+});
 test("the default reranker finds its calibration and keeps the gates off until its scale is set", () => {
   const { reranker } = service(env()).deps;
   expect(defaults.calibration[calibrationKey(reranker!.model)]).toBeDefined();

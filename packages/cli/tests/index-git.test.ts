@@ -106,7 +106,21 @@ test("indexGit strips author/email, omits diffs by default, dedupes cherry-picks
     expect(second.created).toBe(0);
     expect(second.duplicates).toBe(3);
     expect(second.held).toBe(1);
+
+    // A personal memory keeps the number that was held, and still not the key.
+    sent.length = 0;
+    const own = await indexGit({
+      repoDir: dir,
+      scope: "space",
+      call: mockCall,
+      personal: true,
+    });
+    expect(own.held).toBe(0);
+    const bodies = sent.map((item) => item.body).join("\n");
+    expect(bodies).toContain("91234567890123");
+    expect(bodies).not.toContain(rawSecret);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
+  // It starts git some thirty times, which a busy machine takes seconds for.
+}, 20_000);

@@ -329,22 +329,25 @@ const RULES: readonly Rule[] = [
   ],
 ];
 
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 /**
- * A path, slug, host or pod name or UUID: words, numbers and short parts in small letters. A random key mixes capitals in
- * or runs on without a break.
+ * Names that logs and code are full of: words, numbers, time stamps and hashes, joined by `-`, `_`, `+` or `/`. A key mixes
+ * capitals, small letters and digits without a break. A hash cannot be told from a hexadecimal key, so such a key is found
+ * by its label only.
  */
 const readable = (m: string) =>
-  UUID.test(m) ||
   m
     .replace(/=+$/, "")
-    .split(/[-_/+]/)
+    .split(/[-_+/]/)
     .every((x) =>
-      /^(?:[A-Za-z]*|\d{1,14}|[a-z\d]{1,12}|[A-Za-z]{1,12}\d{1,4})$/.test(x),
+      /^(?:[A-Za-z]*|[a-f\d]*|[A-F\d]*|[a-z\d]{1,24}|[A-Za-z]{1,16}\d{1,4}|\d{1,8}T?\d{0,6}Z?)$/.test(
+        x,
+      ),
     );
-/** What stands where a secret would: `false`, `<password>`, `${TOKEN}`. */
+/** What stands where a secret would: `false`, `<your token>`, `${TOKEN}`, `...`, the path of its file, or code that reads it. */
 const PLACEHOLDER =
-  /^["'`]?(?:(?:true|false|null|none|nil|undefined)(?![\w-])|<[^<>\s]*>|\$\(|\$\{\w+\}|\$\w+(?![^\s"'`,;)}]))/i;
+  /^(?:\\?["'`])?(?:(?:true|false|null|none|nil|undefined|present|absent|prefixed)(?![\w-])|<[^<>\s]*>|<(?:your|my)(?![\w-])|\.{3}|(?:~|\.{1,2})\/[\w.]|\/[a-z][a-z.-]+\/|\$\(|\$\{\w+\}|\$\{\{|\$\w+(?![^\s"'`,;)}\\])|&?(?:str|String|string)(?![\w-])|&?[a-z_]+(?:(?:::|\.)[a-z_]+)+\(|&?[a-z_]+(?:::|\(\)|<&?[a-z]+>))/i;
+/** A file or a function named after a token: the characters of a real one are random and hold digits or capitals. */
+const NAMED = /^(?:hf|npm)_[a-z_.-]+$/;
 /**
  * What even its owner's own memory leaves out: credentials and payment card numbers. They are of no use when recalled and
  * do the most harm when a database, a prompt or a log leaks.
@@ -355,16 +358,17 @@ const PERSONAL_RULES: readonly Rule[] = [
       kind,
       pattern,
       (m, ...groups) =>
-        groups[0] &&
-        m.startsWith(groups[0]) &&
-        PLACEHOLDER.test(m.slice(groups[0].length))
+        NAMED.test(m) ||
+        (groups[0] &&
+          m.startsWith(groups[0]) &&
+          PLACEHOLDER.test(m.slice(groups[0].length)))
           ? m
           : replace(m, ...groups),
     ],
   ),
   [
     "card",
-    /(?<![\d.-])(?:\d[ -]?){13,15}\d(?![\d-])/g,
+    /(?<![\w.-])(?:\d[ -]?){13,15}\d(?![\w-])/g,
     (m) => {
       const digits = m.replace(/\D/g, "");
       return /^(?:[45]\d{15}|2[2-7]\d{14}|6\d{15}|35\d{14}|3[47]\d{13}|3[0689]\d{12})$/.test(
@@ -376,9 +380,14 @@ const PERSONAL_RULES: readonly Rule[] = [
   ],
   [
     "secret",
-    // A digest names an image or a file; it opens nothing.
-    new RegExp("(?<!sha\\d{3}:)" + RULES[RULES.length - 1][1].source, "g"),
-    (m) => (/^[0-9a-f]{40}$/.test(m) || readable(m) ? m : SECRET),
+    /(?<![A-Za-z0-9+_-])(?=[A-Za-z0-9+_-]*\d)[A-Za-z0-9+_-]{31,}={0,2}/g,
+    (m) => (readable(m) ? m : SECRET),
+  ],
+  // Forty characters of base64 with a slash: the secret half of an AWS key.
+  [
+    "secret",
+    /(?<![\w+/.-])(?=[^/]*\/)(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{40}(?![\w+/=.-])/g,
+    (m) => (readable(m) ? m : SECRET),
   ],
 ];
 

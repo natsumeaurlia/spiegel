@@ -13,6 +13,8 @@ export interface GitIndexOptions {
   maxCommits?: number;
   call: (path: string, body: unknown) => Promise<RetainResult>;
   scrub?: (text: string) => string;
+  /** Keep names and dates in the text; credentials always go. */
+  personal?: boolean;
 }
 
 export interface GitIndexReport {
@@ -112,7 +114,7 @@ export async function indexGit(opts: GitIndexOptions): Promise<GitIndexReport> {
     maxCommits: opts.maxCommits,
     diff: !!opts.diff,
   });
-  const privacy = defaultPrivacy();
+  const privacy = defaultPrivacy(undefined, { personal: opts.personal });
   const baseTerms = await privacy.terms();
   let created = 0;
   let duplicates = 0;
@@ -129,6 +131,7 @@ export async function indexGit(opts: GitIndexOptions): Promise<GitIndexReport> {
     const redacted = redactText(rawText, {
       members: baseTerms.names,
       private: baseTerms.privateTerms,
+      personal: opts.personal,
     });
     if (redacted.state === "held") {
       held++;
