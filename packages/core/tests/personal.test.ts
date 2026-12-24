@@ -35,6 +35,12 @@ test("a personal memory keeps people, contacts, places, dates and numbers as wri
     "/Users/taro/work/spiegel を見る",
     "docs/ai/auto-learnings/benchmark-baseline-must-match-2026.md",
     "id 550e8400-e29b-41d4-a716-446655440000",
+    "nginx-deployment-7fb96c846b-22567 は Running",
+    "image: kindest/node@sha256:9f3ff58f19dcf1a0611d11e8ac989fdb30a28f40f236f59f0bea31fb956ccf5c",
+    "`requiredDuringSchedulingIgnoredDuringExecution` を v1.29 で使う",
+    "TOKEN=$(kubectl get secret default)",
+    "`automountServiceAccountToken: false` を設定する",
+    "password: <password> と Bearer ${ACCESS_TOKEN_VALUE}",
   ])
     expect(redactText(text, personal)).toMatchObject({ text, state: "clean" });
 });
@@ -50,6 +56,9 @@ test("credentials and payment cards are removed from a personal memory too", () 
       "値は Zk3v9QmX2bT7rLw8Yc5Nd1Hf6Jg4Ps0Ua",
       "Zk3v9QmX2bT7rLw8Yc5Nd1Hf6Jg4Ps0Ua",
     ],
+    ["値は aB3-xY9zQ_7LmN2pQr8St-4UvW6xYz1Ab", "xY9zQ_7LmN2pQr8St"],
+    ["token: falsehood99", "falsehood99"],
+    ["password: $ecretWord!1", "$ecretWord!1"],
     ["カードは 4242 4242 4242 4242 です", "4242"],
   ]) {
     const r = redactText(text, personal);

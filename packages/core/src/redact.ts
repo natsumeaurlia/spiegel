@@ -330,20 +330,38 @@ const RULES: readonly Rule[] = [
 ];
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-/** A path, slug or UUID: parts of letters or digits alone, none long enough to be a key. */
+/**
+ * A path, slug, host or pod name or UUID: words, numbers and short parts in small letters. A random key mixes capitals in
+ * or runs on without a break.
+ */
 const readable = (m: string) =>
   UUID.test(m) ||
   m
+    .replace(/=+$/, "")
     .split(/[-_/+]/)
     .every((x) =>
-      /^(?:[A-Za-z]{0,24}|\d{1,14}|[A-Za-z]{1,12}\d{1,4})$/.test(x),
+      /^(?:[A-Za-z]*|\d{1,14}|[a-z\d]{1,12}|[A-Za-z]{1,12}\d{1,4})$/.test(x),
     );
+/** What stands where a secret would: `false`, `<password>`, `${TOKEN}`. */
+const PLACEHOLDER =
+  /^["'`]?(?:(?:true|false|null|none|nil|undefined)(?![\w-])|<[^<>\s]*>|\$\(|\$\{\w+\}|\$\w+(?![^\s"'`,;)}]))/i;
 /**
  * What even its owner's own memory leaves out: credentials and payment card numbers. They are of no use when recalled and
  * do the most harm when a database, a prompt or a log leaks.
  */
 const PERSONAL_RULES: readonly Rule[] = [
-  ...RULES.filter((r, i) => r[0] === "secret" && i < RULES.length - 1),
+  ...RULES.filter((r, i) => r[0] === "secret" && i < RULES.length - 1).map(
+    ([kind, pattern, replace]): Rule => [
+      kind,
+      pattern,
+      (m, ...groups) =>
+        groups[0] &&
+        m.startsWith(groups[0]) &&
+        PLACEHOLDER.test(m.slice(groups[0].length))
+          ? m
+          : replace(m, ...groups),
+    ],
+  ),
   [
     "card",
     /(?<![\d.-])(?:\d[ -]?){13,15}\d(?![\d-])/g,
@@ -358,7 +376,8 @@ const PERSONAL_RULES: readonly Rule[] = [
   ],
   [
     "secret",
-    RULES[RULES.length - 1][1],
+    // A digest names an image or a file; it opens nothing.
+    new RegExp("(?<!sha\\d{3}:)" + RULES[RULES.length - 1][1].source, "g"),
     (m) => (/^[0-9a-f]{40}$/.test(m) || readable(m) ? m : SECRET),
   ],
 ];

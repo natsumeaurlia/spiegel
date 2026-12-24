@@ -722,7 +722,7 @@ const about: Partial<Record<keyof typeof tools, string>> = {
   list_sessions:
     "list conversation sessions in authorized scopes, most recently active first",
   search_sessions:
-    "keyword search over session turns in authorized scopes, with session, role and time filters and neighbouring turns (query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2)",
+    "keyword search over session turns in authorized scopes, with session, role and time filters and neighbouring turns. The turns are the whole record as it was said, so when recall does not answer, search here two or three times in other words, and by time (after, before) for what was said first or last, and set contextTurns to 5 to read around a hit (query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2)",
   get_session:
     "read a session's turns in order; afterSeq pages forward from a sequence number",
   append_session:

@@ -900,6 +900,18 @@ Tried as a replay on the same questions: one search row for each document, its o
 - Capitals help here because 80% of those words stand before the ";". The rule does nothing for a question in lower case or in Japanese, and it was the best of about forty variants tried on the same questions.
 - So there is no title table and no migration for it.
 
+## Personal memory (2026-12-24)
+
+The same Japanese development sets were stored under the strict rules and under `SPIEGEL_PRIVACY=personal`, and asked without embeddings, reranker or judge, so no model was called. found@8 with context is what MCP returns by default now.
+
+| Set         | Admitted, strict to personal | With context, strict to personal | Better, worse (context) | Text held by the strict rules |
+| ----------- | ---------------------------- | -------------------------------- | ----------------------- | ----------------------------- |
+| `locomo_ja` | 0.254 to 0.280               | 0.746 to 0.806                   | 14, 0                   | 2 of 98                       |
+| `jqara`     | 0.675 to 0.690               | 0.855 to 0.855                   | 2, 2                    | 99 of 6,208                   |
+| `k8s`       | 0.291 to 0.218               | 0.364 to 0.327                   | 0, 2                    | 163 of 3,345                  |
+
+`k8s` lost four admitted answers and two in all. The cause was not looked into; 163 chunks that nobody could find before now take part in the search. The numbers with the models are not measured. Neither is whether agents answer better, or worse, with the context they now get.
+
 ## Round 8
 
 Round 8 asked what text a model should be given to answer from: how much, in which order and with which dates. No answer was generated and no model was paid. It measured whether the text holds the labelled evidence.

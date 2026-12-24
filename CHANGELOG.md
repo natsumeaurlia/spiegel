@@ -6,7 +6,7 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ### A personal memory keeps what it is told
 
-- `SPIEGEL_PRIVACY=personal`, now set in `wrangler.jsonc`, keeps names, contacts, addresses, dates and numbers. 「田中さん」 used to be stored as 「[人名]さん」, and a note on health or income was held and never found. Credentials and payment card numbers are still removed. A deployment that others read should delete the variable.
+- `SPIEGEL_PRIVACY=personal`, now set in `wrangler.jsonc`, keeps names, contacts, addresses, dates and numbers. 「田中さん」 used to be stored as 「[人名]さん」, and a note on health or income was held and never found. Credentials and payment card numbers are still removed; paths, pod names, image digests and `Token: false` are no longer taken for one. A deployment that others read should delete the variable.
 - Conversation turns are kept for good unless a session sets `retentionDays`; the default was 7 days.
 - `recall` over MCP also returns what matched too weakly to count as an answer, in `context`. It used to say nothing about it unless asked with `fill`.
 
