@@ -910,7 +910,7 @@ The same Japanese development sets were stored under the strict rules and under 
 | `jqara`     | 0.675 to 0.690               | 0.855 to 0.855                   | 2, 2                    | 99 of 6,208                   |
 | `k8s`       | 0.291 to 0.218               | 0.364 to 0.327                   | 0, 2                    | 163 of 3,345                  |
 
-`k8s` lost four admitted answers and two in all. Three of the losses were traced: the pieces that hold the answers are stored whole. In one, a neighbouring piece that used to be held took the place of the answer; in the other two, the score fell slightly below the line for admission. The other loss was not traced. In 543,343 lines of work logs, the personal rules remove something from 435: 233 are encrypted messages, and the rest are keys mixed with long names that only look like one. The numbers with the models are not measured. Neither is whether agents answer better, or worse, with the context they now get.
+`k8s` lost four admitted answers and two in all. Three of the losses were traced: the pieces that hold the answers are stored whole. In one, a neighbouring piece that used to be held took the place of the answer; in the other two, the score fell slightly below the line for admission. The other loss was not traced. In 543,343 lines of work logs, the personal rules remove something from 487: 233 are encrypted messages, and the rest are keys mixed with long names that only look like one. The numbers with the models are not measured. Neither is whether agents answer better, or worse, with the context they now get.
 
 ## Round 8
 

@@ -343,9 +343,22 @@ const readable = (m: string) =>
         x,
       ),
     );
-/** What stands where a secret would: `false`, `<your token>`, `${TOKEN}`, `...`, the path of its file, or code that reads it. */
-const PLACEHOLDER =
-  /^(?:\\?["'`])?(?:(?:true|false|null|none|nil|undefined|present|absent|prefixed)(?![\w-])|<[^<>\s]*>|<(?:your|my)(?![\w-])|\.{3}|(?:~|\.{1,2})\/[\w.]|\/[a-z][a-z.-]+\/|\$\(|\$\{\w+\}|\$\{\{|\$\w+(?![^\s"'`,;)}\\])|&?(?:str|String|string)(?![\w-])|&?[a-z_]+(?:(?:::|\.)[a-z_]+)+\(|&?[a-z_]+(?:::|\(\)|<&?[a-z]+>))/i;
+/**
+ * What stands where a secret would: `false`, `<token>`, `${TOKEN}`, `...`, the path of its file, or code that reads it. The
+ * whole value must be one: a password may well start with `false` or `$`.
+ */
+const PLACEHOLDER = new RegExp(
+  String.raw`^[\\"'${"`"}]*(?:` +
+    [
+      "true|false|null|none|nil|undefined|present|absent|prefixed",
+      String.raw`<[a-z _-]*>|<(?:your|my)|\.{3}`,
+      String.raw`\$\([a-z]+|\$\{\{|\$\{\w+\}|\$\w+`,
+      String.raw`(?:(?:~|\.{1,2})\/|\/[a-z.-]+\/)[a-z._/-]+`,
+      String.raw`(?=.*(?:::|\(\)|<&|<str|\.[a-z_]+\())&?[a-z_]+(?:(?:::|\.)[a-z_]+|\(\)|<&?[a-z]+>|\([\\"'a-z_]*)*`,
+    ].join("|") +
+    String.raw`)[\\"'${"`"},;:.)}\]>]*$`,
+  "i",
+);
 /** A file or a function named after a token: the characters of a real one are random and hold digits or capitals. */
 const NAMED = /^(?:hf|npm)_[a-z_.-]+$/;
 /**
