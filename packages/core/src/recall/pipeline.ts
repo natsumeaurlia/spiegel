@@ -1785,8 +1785,7 @@ export async function recall(
             if (!known.has(x)) {
               x.rerank_logit = second!.logits.get(x.id)!;
               x.score = 0;
-              items.push(x);
-              candidates.push(x);
+              join(x);
               known.add(x);
             }
             drilled.delete(x.id);

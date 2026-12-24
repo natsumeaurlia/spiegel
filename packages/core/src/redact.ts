@@ -27,6 +27,8 @@ export interface PrivacyResult {
 
 /** Longer text is cut before checking, so one request cannot make the check slow. */
 export const PRIVACY_MAX_INPUT = 20_000;
+/** The few rules of a personal memory read a whole message of a session; anything longer is held, never cut. */
+const PERSONAL_MAX_INPUT = 200_000;
 
 type Rule = [
   kind: string,
@@ -399,7 +401,7 @@ const PERSONAL_RULES: readonly Rule[] = [
   // Forty characters of base64 with a slash: the secret half of an AWS key.
   [
     "secret",
-    /(?<![\w+/.-])(?=[^/]*\/)(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{40}(?![\w+/=.-])/g,
+    /(?<![\w+/.-])(?=[A-Za-z0-9+]*\/)(?=[A-Za-z0-9+/]*\d)[A-Za-z0-9+/]{40}(?![\w+/=.-])/g,
     (m) => (readable(m) ? m : SECRET),
   ],
 ];
@@ -637,8 +639,12 @@ function asWritten(input: string, folded: string, out: string) {
 
 function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
   const found: Record<string, number> = {};
+  if (terms?.personal && text.length > PERSONAL_MAX_INPUT)
+    throw Error("PRIVACY_HOLD");
   const input =
-    text.length > PRIVACY_MAX_INPUT ? text.slice(0, PRIVACY_MAX_INPUT) : text;
+    !terms?.personal && text.length > PRIVACY_MAX_INPUT
+      ? text.slice(0, PRIVACY_MAX_INPUT)
+      : text;
   const homes = new Set<string>();
   const folded = fold(input);
   if (terms?.personal) {

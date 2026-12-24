@@ -55,7 +55,7 @@ All of them are additive and idempotent. Running `spiegel deploy` again, or `wra
 
 Both Wrangler configs set `SPIEGEL_PRIVACY` to `personal`: names, contacts, dates and numbers are stored as written, and only credentials, payment card numbers and the private terms you list are removed. Delete the variable when others read the memory. Anything but `personal` means the strict rules. The CLI follows the same variable, or `privacy` in its config file, and is personal by default.
 
-Conversation turns are kept for good unless a session sets `retentionDays`. Twelve coding sessions took about 1.1 MB of D1 each with tool output and 0.6 MB without, vectors not counted. D1 holds at most 10 GB per database on the paid plan and 500 MB on the free plan (checked 2026-12-24), so that is about 9,000 or 450 such sessions with tool output. Spiegel does not warn or delete when the database fills up; writes then fail. Watch the size in the Cloudflare dashboard.
+Conversation turns are kept for good unless a session sets `retentionDays`. A message of more than 20,000 characters is stored as several turns; only the arguments of tool calls are still shortened beyond that length. Twelve coding sessions took about 1.1 MB of D1 each with tool output and 0.6 MB without, vectors not counted. D1 holds at most 10 GB per database on the paid plan and 500 MB on the free plan (checked 2026-12-24), so that is about 9,000 or 450 such sessions with tool output. Spiegel does not warn or delete when the database fills up; writes then fail. Watch the size in the Cloudflare dashboard.
 
 ## Progressive vNext cell rollout (`SPIEGEL_CELL_MODE`)
 

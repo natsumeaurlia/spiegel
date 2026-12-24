@@ -7,6 +7,8 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 ### A personal memory keeps what it is told
 
 - `SPIEGEL_PRIVACY=personal`, now set in `wrangler.jsonc`, keeps names, contacts, addresses, dates and numbers. 「田中さん」 used to be stored as 「[人名]さん」, and a note on health or income was held and never found. Credentials and payment card numbers are still removed; paths, pod names, session IDs, image digests and `Token: false` are no longer taken for one. `spiegel index-git` and the CLI follow the same rules. A deployment that others read should delete the variable.
+- A message of a session longer than 20,000 characters is kept whole in a personal memory, as several turns in a row (`id`, `id#2`, …). Under the strict rules the middle is still left out, and in both so are the arguments of tool calls beyond that length.
+- With `contextTokens`, a scope of more than 400 short memories gives all the texts beside a hit, and a passage the judge lets in is no longer listed twice.
 - Conversation turns are kept for good unless a session sets `retentionDays`; the default was 7 days. A session that exists keeps the end it was created with, also for turns added later; to keep those too, set `retention_days = 0` in `sp_sessions` and `expires_at = NULL` in `sp_session_turns` and `sp_session_seen`.
 - `recall` over MCP also returns what matched too weakly to count as an answer, in `context`. It used to say nothing about it unless asked with `fill`.
 

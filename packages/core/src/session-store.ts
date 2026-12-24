@@ -454,6 +454,20 @@ function trimHeadTail(
   }
   return headPart + OMITTED + tailPart;
 }
+/** A text as parts of at most 18,000 characters that end with a line where they can. */
+function pieces(text: string) {
+  if (text.length <= SESSION_MAX_STORED) return [text];
+  const out: string[] = [];
+  let from = 0;
+  while (text.length - from > SESSION_MAX_STORED) {
+    const nl = text.lastIndexOf("\n", from + 17_999),
+      to = nl >= from + 9000 ? nl + 1 : clipEnd(text, from + 18_000);
+    out.push(text.slice(from, to));
+    from = to;
+  }
+  out.push(text.slice(from));
+  return out;
+}
 const toolCalls = (json: string) => JSON.parse(json) as SessionToolCall[];
 function target(args: unknown) {
   let a = args;
@@ -1865,7 +1879,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       }
     }
     const scrubLong = (s: string) => {
-      if (s.length <= SESSION_MAX_STORED)
+      if (s.length <= SESSION_MAX_STORED || terms.personal)
         return { ...scrubbed(s), truncated: false };
       // Scrub head and tail windows separately at safe boundaries so secrets split by the cut never leak.
       const hEnd = clipEnd(s, 18_000);
@@ -2103,7 +2117,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       }
       return { text: serialized, state, truncated };
     };
-    const prepared = input.map((m) => {
+    const whole = input.map((m) => {
       const content = scrubLong(m.content);
       const output = scrubLong(m.output);
       const calls = scrubCalls(m.calls);
@@ -2130,6 +2144,23 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         state,
         truncated,
       };
+    });
+    // A personal memory keeps every word. A turn holds 20,000 characters, so a longer message takes several in a row, cut
+    // after the secrets are out.
+    const prepared = whole.flatMap((m) => {
+      const contents = pieces(m.content.text),
+        outputs = pieces(m.output.text);
+      return Array.from(
+        { length: Math.max(contents.length, outputs.length) },
+        (_, i) => ({
+          ...m,
+          id: i ? m.id + "#" + (i + 1) : m.id,
+          first: !i,
+          content: { ...m.content, text: contents[i] ?? "" },
+          output: { ...m.output, text: outputs[i] ?? "" },
+          calls: i ? { ...m.calls, text: "[]" } : m.calls,
+        }),
+      );
     });
     const at = sql`s.scope_key=${key} AND s.session_id=${req.sessionId}`;
     check(
@@ -2160,7 +2191,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         ),
         stmt(
           "session.seen",
-          sql`SELECT t.client_msg_id id FROM sp_sessions s CROSS JOIN sp_session_turns t ON t.session_pk=s.id WHERE ${at} AND t.client_msg_id IN ${ids(input.map((m) => m.id))} UNION SELECT k.client_msg_id id FROM sp_sessions s CROSS JOIN sp_session_seen k ON k.session_pk=s.id WHERE ${at} AND k.client_msg_id IN ${ids(input.map((m) => m.id))}`,
+          sql`SELECT t.client_msg_id id FROM sp_sessions s CROSS JOIN sp_session_turns t ON t.session_pk=s.id WHERE ${at} AND t.client_msg_id IN ${ids(prepared.map((m) => m.id))} UNION SELECT k.client_msg_id id FROM sp_sessions s CROSS JOIN sp_session_seen k ON k.session_pk=s.id WHERE ${at} AND k.client_msg_id IN ${ids(prepared.map((m) => m.id))}`,
           "visible",
         ),
       ]);
@@ -2176,9 +2207,9 @@ export function sessions(d: SpiegelDeps): SessionsApi {
       const result: SessionAppendResult = {
         sessionId: req.sessionId,
         scope: key,
-        inserted: fresh.length,
-        skipped: input.length - fresh.length,
-        held: fresh.filter((m) => m.state === "held").length,
+        inserted: fresh.filter((m) => m.first).length,
+        skipped: input.length - fresh.filter((m) => m.first).length,
+        held: fresh.filter((m) => m.first && m.state === "held").length,
         lastSeq: s.last_seq,
         flushed: false,
         retained: 0,

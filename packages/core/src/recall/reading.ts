@@ -226,7 +226,8 @@ async function beside(
 ): Promise<{ rows: Beside[]; all: boolean }> {
   const time = now(d),
     scopes = r.scope ?? keys(p),
-    size = sql`(SELECT sum(tokens) FROM sp_scope_stats WHERE scope_key IN ${ids(scopes)})`,
+    // A scope of more records than one recall reads does not fit, however short they are.
+    size = sql`(SELECT iif(sum(docs)>${ROWS},9e15,sum(tokens)) FROM sp_scope_stats WHERE scope_key IN ${ids(scopes)})`,
     // Index terms count a little fewer than a reader's tokens (1.07 to 1.24 in the stores measured).
     fits = whole ? room : 0,
     allowed = and(

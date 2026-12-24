@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { sqlite } from "../src/drivers/sqlite";
+import { createSpiegel } from "../src/api";
 import { defaultPrivacy, keysetPolicy } from "../src/policy";
 import { redactSourceRef, redactText } from "../src/redact";
 import { recall } from "../src/recall/pipeline";
@@ -157,3 +158,60 @@ test("turns stay for good, with names, and a session may still set an end", asyn
   expect((await api.get(p, "short"))?.session.retentionDays).toBe(1);
   expect((await api.search(p, { query: "田中さん" })).hits.length).toBe(2);
 });
+
+test("a long message is kept word for word, once, and without the key at a cut", async () => {
+  const d = await deps(),
+    api = sessions(d),
+    line = "これは長い記録の一行です。\n",
+    key = "sk-abcdefghijklmnop1234",
+    head = line.repeat(Math.floor(17_990 / line.length)),
+    content =
+      head + "x".repeat(17_990 - head.length) + key + line.repeat(3000) + "終",
+    append = () =>
+      api.append(p, {
+        scope: "me",
+        sessionId: "long",
+        turnEnd: true,
+        messages: [
+          { id: "1", role: "user", content },
+          { id: "2", role: "tool", toolName: "cat", toolOutput: content },
+        ],
+      });
+  expect(await append()).toMatchObject({ inserted: 2, skipped: 0 });
+  expect(await append()).toMatchObject({ inserted: 0, skipped: 2 });
+  const turns = (await api.get(p, "long", { limit: 200 }))!.turns,
+    want = content.replace(/x*sk-abcdefghijklmnop1234/, "");
+  const joined = (role: string) =>
+    turns
+      .filter((t) => t.role === role)
+      .map((t) => t.content + t.toolOutput)
+      .join("");
+  for (const role of ["user", "tool"]) {
+    expect(joined(role)).not.toContain("abcdefghijklmnop");
+    expect(joined(role).replace(/x*\[秘密値\]/, "")).toBe(want);
+  }
+  expect(turns.every((t) => t.content.length <= 20_000)).toBe(true);
+  expect(turns.filter((t) => t.turnEnd).length).toBe(1);
+  await api.flush(p, "long", { force: true });
+  expect((await api.search(p, { query: "終" })).hits.length).toBeGreaterThan(0);
+});
+
+test("a scope of many short notes still gives the notes beside a hit", async () => {
+  const d = await deps(),
+    api = createSpiegel(d);
+  for (let i = 0; i < 410; i++)
+    await api.retain(p, {
+      scope: "me",
+      body: i === 408 ? "灯台の点検は青い札" : "メモ " + i,
+      extractFacts: false,
+      source: { ref: "notes", seq: i },
+    } as never);
+  const r = await api.recall(p, {
+    query: "灯台の点検",
+    scope: ["me"],
+    contextTokens: 15_000,
+  });
+  const seqs = r.passages!.map((x) => x.source_seq);
+  expect(seqs).toContain(406);
+  expect(seqs).toContain(409);
+}, 30_000);
