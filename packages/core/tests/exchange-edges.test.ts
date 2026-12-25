@@ -674,4 +674,6 @@ test("a language model's tokens are weighed by price in the budget a deployment 
   expect(languageTokens(s(2000, 3_000_000), 1000)).toBe(1000);
   // Fewer calls alone leave the token budget, and what it was sized for, as they were.
   expect(languageTokens(s(100, 10_000_000), 1000)).toBe(20_000);
+  // Raising the budget must not make language model calls cheap.
+  expect(languageTokens(s(6000, 30_000_000), 1000)).toBe(20_000);
 });
