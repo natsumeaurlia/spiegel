@@ -994,7 +994,7 @@ On `locomo_ja` the engine orders far better (MRR 0.667 against 0.543), so the ve
 
 Round 10 asked where the answers that are still missing get lost. Development questions only: 759 with an answer and 113 without, in Japanese, over the five sets of round 9. The databases were built again with `SPIEGEL_PRIVACY=personal`, as the deployed Worker stores memories, so the numbers cannot be compared with those of round 9. Vectors of `embeddinggemma-2` compared exactly, the local copy of `bge-reranker-base`, `clef-flash` on Workers AI, `limit: 8, fill: 8`, cut to 5,300 tokens. Intervals are 95% bootstrap intervals of the paired difference; the mean gives every set the same weight.
 
-A change was kept when the interval of the mean lay above zero, no set lost more than three questions and no more answerable questions stayed silent. All variants tried are listed.
+A change was kept when the interval of the mean lay above zero, no set lost more than three questions and no more answerable questions stayed silent. The values were chosen on the same questions the gains are measured on, so the gains are likely to be somewhat too high; `benchmarks/FREEZE.md` has the plan for questions nobody has opened. All variants tried are listed.
 
 ### Kept: the judge reads 24 candidates, and may give a document a second place
 
@@ -1002,38 +1002,41 @@ A change was kept when the interval of the mean lay above zero, no set lost more
 | ----------- | --: | ------: | -------: | --------------: | --------------------------- |
 | `jqara`     | 200 |   0.905 |    0.955 |           0.955 | +0.050 [+0.020, +0.085]     |
 | `xor`       | 200 |   0.990 |    0.990 |           0.990 | 0.000                       |
-| `k8s`       |  55 |   0.727 |    0.745 |           0.800 | +0.073 [+0.018, +0.145]     |
-| `locomo_ja` | 232 |   0.922 |    0.948 |           0.961 | +0.039 [+0.013, +0.069]     |
+| `k8s`       |  55 |   0.727 |    0.745 |           0.800 | +0.073 [+0.000, +0.164]     |
+| `locomo_ja` | 232 |   0.922 |    0.948 |           0.966 | +0.043 [+0.017, +0.073]     |
 | `funes_ja`  |  72 |   0.819 |    0.875 |           0.875 | +0.056 [+0.014, +0.111]     |
-| **Mean**    |     |   0.873 |    0.903 |       **0.916** | **+0.043 [+0.026, +0.064]** |
+| **Mean**    |     |   0.873 |    0.903 |       **0.917** | **+0.044 [+0.023, +0.067]** |
 
+- The last column was judged as the Worker sends it: six requests, so up to 7 passages in one when more than 24 are read (33 of the 70 `k8s` questions, 27 of 232 on `locomo_ja`). In every other run of this round a request held 4. The same engine with 4 has 0.916.
+- Memories without `context` hold the answer in 0.727 instead of 0.664 of the questions (+0.064 [+0.041, +0.089]), and 106 instead of 122 of the 759 stay silent.
 - `rerank.final.top` 8 to 24: +0.030 [+0.013, +0.048]. With 16 the gain was about half. Another weight of the judge (0.5, 0.85, 1.0) was worse by 0.007 to 0.010, so 0.7 stays. Both were measured on the databases of round 9. On `xor` four more of 50 questions without an answer get one (38 to 34 silent) and the MRR falls by 0.008 [-0.018, -0.001].
-- `rerank.final.again` 0.3: +0.013 [+0.003, +0.028] on top. In many of the questions still missed the judge had put the answer second or third, right behind another passage of the same document, and the rule of one memory for each source dropped it. 0.5 gave the same within one question. No rule at all (`dedupe: "none"`) gave +0.008 [-0.010, +0.026].
+- `rerank.final.again` 0.3: +0.013 [+0.003, +0.028] on top. In 8 of the 46 questions still missed the judge had put the answer second or third, 6 times behind another passage of the same document, and the rule of one memory for each source dropped it. All of the gain is on `k8s` and `locomo_ja`. 0.5 gave the same within one question. No rule at all (`dedupe: "none"`) gave +0.008 [-0.010, +0.026].
 - A memory shorter than 300 characters never gets a second place this way: the judge reads it between its neighbours, so it would be rewarded for their answer. That and the excerpt a passage leaves where the limit is reached came out of a review and changed no number of this table.
-- On `locomo_en`, in English, found@8 went from 0.935 to 0.948 (+0.013 [-0.017, +0.047]).
-- MRR of the mean: 0.759 to 0.786 (+0.027 [+0.008, +0.045]).
+- On `locomo_en`, in English, found@8 went from 0.935 to 0.944 (+0.009 [-0.026, +0.043]).
+- MRR of the mean: 0.759 to 0.787 (+0.028 [+0.008, +0.048]).
 
-### Kept: the English wording of the question
+### Kept as an exception: the English wording of the question
 
 A small model (`gemma-4-26b-a4b-it`) wrote the English wording of every question, in place of the model that calls the tool, and it went into `also`. "Right" is the share of questions with the answer among `memories`, without `context`.
 
-| Set         | Records           | Right          | First          | Silent without an answer | Silent with an answer | found@8        |
-| ----------- | ----------------- | -------------- | -------------- | ------------------------ | --------------------- | -------------- |
-| `xor`       | English           | 0.725 to 0.850 | 0.875 to 0.920 | 34 to 40 of 50           | 40 to 24 of 200       | 0.990 to 0.990 |
-| `funes_ja`  | English work logs | 0.639 to 0.792 | 0.639 to 0.750 |                          | 14 to 3 of 72         | 0.875 to 0.903 |
-| `k8s`       | both languages    | 0.691 to 0.764 | 0.527 to 0.582 | 13 to 13 of 15           | 1 to 0 of 55          | 0.800 to 0.818 |
-| `locomo_ja` | Japanese          | 0.716 to 0.733 | 0.750 to 0.750 |                          | 49 to 46 of 232       | 0.961 to 0.948 |
-| `jqara`     | Japanese          | 0.835 to 0.815 | 0.765 to 0.740 | 5 to 6 of 48             | 2 to 7 of 200         | 0.955 to 0.945 |
+| Set         | Records           | Right          | Memories returned | First          | Silent without an answer | Silent with an answer | found@8        |
+| ----------- | ----------------- | -------------- | ----------------- | -------------- | ------------------------ | --------------------- | -------------- |
+| `xor`       | English           | 0.725 to 0.850 | 1.5 to 1.4        | 0.875 to 0.920 | 34 to 40 of 50           | 40 to 24 of 200       | 0.990 to 0.990 |
+| `funes_ja`  | English work logs | 0.639 to 0.792 | 1.7 to 3.5        | 0.639 to 0.750 |                          | 14 to 3 of 72         | 0.875 to 0.903 |
+| `k8s`       | both languages    | 0.727 to 0.745 | 4.0 to 5.3        | 0.527 to 0.509 | 13 to 13 of 15           | 1 to 0 of 55          | 0.800 to 0.836 |
+| `locomo_ja` | Japanese          | 0.711 to 0.716 | 1.5 to 1.6        | 0.750 to 0.746 |                          | 49 to 49 of 232       | 0.966 to 0.953 |
+| `jqara`     | Japanese          | 0.835 to 0.815 | 5.4 to 5.1        | 0.765 to 0.740 | 5 to 6 of 48             | 2 to 7 of 200         | 0.955 to 0.945 |
 
-The answer came first in 0.748 instead of 0.711 of the questions (+0.037 [+0.005, +0.069]); found@8 moved by +0.005 [-0.022, +0.031]. It helps where the records are in English and costs a little where all are in Japanese, so the tool asks for it unless the caller knows the language of the records. The engine still makes no model call for it. A second wording in other terms was run on `k8s` and `funes_ja` only and gave +0.022 [-0.023, +0.073].
+This does not meet the rule above: found@8 moved by +0.008 [-0.020, +0.036], and five more answerable questions of `jqara` stay silent. It is kept because the share of right memories rises from 0.727 to 0.784 (+0.056 [+0.022, +0.089]) and 83 instead of 106 answerable questions stay silent in all. All of that comes from the two sets whose records are in English; where they are in Japanese it costs a little. So the tool asks for it unless the caller knows that the records are in the language of the question. Only the description of the tool changes, not the engine, which still makes no model call for it. A second wording in other terms was run on `k8s` and `funes_ja` only and gave +0.022 [-0.023, +0.073].
 
 ### Rejected
 
 - **A deeper candidate list** (100 vector hits, 120 candidates, 120 passages for the reranker): -0.010 [-0.025, +0.006]. `bge-reranker-base` gives a few of the additional passages high scores they do not deserve. With the 24 chosen by the sum of the places in the vector, reranker and fused lists instead of by score: -0.001 [-0.019, +0.017], better on `k8s` and worse on `jqara` and `xor`.
-- **A second reading by the judge** when the first finds nothing sure: 24 more passages would bring in at most 4 to 6 of the 759 answers, and 25% to 35% of the recalls would pay for it. Not built.
+- **A second reading by the judge** when the first finds nothing sure: 24 more passages would bring in 3 to 4 of the 759 answers where 25% to 34% of the recalls read on, 5 at 41% and 12 at 92%. Not built.
 - **Less weight on variety** (`mmr.lambda` 0.85 and 1): -0.004 and -0.005.
 - **More candidates of one document** (`select.perSource` 16 instead of 8): -0.006 [-0.016, +0.000]. The limit does drop the best vector hit of three questions, but what comes in with a higher one costs more.
 - **Fewer places for the best vector hits** (`retrieval.vectorPlaces` 0, 1, 2): -0.008, -0.006, -0.006. Three stay.
+- **Letting the judge admit any passage** instead of those it gives at least 0.02: no question changed on any metric.
 - **Taking out what the judge finds nothing in**, where it had found an answer elsewhere (`refuse` 0.04 to 0.3): found@8 +0.000 to +0.002. On `jqara` 4.4 instead of 5.4 memories came back. The review found that it took places from better passages of the same document, left such memories in `lanes` and could turn `status` to `abstained` beside an answer, so it was removed.
 
 ### What is still missing
