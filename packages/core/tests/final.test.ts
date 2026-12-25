@@ -224,6 +224,75 @@ test("the judge reads passages beside the opening of their document and picks th
   ).toBeGreaterThan(1);
 });
 
+test("a document gets a second place where the judge finds that another passage helps", async () => {
+  const query = "What is the notice period of the warehouse lease?",
+    ask = async (chances: [string, number][], more: object = {}) => {
+      const s = await boot((list) =>
+        list.map(
+          (x) => chances.find(([word]) => x.text.includes(word))?.[1] ?? 0.05,
+        ),
+      );
+      await leases(s);
+      const r = await s.ask(query, { dedupe: undefined, ...more });
+      return [...r.memories, ...(r.context ?? [])]
+        .filter((m) => m.source_ref === "Ashford")
+        .map((m) => m.body.slice(0, 8));
+    };
+  const two: [string, number][] = [
+    ["Clause 2", 0.9],
+    ["Clause 3", 0.6],
+  ];
+  for (const more of [{}, { fill: true }]) {
+    expect(await ask(two, more)).toEqual(["Clause 2", "Clause 3"]);
+    expect(await ask([["Clause 2", 0.9]], more)).toEqual(["Clause 2"]);
+    // Whoever asks for one of each gets one.
+    expect(await ask(two, { ...more, dedupe: "source" })).toEqual(["Clause 2"]);
+  }
+});
+
+test("a second passage without a place left becomes an excerpt, and short notes never take one", async () => {
+  const query = "What is the notice period of the warehouse lease?",
+    s = await boot((list) =>
+      list.map((x) =>
+        x.text.includes("Clause 2")
+          ? 0.9
+          : x.text.includes("Clause 3")
+            ? 0.6
+            : 0.05,
+      ),
+    );
+  await leases(s);
+  const [best] = (await s.ask(query, { dedupe: undefined, limit: 1 })).memories;
+  expect(best!.body).toStartWith("Clause 2");
+  expect(best!.supporting.some((x) => x.excerpt.startsWith("Clause 3"))).toBe(
+    true,
+  );
+  // The judge reads short notes between their neighbours, so it likes all three for the answer in one of them.
+  const short = await boot((list) =>
+    list.map((x) => (x.text.includes("Friday") ? 0.9 : 0.2)),
+  );
+  for (const [i, body] of [
+    "The warehouse floor has a shelf for cleaning tools.",
+    "The warehouse floor is cleaned every Friday.",
+    "The warehouse floor cleaners get a key.",
+  ].entries())
+    await short.add(body, "manual", i);
+  for (const ref of ["memo-a", "memo-b"])
+    await short.add(
+      `Whoever cleaned the warehouse floor signs ${ref}.`,
+      ref,
+      0,
+    );
+  const r = await short.ask("When is the warehouse floor cleaned?", {
+    dedupe: undefined,
+    fill: true,
+    limit: 3,
+  });
+  expect(
+    [...r.memories, ...r.context!].map((m) => m.source_ref).sort(),
+  ).toEqual(["manual", "memo-a", "memo-b"]);
+});
+
 test("the judge changes the order, never how much of a document is admitted", async () => {
   const run = async (read: Parameters<typeof boot>[0]) => {
     const s = await boot(read);

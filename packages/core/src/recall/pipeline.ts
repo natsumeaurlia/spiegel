@@ -150,6 +150,8 @@ const ruleEvidence = {
   R6: "rerank",
   R7: "judge",
 } as const;
+/** A body this short says little by itself, so the reranker and the judge read it between its neighbours. */
+const isShort = (m: { body: string }) => m.body.length < 300;
 const countTokens = (s?: string) => (s ? s.split(" ").length : 0);
 export interface SearchOptions {
   baseline?: (
@@ -1577,6 +1579,8 @@ export async function recall(
   /** What the second reading made of its chunks, and the judge of all it read. */
   let further: Second | null = null;
   const chanceOf = new Map<number, number>();
+  /** What the judge likes enough for a second place beside another passage of the same source. */
+  const liked = new Set<number>();
   /** The judge found no answer in what it read. */
   let refused = false;
   /** Who gave up a place, by which rule it was held, and who took it. */
@@ -1590,7 +1594,9 @@ export async function recall(
     !language &&
     c.languages?.ja?.passages &&
     mostlyJapanese(
-      candidates.slice(0, c.rerank.final?.top || 8).map((x) => x.m.body),
+      candidates
+        .slice(0, c.rerank.final?.top || defaults.rerank.final!.top)
+        .map((x) => x.m.body),
     )
   ) {
     explain.query.language = language = "ja";
@@ -1638,6 +1644,7 @@ export async function recall(
       fit: (m: Row) => boolean = () => true,
       count = (text: string) => Math.ceil(text.length * 0.75),
       most = c.rerank.max,
+      room = c.rerank.tokens,
     ) => {
       const pairs: { id: number; text: string }[] = [];
       let tokens = 0;
@@ -1654,10 +1661,9 @@ export async function recall(
             ? m.body
             : undefined;
         };
-        const context =
-          x.m.body.length < 300
-            ? frameTurn(x.m.body, adjacent(-1), adjacent(1))
-            : x.m.body;
+        const context = isShort(x.m)
+          ? frameTurn(x.m.body, adjacent(-1), adjacent(1))
+          : x.m.body;
         const text = scrub(d.privacy, t, x.m.title + "\n" + context);
         if (
           text.state === "held" ||
@@ -1674,7 +1680,7 @@ export async function recall(
         for (const span of windows) {
           const snippet = text.text.slice(...span),
             cost = count(snippet);
-          if (pairs.length < most && tokens + cost <= c.rerank.tokens) {
+          if (pairs.length < most && tokens + cost <= room) {
             tokens += cost;
             pairs.push({ id: x.id, text: snippet });
           }
@@ -1726,8 +1732,10 @@ export async function recall(
         weights,
         () => c.rerank.excerptChars,
         safe,
-        // By script, 24 full excerpts fit the limit, so none is left out for its length.
-        estimateQueryTokens,
+        undefined,
+        // They go out in several requests, so what one call of the reranker takes is no limit here.
+        Infinity,
+        Infinity,
       ).pairs)
         if (!texts.has(x.id)) texts.set(x.id, x.text);
       const read = line.filter((x) => texts.has(x.id));
@@ -1777,7 +1785,11 @@ export async function recall(
             (x) => Number.isFinite(x) && x >= 0 && x <= 1,
           ),
       );
-      for (const [i, x] of read.entries()) chanceOf.set(x.id, chances[i]!);
+      for (const [i, x] of read.entries()) {
+        chanceOf.set(x.id, chances[i]!);
+        // A short one went out between its neighbours, so what the judge liked may be theirs.
+        if (chances[i]! >= f.again! && !isShort(x.m)) liked.add(x.id);
+      }
       const known = new Set(candidates);
       if (trust) {
         for (const [i, x] of read.entries())
@@ -2228,22 +2240,31 @@ export async function recall(
           : { id, excerpt: s.body },
       );
   };
+  const isFull = () => out.memories.length + out.open_questions.length >= limit,
+    /** One memory speaks for its source, unless all are asked for or the judge finds that this one helps too. */
+    oneEach = (id: number) =>
+      req.dedupe === undefined ? !liked.has(id) : req.dedupe === "source";
   for (const x of selected) {
     if (emitted.has(x.id)) continue;
     const full = view(x.m),
       source = sourceKey(full.id, full.source_ref),
       prev = sources.get(source);
     if (prev && exchanges.has(x.id)) continue;
-    if (prev && req.dedupe !== "none") {
-      support(prev, x.id, full.body, full.authority, full.proposed_by);
+    const excerpt = () =>
+      support(prev!, x.id, full.body, full.authority, full.proposed_by);
+    if (prev && (oneEach(x.id) || (isFull() && req.dedupe !== "none"))) {
+      excerpt();
       continue;
     }
-    if (out.memories.length + out.open_questions.length >= limit) continue;
+    if (isFull()) continue;
     const v = fits(
       full,
       (!!x.rule && !admittedCount) || (req.abstain === "off" && !sources.size),
     );
-    if (!v) continue;
+    if (!v) {
+      if (prev && req.dedupe !== "none") excerpt();
+      continue;
+    }
     const companions = links
       .filter((e) => e.a === x.id || e.b === x.id)
       .flatMap((e) => {
@@ -2265,7 +2286,7 @@ export async function recall(
       denied_by: companions.filter((m) => m.kind === "denial").map((m) => m.id),
       supporting: [],
     };
-    sources.set(source, item);
+    if (!prev) sources.set(source, item);
     if (x.rule) {
       admittedSources.add(evidenceKey(full));
       admittedCount++;
@@ -2416,7 +2437,7 @@ export async function recall(
         source = sourceKey(full.id, full.source_ref);
       if (
         !anySource &&
-        (req.dedupe !== "none" || exchanges.has(x.id)) &&
+        (oneEach(x.id) || exchanges.has(x.id)) &&
         ctxSources.has(source)
       )
         return;

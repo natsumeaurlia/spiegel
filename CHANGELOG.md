@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### The judge reads more and says more
+
+- The judge reads the 24 best candidates instead of 8 (`rerank.final.top`). On five Japanese development sets the answer is among the first eight results in 0.903 instead of 0.873 of the questions. A judged recall takes 1.9 to 2.6 times as much of the daily search budget, so a day holds about half as many of them; `docs/deployment.md` has the numbers. `rerank.final.top: 8` goes back. An installation that still has `search_daily_tokens` 500,000 should raise it, because half of that no longer holds one reading of a long document.
+- A recall that does not set `dedupe` used to return one memory for each document or conversation, so a second passage was lost even when the judge liked it. It now returns one that the judge gives at least 0.3 (`rerank.final.again`; 0.903 to 0.916), unless it is shorter than 300 characters. `dedupe: "source"` still returns one for each.
+- The description of the MCP tool `recall` now asks for the English wording of a question in `also` unless the records are known to be in its language. Over English records the right memory was among those returned for 0.79 to 0.85 instead of 0.64 to 0.73 of the Japanese questions.
+
 ### A personal memory keeps what it is told
 
 - `SPIEGEL_PRIVACY=personal`, now set in `wrangler.jsonc`, keeps names, contacts, addresses, dates and numbers. 「田中さん」 used to be stored as 「[人名]さん」, and a note on health or income was held and never found. Credentials and payment card numbers are still removed; paths, pod names, session IDs, image digests and `Token: false` are no longer taken for one. `spiegel index-git` and the CLI follow the same rules. A deployment that others read should delete the variable.

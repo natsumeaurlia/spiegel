@@ -93,9 +93,10 @@ export const defaults: SpiegelConfig = {
       wordScore: "bm25",
     },
     final: {
-      top: 8,
+      top: 24,
       extra: 16,
       beside: true,
+      again: 0.3,
       weight: 0.7,
       openingChars: 400,
       budgetShare: 0.5,

@@ -401,6 +401,10 @@ export interface RecallRequest {
   abstain?: "calibrated" | "off";
   include?: { historical?: boolean; superseded?: boolean };
   asOf?: TimeInput;
+  /**
+   * `"source"` returns one memory for each document or conversation, `"none"` all that match. Unset returns one, and
+   * another only where the judge finds that it helps (`rerank.final.again`).
+   */
   dedupe?: "source" | "none";
   /** Include non-admitted candidates in a separate `context` tier (up to `limit` or this count). */
   fill?: boolean | number;
@@ -1610,6 +1614,12 @@ export interface SpiegelConfig {
       extra: number;
       /** Count only passages towards `extra` that are not among the leading candidates already. */
       beside?: boolean;
+      /**
+       * The probability from which a passage is shown although its document or conversation has a place already. Above 1
+       * every one keeps to a single place. A memory shorter than 300 characters never gets one this way, because the
+       * judge reads it between its neighbours. A recall that asks for `dedupe` itself gets what it asks for.
+       */
+      again?: number;
       /** Share of the order taken from its probability; the rest is the score of the passage's document. */
       weight: number;
       /** Characters of the document's opening shown beside a passage. */

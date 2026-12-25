@@ -343,15 +343,16 @@ test("in Japanese the judge finds no answer only when it read all that may be on
     expect(s.asked.flat().join()).not.toContain("三万円");
     expect(r.memories.map((m) => m.body)).toContain(digest);
   }
-  // Nor does the judge read more than the eight best.
-  const many = Array.from(
-      { length: 11 },
+  // Nor does the judge read more than the best few.
+  const { top } = defaults.rerank.final!,
+    many = Array.from(
+      { length: top + 3 },
       (_, i) => `倉庫の床の掃除は業者${i}に頼む。洗剤と手袋の料金は別に払う。`,
     ),
     s = await boot([...notes, ...many], refuse, { logit: () => 3 }),
-    r = await s.ask(query, { limit: 20 });
-  expect(s.asked[0]).toHaveLength(8);
-  expect(r.memories.length).toBeGreaterThan(8);
+    r = await s.ask(query, { limit: 50 });
+  expect(s.asked[0]).toHaveLength(top);
+  expect(r.memories.length).toBeGreaterThan(top);
   // Those the gate admitted are read first. One that stands above them may be left over.
   const best = "料金の支払いは毎月の末日に行う。",
     { rerank } = defaults,
@@ -375,6 +376,19 @@ test("in Japanese the judge finds no answer only when it read all that may be on
     };
   expect(await above(1.7)).toBeGreaterThan(0);
   expect(await above(-9)).toBe(0);
+});
+
+test("what one call of the reranker takes does not limit what the judge reads", async () => {
+  const { rerank } = defaults,
+    many = Array.from(
+      { length: rerank.final!.top + 3 },
+      (_, i) => `倉庫の床の掃除は業者${i}に頼む。洗剤と手袋の料金は別に払う。`,
+    ),
+    s = await boot([...notes, ...many], () => 0.5, {
+      config: { rerank: { ...rerank, tokens: 200 } },
+    });
+  await s.ask("倉庫の床の掃除を頼む業者の料金はいくら？");
+  expect(s.asked[0]).toHaveLength(rerank.final!.top);
 });
 
 test("a question of nothing but a time is answered by the dates and not by the judge", async () => {
