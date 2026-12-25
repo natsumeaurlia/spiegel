@@ -47,6 +47,37 @@ benchmarks/amb/calibrate.py TAG
 
 It fits the reranker's probability scale (`shift`, `temp`), `accept` and `floor` on the memory benchmarks and writes `benchmarks/calibration/bge-reranker-base.json`, named by the calibration key (the model name after its last `/`). Copy the printed values into `defaults.calibration` in `packages/core/src/settings.ts`. `margin`, `band` and `near` are chosen on the development split, not fitted.
 
+## Round 10 held-out results: questions in Japanese
+
+Freeze in `benchmarks/FREEZE.md` (core SHA-256 `0c2a71fea5bc`), `@cf/google/embeddinggemma-2` and `@cf/cloudflare/clef-flash` on Workers AI, a local copy of `bge-reranker-base` (`scale: "logit"`), no model call when storing, unlimited search budget, `limit: 8, fill: 8`, the reply cut at 5,300 tokens. The baseline is the engine of round 9 (`3253e2b`). Each system ran once. The questions of `jqara`, `xor` and `k8s` had never been opened. `locomo_ja` is a new translation of eight LoCoMo conversations: the English originals of three of them belong to the development split of rounds 1 to 5 and those of the other five ran as held-out questions of v2. Brackets hold 95% bootstrap intervals of the paired difference; the mean gives every set the same weight.
+
+| found@8                                |   n | Round 9 |  Round 10 | Difference              | Up / down | Round 10 with the English wording |
+| -------------------------------------- | --: | ------: | --------: | ----------------------- | --------- | --------------------------------: |
+| `jqara`, Japanese passages             | 200 |   0.890 |     0.935 | +0.045 [+0.015, +0.080] | 10 / 1    |                             0.930 |
+| `xor`, English paragraphs              | 200 |   0.975 |     0.975 | 0.000                   | 0 / 0     |                             0.975 |
+| `k8s`, documentation in both languages |  57 |   0.737 |     0.807 | +0.070 [+0.000, +0.158] | 5 / 1     |                             0.895 |
+| `locomo_ja`, conversations in Japanese | 400 |   0.895 |     0.938 | +0.043 [+0.018, +0.068] | 22 / 5    |                             0.935 |
+| **Mean**                               |     |   0.874 | **0.914** | +0.039 [+0.018, +0.064] |           |                             0.934 |
+
+- By the rule set before the run round 10 is better than round 9. The gain on the development questions was +0.044. Without `locomo_ja` the mean goes from 0.867 to 0.906 (+0.038 [+0.011, +0.070]). On `locomo_ja` the conversations of the English development split gain as much (0.907 to 0.947, 150 questions) as the others (0.888 to 0.932, 250 questions).
+- The numbers belong to commit `3dfc11f`. A later fix, which keeps a document that mentions a deprecation findable, was measured on development questions only.
+- The answer is among `memories`, without `context`, in 0.720 instead of 0.673 of the questions (+0.047 [+0.018, +0.079]). MRR: 0.765 to 0.795 (+0.030 [+0.009, +0.054]). On `xor` it falls by 0.010 [-0.020, -0.003].
+- Of the 113 questions without an answer 53 stay silent, as many as before. Of the 857 with an answer 151 stay silent instead of 167.
+- **English wording in `also`.** The answer is among `memories` in 0.786 instead of 0.720 (+0.066 [+0.033, +0.101]): on `xor` 0.830 instead of 0.660, on `k8s` 0.754 instead of 0.667, on the Japanese sets level. found@8 of the mean: +0.020 [-0.003, +0.044]. By the rule set before the run the description of the MCP tool keeps asking for it. A small model wrote the wordings here; the model that calls the tool was not measured.
+- No set holds memories stored as sessions.
+
+Hindsight 1.4.1 in its strongest setup of the development runs (`bge-m3`, `bge-reranker-v2-m3`, chunks of 800 characters, all local) on the same questions:
+
+|                                     |   n | Hindsight | Round 10 | Hindsight against round 10 |
+| ----------------------------------- | --: | --------: | -------: | -------------------------- |
+| `k8s`, found@8                      |  57 | **0.965** |    0.807 | +0.158 [+0.070, +0.263]    |
+| `locomo_ja`, found@8                | 400 |     0.955 |    0.938 | +0.018 [-0.010, +0.045]    |
+| `locomo_ja`, the answer comes first | 400 |     0.723 |    0.770 | -0.048 [-0.092, -0.003]    |
+| `locomo_ja`, right answers          | 400 |     0.725 |    0.718 | -                          |
+
+- On long technical documentation Hindsight is ahead. Against the arm with the English wording (0.895) its lead is +0.070 [-0.018, +0.175] and not established. On conversations the two are level. Its reranker is not in the catalogue of Workers AI.
+- Right answers: `gpt-oss-120b` answered from the results of each system and `deepseek-v4.1-flash` compared the answer with the reference. Round 9 has 0.695; round 10 is ahead of it by +0.022 [-0.010, +0.052] and behind Hindsight by 0.007 [-0.030, +0.048], so neither difference is established. The results of Hindsight held 5,182 tokens a question, those of round 10 4,627.
+
 ## Round 6 held-out results: the judge on documents
 
 Freeze in `benchmarks/FREEZE.md` (core SHA-256 `ab60fb89aacd` at the run), `@cf/google/embeddinggemma-2` and `@cf/cloudflare/clef-flash` on Workers AI, a local copy of `bge-reranker-base` (`scale: "logit"`), no model call when storing, unlimited search budget. The questions are 300 of LegalBench-RAG about contracts that neither LegalBench-RAG mini nor any development question uses, over the full bank of 714 documents. They ran once with the judge (`docs/architecture.md`) and once without it, scored by the scorer of the benchmark with the reply cut at 4,096 tokens.
