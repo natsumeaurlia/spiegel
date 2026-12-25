@@ -994,7 +994,7 @@ On `locomo_ja` the engine orders far better (MRR 0.667 against 0.543), so the ve
 
 Round 10 asked where the answers that are still missing get lost. Development questions only: 759 with an answer and 113 without, in Japanese, over the five sets of round 9. The databases were built again with `SPIEGEL_PRIVACY=personal`, as the deployed Worker stores memories, so the numbers cannot be compared with those of round 9. Vectors of `embeddinggemma-2` compared exactly, the local copy of `bge-reranker-base`, `clef-flash` on Workers AI, `limit: 8, fill: 8`, cut to 5,300 tokens. Intervals are 95% bootstrap intervals of the paired difference; the mean gives every set the same weight.
 
-A change was kept when the interval of the mean lay above zero, no set lost more than three questions and no more answerable questions stayed silent. The values were chosen on the same questions the gains are measured on, so the gains are likely to be somewhat too high; `benchmarks/FREEZE.md` has the plan for questions nobody has opened. All variants tried are listed.
+A change was kept when the interval of the mean lay above zero, no set lost more than three questions and no more answerable questions stayed silent. The values were chosen on the same questions the gains are measured on, so the gains are likely to be somewhat too high; on the held-out questions found@8 rose from 0.874 to 0.914 (`docs/benchmarks.md`). All variants tried are listed.
 
 ### Kept: the judge reads 24 candidates, and may give a document a second place
 
@@ -1039,6 +1039,15 @@ This does not meet the rule above: found@8 moved by +0.008 [-0.020, +0.036], and
 - **Letting the judge admit any passage** instead of those it gives at least 0.02: no question changed on any metric.
 - **Taking out what the judge finds nothing in**, where it had found an answer elsewhere (`refuse` 0.04 to 0.3): found@8 +0.000 to +0.002. On `jqara` 4.4 instead of 5.4 memories came back. The review found that it took places from better passages of the same document, left such memories in `lanes` and could turn `status` to `abstained` beside an answer, so it was removed.
 
+### After the held-out run: a passage that mentions a deprecation was hidden
+
+The best vector hit of one `k8s` question never became a candidate. An imported text of less than 800 characters was marked as a historical record, and left out of every recall that does not ask for history, when it contained "deprecated", "replaced by", 「廃止された」 or 「廃止した」 anywhere. 65 passages of `jqara`, `xor` and `k8s` were hidden that way, and with them the answers to 4 of the 455 questions. 「未定義」 (undefined) also counted as 「未定」 (undecided). Now the text has to say it of itself: a status line, a paragraph that begins with "Superseded by", "Historical record only", 「この決定は…に置き換えられた」. The six historical records of PrecisionMemBench all say "Historical record only" and stay marked; the benchmark itself did not run again.
+
+With the rule applied to the stored development sets found@8 of the three goes from 0.915 to 0.921 (+0.006 [-0.005, +0.022]; three questions gained, two lost on `jqara`, where passages that are visible again took the places). It is a fix, not a tuning step. Two ideas for `k8s` were tried afterwards and rejected:
+
+- **Two embedding models in one vector** (round 9) with the judge of this round: `k8s`, `xor` and `locomo_ja` -0.000 [-0.025, +0.024]. The vectors alone had the answer of `k8s` among the first 30 in 0.909 instead of 0.818 of the questions, but what came in was not what the reranker put on top.
+- **Smaller passages** (600 or 800 units instead of 1,200) on `k8s`: 0.764 instead of 0.818 (-0.055 [-0.127, +0.018] and [-0.127, +0.000]).
+
 ### What is still missing
 
-On `k8s` the answer to 8 of the 55 questions never becomes a candidate: for all but one of them the vectors rank it 26th to 202nd. On `funes_ja` it is 7 of 72. The sets are small, so differences of a few questions on one of them say little.
+On `k8s` the answer to 8 of the 55 questions never becomes a candidate: for seven of them the vectors rank it 26th to 202nd, one is the hidden passage above. On `funes_ja` it is 7 of 72. The sets are small, so differences of a few questions on one of them say little.

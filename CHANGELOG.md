@@ -10,6 +10,10 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 - A recall that does not set `dedupe` used to return one memory for each document or conversation, so a second passage was lost even when the judge liked it. It now returns one that the judge gives at least 0.3 (`rerank.final.again`; 0.903 to 0.917), unless it is shorter than 300 characters. `dedupe: "source"` still returns one for each.
 - The description of the MCP tool `recall` now asks for the English wording of a question in `also` unless the records are known to be in its language. Over English records the right memory was among those returned for 0.79 to 0.85 instead of 0.64 to 0.73 of the Japanese questions.
 
+### A document that mentions a deprecation is found again
+
+- An imported text of less than 800 characters that contained "deprecated", "replaced by" or 「廃止した」 anywhere was stored as a historical record, and recall left it out unless asked for history. Now only a text that says this of itself is one, for example "Status: superseded" or 「この決定は廃止された」. Memories stored before keep their mark; revise those that are wrong with `lifecycle: "current"`.
+
 ### A personal memory keeps what it is told
 
 - `SPIEGEL_PRIVACY=personal`, now set in `wrangler.jsonc`, keeps names, contacts, addresses, dates and numbers. 「田中さん」 used to be stored as 「[人名]さん」, and a note on health or income was held and never found. Credentials and payment card numbers are still removed; paths, pod names, session IDs, image digests and `Token: false` are no longer taken for one. `spiegel index-git` and the CLI follow the same rules. A deployment that others read should delete the variable.

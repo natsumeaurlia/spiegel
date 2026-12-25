@@ -307,12 +307,27 @@ export function withoutNames(
     .replace(/\s+/g, " ")
     .trim();
 }
-// The state changes only when the text speaks of the record itself. "We replaced X with Y" and "previously" describe
-// a current decision, while "replaced by" and "historical record" say this record is no longer the guidance.
-const historical =
-  /historical record|\b(?:status|state)\s*[:=]\s*(?:historical|superseded|deprecated)|\b(?:replaced|superseded|succeeded|obsoleted)\s+by\b|\bno longer (?:active|used|valid|current|in use|the case)|\bdeprecated\b|\bobsolete\b|に置き換え(?:られ|済)|廃止(?:され|済|した)|已(?:弃用|废弃|被取代|被替换)|被\S{1,12}(?:取代|替换)|substitu[ií]d[oa] por|obsolet[oa]|descontinuad[oa]/i;
+// The state changes only when the text says it of itself, because a recall leaves historical records out. "The adapter is
+// deprecated" and 「旧システムは廃止した」 are facts of today about something else, and have to be found. A heading or a
+// list item with such a word sorts what stands below or beside it, as in a changelog, and one at the start of a wrapped
+// line belongs to the sentence before it.
+const historical = new RegExp(
+  [
+    /\bhistorical record(?: only\b|\s*[:：])/,
+    /\b(?:status|state)\s*[:=][\s*_]*(?:historical|superseded|deprecated|obsolete)\b/,
+    /(?<![^\n]\n)^[ \t>]*(?:[*_]{1,3}|[[(])?(?:(?:replaced|superseded|obsoleted) by\b|(?:deprecated|obsolete|superseded|廃止|失効|旧版)(?:済み?)?[\s*_\])!.。]*$)/,
+    /\bthis (?:document|page|note|record|decision|guide|proposal|plan|memo|article|adr|rfc|runbook|spec|entry) (?:is|was|has been)(?: now)? (?:deprecated|obsolete|out of date|(?:replaced|superseded|obsoleted) by|no longer (?:active|used|valid|current|in use|maintained))\b/,
+    /(?:状態|ステータス)\s*[:：=]\s*(?:廃止|失効|旧版|置き換え済)/,
+    /(?:この|本)(?:文書|ドキュメント|ページ|記録|メモ|記事|資料|決定|案|計画|手順書?|ガイド)は[^。\n]{0,30}(?:廃止(?:され(?:た|ました|ている|ています)|済み?(?:です)?)|置き換え(?:られ(?:た|ました|ている|ています)|済み?(?:です)?)|失効(?:した|しました|している|しています)|無効です|古い内容です)\s*(?:[。.\n]|$)/,
+    /(?:此|本|该)(?:文档|页面|记录|决定|方案)已(?:弃用|废弃|被取代|被替换)/,
+    /\best[ea] (?:documento|página|nota|registro|decisão) (?:foi (?:substitu[ií]d[oa]|descontinuad[oa])|está obsolet[oa])/,
+  ]
+    .map((x) => x.source)
+    .join("|"),
+  "im",
+);
 const undecided =
-  /\bopen\s+questions?\b|\bundecided\b|\bunresolved\b|\bnot (?:yet )?decided\b|\bTBD\b|\bdebating\b|\b(?:status|state)\s*[:=]\s*open\b|未決|未定|検討中|待定|未决定|em aberto|n[aã]o decidid[oa]/i;
+  /\bopen\s+questions?\b|\bundecided\b|\bunresolved\b|\bnot (?:yet )?decided\b|\bTBD\b|\bdebating\b|\b(?:status|state)\s*[:=]\s*open\b|未決|未定(?!義)|検討中|待定|未决定|em aberto|n[aã]o decidid[oa]/i;
 export function lifecycleOf(text: string): Lifecycle {
   if (historical.test(text)) return "historical";
   if (undecided.test(text)) return "open_question";

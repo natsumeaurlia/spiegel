@@ -894,6 +894,28 @@ test("a note about a change stays current, and an imported document may say it i
   ).toBe("current");
 });
 
+test("an imported document that tells what was given up is found", async () => {
+  const f = await boot();
+  for (const [ref, body, query] of [
+    [
+      "ja",
+      "蔵書検索の旧システム「青葉」は 12 月に廃止した。",
+      "青葉はいつ廃止した？",
+    ],
+    [
+      "en",
+      "The Quokka exporter is deprecated. Pass --exporter=wombat.",
+      "Quokka exporter",
+    ],
+  ] as const) {
+    const { id } = await save(f, owner, body, "observation", {
+      source: { ref },
+    });
+    const r = await f.api.recall(owner, { query, scope: ["space"] });
+    expect(r.memories.map((m) => m.id)).toContain(id);
+  }
+});
+
 test("a timestamp beyond tomorrow is refused", async () => {
   const f = await boot();
   const at = (days: number) => f.now() + days * 86400_000;
