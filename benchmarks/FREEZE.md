@@ -120,3 +120,30 @@ The run was started once from the commit above and stopped after the first set i
 Change after the stop, not caused by a score: the switch `languages.ja.passages` (off by default) and tests. With the defaults the frozen behaviour is meant to be the same, which the unit tests cover and no benchmark run has confirmed. The later run uses core source SHA-256 `231174057ca6977858c58ce85009113ca0465c085f5ccfbb39931cf34d732dec` (`231174057ca6`), signature `928adb2afe276374f37724a0206fde7722388752e27751b831bec64de0eb8c8a`.
 
 Second change after the stop, not caused by a held-out score: an independent review of the development runs led to fixes in the engine and to `refuse` 0.04 instead of 0.1 (Round 7 of `benchmarks/TUNING.md`). The hashes of this section no longer describe the engine. The later run needs new ones, recorded here before it starts.
+
+# Benchmark Freeze (Round 10)
+
+This section freezes round 10 before its held-out questions are opened. The rules above stay: nothing under `packages/core/src/`, no migration and no retrieval default changes because of a held-out score.
+
+- Core source SHA-256, same method as above: `0c2a71fea5bc7d3c8f1013941d512995cbe899c22ad33876687592a94eda75f1` (`0c2a71fea5bc`, 55 files)
+- Core and migrations signature SHA-256, same method as above: `91cd6b89f1d54cc0f21954770a28bb1a54d096ccbf4ea3969448ffeb13d81521`
+- Baseline: commit `3253e2b`, the deployed engine. The held-out run that round 7 planned against `3622938` does not take place; this one uses up its questions.
+- Models: `@cf/google/embeddinggemma-2` (768 dimensions, neighbours compared exactly) and `@cf/cloudflare/clef-flash` on Workers AI, the reranker `BAAI/bge-reranker-base` as a local copy (`scale: "logit"`), rerank `on`, no model call when storing, `SPIEGEL_PRIVACY=personal`, unlimited search budget. The judge gets the requests of the Worker: six, or four passages each when that needs fewer.
+- Configuration: `defaults` in `packages/core/src/settings.ts`, unmodified
+
+| Set         | Questions in Japanese                   | With an answer | Without | SHA-256 of questions and corpus |
+| ----------- | --------------------------------------- | -------------: | ------: | ------------------------------- |
+| `jqara`     | over Japanese passages                  |            200 |      48 | `4af08ac9bfd2`, `0820f1f392a8`  |
+| `xor`       | over English paragraphs                 |            200 |      50 | `63a2d8ba12a9`, `62600992c8e8`  |
+| `k8s`       | over Japanese and English documentation |             57 |      15 | `3cb020075bd6`, `9df74a94ee74`  |
+| `locomo_ja` | over conversations in Japanese          |            400 |         | `a5838fdc1112`, `ad6bb3ce98a0`  |
+
+`locomo_ja` holds the eight LoCoMo conversations that no Japanese run used, translated by `gemma-4-26b-a4b-it` for this round, with 50 questions of each chosen by a hash. The English originals were used in round 8 to compare how much text a recall returns, so only the Japanese text and these questions are new. The other three are those of round 7. No set holds memories stored as sessions, so nothing here speaks for them.
+
+- Every arm runs once with `limit: 8, fill: 8`: the baseline, the frozen engine, and the frozen engine with the English wording of each question in `also`, written by `gemma-4-26b-a4b-it` in place of the calling model. A second pass repeats requests that failed; an arm counts only when no question was degraded or left without its judge.
+- Primary metric: found@8 of the filled list, which is what the MCP tool returns, as the mean of the four sets. The engine counts as better only when the 95% bootstrap interval of the paired difference to the baseline lies above zero. In a single set a difference of three questions or fewer is no difference.
+- Also reported: MRR, found@8 of the admitted memories alone (the primary metric round 7 named), silence with and without an answer.
+- Abstention: in development 4 fewer of 113 questions without an answer stayed silent. The change is not proposed for deployment when more than 8 fewer stay silent here, or when more questions with an answer stay silent, whatever the primary metric says.
+- `also`: the description of the tool keeps asking for the English wording only when the share of questions with the answer among `memories` is higher with it, with an interval above zero over the four sets, and found@8 is not lower with an interval below zero. Otherwise it goes back to the wording of the baseline.
+- Hindsight 1.4.1 in its strongest setup of the development runs (`bge-m3`, `bge-reranker-v2-m3`, chunks of 800 characters) answers `k8s` and `locomo_ja` once. The two count as level when the interval of the difference holds zero.
+- Answers: on the 400 questions of `locomo_ja` one model (`gpt-oss-120b`) answers from the first eight results of the baseline, the frozen engine and Hindsight, cut at 5,300 tokens, and another (`deepseek-v4.1-flash`) compares each answer with the reference without knowing whose it is. Questions without a verdict are counted and left out for all three.
