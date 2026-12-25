@@ -950,3 +950,42 @@ Round 8 asked what text a model should be given to answer from: how much, in whi
 - `memories` do not change: PrecisionMemBench gave the same memories for all 77 questions before and after (49 correct in this setup, which is not the published one).
 
 Whether models answer better with these texts is not known. More text is not the same as better answers, so no default of an existing call changed.
+
+## Round 9
+
+Round 9 began with a comparison that had not been made: the engine against the nearest vectors alone, both cut to eight hits and 5,300 tokens. Development questions only, vectors of `embeddinggemma-2` compared exactly, the local copy of `bge-reranker-base`, no judge.
+
+| Set         | Vectors alone, found@8 | Engine, found@8 | Difference              |
+| ----------- | ---------------------: | --------------: | ----------------------- |
+| `jqara`     |                  0.930 |           0.870 | +0.060 [+0.015, +0.105] |
+| `xor`       |                  0.995 |           0.980 | +0.015 [+0.000, +0.035] |
+| `k8s`       |                  0.727 |           0.636 | +0.091 [-0.036, +0.218] |
+| `locomo_ja` |                  0.819 |           0.823 | -0.004 [-0.056, +0.047] |
+
+On `locomo_ja` the engine orders far better (MRR 0.667 against 0.543), so the vectors cannot replace it. But the places left after the admitted memories went only to what the gate had refused and the reranker had not put below its floor. An admitted memory that was not shown, a second piece of a shown source and a near vector the reranker disliked were all lost.
+
+### Kept: places for the best vector hits
+
+`retrieval.vectorPlaces` 3, with admitted memories first in `context`. found@8 with `limit: 8, fill: 8`:
+
+| Set         |   n | Without the judge | Difference              | With the judge | Difference              |
+| ----------- | --: | ----------------- | ----------------------- | -------------- | ----------------------- |
+| `jqara`     | 200 | 0.870 to 0.890    | +0.020 [+0.000, +0.045] | 0.880 to 0.895 | +0.015 [-0.010, +0.040] |
+| `xor`       | 200 | 0.980 to 0.980    | 0.000                   | 0.980 to 0.980 | 0.000                   |
+| `k8s`       |  55 | 0.636 to 0.709    | +0.073 [-0.018, +0.182] | 0.673 to 0.709 | +0.036 [-0.036, +0.109] |
+| `locomo_ja` | 232 | 0.823 to 0.845    | +0.022 [+0.000, +0.047] | 0.841 to 0.866 | +0.026 [+0.000, +0.052] |
+| `funes_ja`  |  72 | 0.778 to 0.778    | 0.000                   | 0.792 to 0.792 | 0.000                   |
+| `locomo_en` | 232 | 0.884 to 0.935    | +0.052 [+0.017, +0.086] | not measured   |                         |
+| **Mean**    |     | 0.829 to 0.856    | +0.028 [+0.010, +0.046] | 0.833 to 0.848 | +0.015 [-0.001, +0.032] |
+
+- With the judge, the usual state, the interval still touches zero. The clear gain is without it, as after the daily budget is spent.
+- The judge read with the values of round 6 (`within` 40, `passages` 40, `extra` 8, the other switches off), because only those answers were bought.
+- The first version also gave places to pieces of a session and lost 4 of 72 questions on `funes_ja`. Sessions were left out after seeing that, so the zero there is by construction and **conversations stored as sessions gain nothing from this round**.
+- Two places are level with three. The choice was made on the questions of this table and no held-out question was opened, so the gain on new questions may be smaller.
+- No further model or database call is made.
+
+### Rejected: two embedding models in one vector
+
+`embeddinggemma-2` cut to 512 dimensions and `bge-m3` (1,024) joined in one vector of 1,536, the most Vectorize stores. Vectors alone, the answer was among the first 30 more often (0.938 to 0.965, +0.027 [+0.006, +0.051]). In the engine without the judge found@8 did not move (0.827 to 0.827), because `locomo_ja` gained (+0.022) what `xor` and `k8s` lost, and the order on `xor` got worse (MRR -0.035 [-0.051, -0.019]).
+
+`@cf/baai/bge-reranker-base-v2` is in the catalogue of Workers AI but still answered "No such model" on 2026-12-25.

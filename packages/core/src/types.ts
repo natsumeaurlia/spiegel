@@ -695,6 +695,8 @@ export interface RetrievalConfig {
   passages?: number;
   /** Most tokens a reply grows to that way, however large `maxTokens` is. */
   passageTokens?: number;
+  /** With `fill`, how many of the first `limit` places (three of eight at most) go to the best vector hits the search left out. 0 turns it off. */
+  vectorPlaces?: number;
   /** Optional default retrieval deadline in milliseconds. */
   deadlineMs?: number;
 }

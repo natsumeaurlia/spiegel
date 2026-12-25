@@ -2301,6 +2301,10 @@ export async function recall(
     surround(item);
   }
   const fillLimit = req.fill === true ? limit : bounded(req.fill || 1, 1, 50),
+    vectorPlaces = Math.min(
+      c.retrieval!.vectorPlaces ?? 0,
+      Math.floor((limit * 3) / 8),
+    ),
     ctxOut: RecalledMemory[] = [];
   const openLead = async (opening: Row) => {
     const second = further as Second | null,
@@ -2406,18 +2410,18 @@ export async function recall(
       ...sources.keys(),
       ...ctxOut.map((x) => sourceKey(x.id, x.source_ref)),
     ]);
-    for (const x of tail) {
-      if (ctxOut.length >= fillLimit) break;
-      if (emitted.has(x.id)) continue;
+    const add = (x: (typeof items)[number], anySource = false) => {
+      if (ctxOut.length >= fillLimit || emitted.has(x.id)) return;
       const full = view(x.m),
         source = sourceKey(full.id, full.source_ref);
       if (
+        !anySource &&
         (req.dedupe !== "none" || exchanges.has(x.id)) &&
         ctxSources.has(source)
       )
-        continue;
+        return;
       const v = fits(full);
-      if (!v) continue;
+      if (!v) return;
       ctxSources.add(source);
       emitted.add(x.id);
       const item: RecalledMemory = {
@@ -2431,7 +2435,35 @@ export async function recall(
       };
       surround(item);
       ctxOut.push(item);
+    };
+    // What the gate admitted and the limit cut off comes before what it refused. The best vector hits then keep the last
+    // of the first `limit` places, whatever the reranker thought of them. Pieces of a session do not: one for each
+    // session found more than several of the same (benchmarks/TUNING.md, round 9).
+    const rest = [...selected, ...tail],
+      nearest = items
+        .flatMap((x) => {
+          const rank = x.legs.find((l) => l.leg === "dense")?.rank;
+          return rank === undefined || x.m.source_ref?.startsWith("session:")
+            ? []
+            : [{ x, rank }];
+        })
+        .sort((p, q) => p.rank - q.rank)
+        .slice(0, vectorPlaces && vectorPlaces + 2)
+        .map(({ x }) => x),
+      before = Math.max(
+        0,
+        limit - out.memories.length - out.open_questions.length - vectorPlaces,
+      );
+    for (const x of rest) {
+      if (ctxOut.length >= before) break;
+      add(x);
     }
+    const most = ctxOut.length + vectorPlaces;
+    for (const x of nearest) {
+      if (ctxOut.length >= most) break;
+      add(x, true);
+    }
+    for (const x of rest) add(x);
     out.context = ctxOut;
   }
   if (req.frame === true) {

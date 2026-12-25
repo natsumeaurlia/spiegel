@@ -11,6 +11,7 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 - With `contextTokens`, a scope of more than 400 short memories gives all the texts beside a hit, and a passage the judge lets in is no longer listed twice.
 - Conversation turns are kept for good unless a session sets `retentionDays`; the default was 7 days. A session that exists keeps the end it was created with, also for turns added later; to keep those too, set `retention_days = 0` in `sp_sessions` and `expires_at = NULL` in `sp_session_turns` and `sp_session_seen`.
 - `recall` over MCP also returns what matched too weakly to count as an answer, in `context`. It used to say nothing about it unless asked with `fill`.
+- With `fill`, the best vector hits keep up to three of the first eight places even where the reranker refused them (`retrieval.vectorPlaces`, 0 turns it off; pieces of a session take none), and memories that were admitted but did not fit within `limit` come first in `context` instead of being dropped. `memories` stay the same.
 
 ### A long document fills the reply
 

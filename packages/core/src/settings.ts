@@ -183,6 +183,7 @@ export const defaults: SpiegelConfig = {
     gear2Reflect: true,
     passages: 5,
     passageTokens: 4096,
+    vectorPlaces: 3,
   },
   learning: {
     slowPathEnabled: false,
