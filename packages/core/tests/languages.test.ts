@@ -79,7 +79,7 @@ async function boot(
     });
   const ask = (query: string, more = {}) =>
     api.recall(owner, { query, scope: ["space"], explain: true, ...more });
-  return { db, ask, asked };
+  return { db, ask, asked, api };
 }
 const notes = [
   "倉庫の鍵は受付の金庫に入れてある。予備は二階の棚に置いた。",
@@ -498,4 +498,27 @@ test("a part of a language's values leaves the others at their defaults", async 
     config: { languages: { ja: { judge: {} } } },
   });
   expect((await off.ask(query)).memories).toEqual([]);
+});
+test("answering keeps a refused passage out of synthesis while search can still surface it", async () => {
+  const query = "倉庫の鍵の保管場所と床の掃除を担当する会社を教えて";
+  const chance = (s: string) => (s.includes("金庫") ? 0.98 : 0.001);
+  const s = await boot(notes, chance, { logit: () => 3 });
+  const search = await s.ask(query, { limit: 10, fill: true });
+  expect(search.memories.some((m) => m.body.includes("掃除"))).toBeTrue();
+  const answer = await s.ask(query, {
+    limit: 10,
+    fill: true,
+    evidencePolicy: "answer",
+  });
+  expect(answer.memories.some((m) => m.body.includes("金庫"))).toBeTrue();
+  expect(answer.memories.some((m) => m.body.includes("掃除"))).toBeFalse();
+  expect(answer.context?.some((m) => m.body.includes("掃除"))).toBeTrue();
+  const reflected = await s.api.reflect(owner, { query, scope: ["space"] });
+  expect(reflected.memories.some((m) => m.body.includes("掃除"))).toBeFalse();
+  const uncalibrated = await boot(notes, chance, {
+    logit: () => 3,
+    judge: "different",
+  });
+  const other = await uncalibrated.ask(query, { evidencePolicy: "answer" });
+  expect(other.memories.some((m) => m.body.includes("掃除"))).toBeTrue();
 });

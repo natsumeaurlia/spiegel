@@ -1051,3 +1051,36 @@ With the rule applied to the stored development sets found@8 of the three goes f
 ### What is still missing
 
 On `k8s` the answer to 8 of the 55 questions never becomes a candidate: for seven of them the vectors rank it 26th to 202nd, one is the hidden passage above. On `funes_ja` it is 7 of 72. The sets are small, so differences of a few questions on one of them say little.
+
+## Round 11
+
+### Shared memory, corrections and the cost of abstaining
+
+This round separates finding a related source from admitting it as evidence. It adds a [reproducible handoff between two agents](../docs/benchmarks.md#local-handoff-and-load), a published wiki and bank-scoped clients. The control is `31deea1`, including the ingestion fix at the end of round 10. No development corpus name or question text is used to choose production behaviour.
+
+The [development replay](../docs/benchmarks.md#development-replay) uses five indexes, 759 answerable questions and 113 questions without an answer. For both engines the request uses exchange framing and `limit: 8, fill: 8`. The scorer uses source IDs. It counts at least one required source in `memories` and separately in the first eight of `memories` followed by `context`. Silence means no admitted memories. The last column requires every marked source on questions with several source IDs.
+
+| Development run                            | Admitted | Including context | Silent when absent | All sources on multi |
+| ------------------------------------------ | -------: | ----------------: | -----------------: | -------------------: |
+| Local only, control and ordinary search    |  241/759 |           486/759 |             69/113 |                 0/42 |
+| Cached models, control and ordinary search |  575/759 |           731/759 |             52/113 |                12/42 |
+| Cached models, answer policy               |  572/759 |           733/759 |             62/113 |                12/42 |
+
+The local and cached runs use their respective existing indexes. The cached run replays saved embedding, reranking and judge responses with no cache misses. The new value and topic indexes were rebuilt on temporary copies. The answer policy only changes evidence admission here. There was no synthesis or grading of an answer. This diagnostic does not use round 10's final token cut or held-out split.
+
+| Development set | Answerable | Admitted in search | Admitted for answers | Absent | Silent in search | Silent for answers |
+| --------------- | ---------: | -----------------: | -------------------: | -----: | ---------------: | -----------------: |
+| `funes_ja`      |         72 |                 50 |                   49 |      0 |                — |                  — |
+| `jqara`         |        200 |                167 |                  166 |     48 |                5 |                  7 |
+| `k8s`           |         55 |                 43 |                   43 |     15 |               13 |                 13 |
+| `locomo_ja`     |        232 |                170 |                  170 |      0 |                — |                  — |
+| `xor`           |        200 |                145 |                  144 |     50 |               34 |                 42 |
+
+The stricter policy helped on ten absent questions and lost three answerable ones. Eight of the ten improvements came from one set. We therefore keep related evidence available in ordinary search. The stricter checks are used for answering, and callers can request them explicitly.
+
+### Independent checks and outstanding work
+
+- On [500 Japanese LongMemEval questions](../docs/benchmarks.md#japanese-conversations), ordinary local search matched the control. Both admitted all required sessions on 260 of 470 answerable questions, including 128 of 300 multi-session questions. The stricter policy lowered those counts to 257 and 126. Both were silent on 14 of 30 absent questions. After an initial run we separated search and answer policies, so this is now a regression set.
+- The existing Japanese lexical suite kept its results across the control and candidate. It consists of small fixtures where a correct match is often explicit.
+- Local cross-client and scale checks exercise correction, history, incomplete evidence, scope boundaries and visible wiki content. The load test uses four repeated questions. It does not estimate accuracy on a large organic archive.
+- Further work needs new multi-session questions, tests that score the final action and a prospective deployment. Neither the replay nor these checks establish Hindsight parity or an improvement in general Japanese answer quality.

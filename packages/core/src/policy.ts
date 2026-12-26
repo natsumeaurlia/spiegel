@@ -11,7 +11,7 @@ import type {
   RedactResult,
 } from "./types";
 import { sql, raw, ids, and, stmt, read, check } from "./driver";
-import { redactText } from "./redact";
+import { redactText, redactMarkdown } from "./redact";
 import { detectInstructionInjection, fenced } from "./poisoning";
 export const internal = (k: string) => /(?:^|[:-])internal$/.test(k);
 export const keys = (p: Principal) =>
@@ -137,8 +137,8 @@ export function defaultPrivacy(
         ...(opts.personal ? { personal: true } : {}),
       };
     },
-    redact(text, terms) {
-      const r = redactText(text, {
+    redact(text, terms, format) {
+      const r = (format === "markdown" ? redactMarkdown : redactText)(text, {
         members: terms.names,
         private: terms.privateTerms,
         personal: terms.personal,
@@ -187,9 +187,10 @@ export function scrub(
   policy: PrivacyPolicy,
   t: PrivacyTerms | null,
   value: string,
+  format?: "markdown",
 ): RedactResult {
   try {
-    if (t) return policy.redact(value, t);
+    if (t) return policy.redact(value, t, format);
   } catch {
     /* An unavailable dictionary must prevent indexing. */
   }

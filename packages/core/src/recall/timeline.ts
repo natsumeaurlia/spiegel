@@ -96,15 +96,23 @@ export async function withReplies(
   time: number,
   at: number,
 ): Promise<TimelineItem[]> {
-  const rows = await read<{ step: number; id: number; body: string }>(
+  const rows = await read<{
+    step: number;
+    id: number;
+    version: number;
+    body: string;
+  }>(
     d.db,
     stmt(
       "recall.timeline_replies",
-      sql`SELECT j.value step,m.id,m.body FROM json_each(${JSON.stringify(items.map((x) => x.id))}) j CROSS JOIN sp_memory_exchange e ON e.memory_id=j.value CROSS JOIN sp_memories s ON s.id=e.memory_id CROSS JOIN sp_memory_exchange x ON x.thread=e.thread AND x.exchange=e.exchange CROSS JOIN sp_memories m ON m.id=x.memory_id WHERE x.part IN ('whole','answer') AND x.piece=0 AND m.scope_key=s.scope_key AND m.source_ref IS s.source_ref AND ${visible(d, p, "m", "visible", time, at)} AND m.lifecycle='current' AND ${holdsAt(at)} ORDER BY j.key,x.turn LIMIT 200`,
+      sql`SELECT j.value step,m.id,m.version,m.body FROM json_each(${JSON.stringify(items.map((x) => x.id))}) j CROSS JOIN sp_memory_exchange e ON e.memory_id=j.value CROSS JOIN sp_memories s ON s.id=e.memory_id CROSS JOIN sp_memory_exchange x ON x.thread=e.thread AND x.exchange=e.exchange CROSS JOIN sp_memories m ON m.id=x.memory_id WHERE x.part IN ('whole','answer') AND x.piece=0 AND m.scope_key=s.scope_key AND m.source_ref IS s.source_ref AND ${visible(d, p, "m", "visible", time, at)} AND m.lifecycle='current' AND ${holdsAt(at)} ORDER BY j.key,x.turn LIMIT 200`,
       "visible",
     ),
   );
-  const replies = new Map<number, { reply_id: number; reply: string }>();
+  const replies = new Map<
+    number,
+    { reply_id: number; reply_version: number; reply: string }
+  >();
   for (const x of rows) {
     const said =
       /(?:^|\n)assistant: ([\s\S]*?)(?=\n(?:user|assistant|system|tool|developer): |\n\[tool: |$)/u
@@ -113,7 +121,11 @@ export async function withReplies(
         .trim();
     // The last reply of an exchange closes it.
     if (said && !hasMemoryInjection({ body: x.body }))
-      replies.set(x.step, { reply_id: x.id, reply: clipWeight(said, REPLY) });
+      replies.set(x.step, {
+        reply_id: x.id,
+        reply_version: x.version,
+        reply: clipWeight(said, REPLY),
+      });
   }
   return items.map((x) => ({ ...x, ...replies.get(x.id) }));
 }

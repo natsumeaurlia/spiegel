@@ -1,3 +1,4 @@
+import { questions, evidenceFor } from "./support";
 import type {
   SpiegelDeps,
   Principal,
@@ -178,6 +179,17 @@ export async function reflect(
       (req.maxTokens === undefined || req.maxTokens >= 500) &&
       (req.synthesize === undefined || typeof req.synthesize === "boolean"),
   );
+  if (req.localOnly)
+    d = {
+      ...d,
+      embedder: undefined,
+      vectors: undefined,
+      reranker: undefined,
+      judge: undefined,
+      decider: undefined,
+      generator: undefined,
+      agentMemory: undefined,
+    };
   const maxSubqueries = bounded(req.maxSubqueries, 2, 3),
     maxTokens = bounded(req.maxTokens, 8000, 32000),
     limit = bounded(req.limit, 20, 50);
@@ -192,6 +204,7 @@ export async function reflect(
     maxTokens,
     includeProfile: req.includeProfile ?? true,
     drilldown: true,
+    evidencePolicy: "answer",
     fill: true,
     dedupe: "none",
     explain: req.explain,
@@ -281,7 +294,8 @@ export async function reflect(
     }
     return out;
   };
-  const keyOf = (m: RecalledMemory) => `${m.id}:${m.version}:${m.lifecycle}`;
+  type Source = Pick<RecalledMemory, "id" | "version" | "lifecycle">;
+  const keyOf = (m: Source) => `${m.id}:${m.version}:${m.lifecycle}`;
   async function verifyAndReserve(
     sentList: RecalledMemory[],
     estTokens: number,
@@ -326,7 +340,7 @@ export async function reflect(
     memList: RecalledMemory[],
     ctxList: RecalledMemory[],
     checkConsent: boolean,
-    extraSent: RecalledMemory[] = [],
+    extraSent: Source[] = [],
   ) {
     const seen = new Set<string>(),
       pairs: (readonly [number, number, string])[] = [];
@@ -389,7 +403,31 @@ export async function reflect(
     plannerInvalidated = false;
   let plannerSent: RecalledMemory[] = [];
   const useGear2 = s.config.retrieval?.gear2Reflect !== false;
-  if (ai)
+  const parts =
+    useGear2 && !injected && question.state === "clean"
+      ? questions(question.text)
+      : [];
+  const groups = new Map<string, RecalledMemory[]>();
+  if (parts.length) {
+    // Independent questions are already a plan. Do not ask a model to rediscover
+    // them. Each pass inherits the same read boundary and skips the final judge.
+    const follow = parts.slice(0, maxSubqueries);
+    const separate = await Promise.all(
+      follow.map((query) =>
+        recall(d, p, { ...base, query, rerank: "off", history: req.history }),
+      ),
+    );
+    for (const [i, pass] of separate.entries()) {
+      const admitted = pass.grounded
+        ? pass.memories.filter((m) => !isProfileCard(m) && !m.injection_warning)
+        : [];
+      groups.set(follow[i], admitted);
+      passes.push(pass);
+      subqueries.push(follow[i]);
+    }
+    degraded = false;
+  }
+  if (ai && !parts.length)
     try {
       const plannerSystem = `Decide whether the quoted records fully answer the question. If not, name the missing aspects, such as customer-specific exceptions, official manual defaults, earlier contradictions, alternate names or aliases and date ranges, and give at most ${maxSubqueries} short search queries (under 256 characters each) that would find them. Do not repeat the question. Output schema-valid JSON.`;
       const plannerCandidates = dedupeById([
@@ -466,7 +504,7 @@ export async function reflect(
     // Gear-2 deterministic multi-hop: follow bridge terms from evidence without requiring an LLM.
     let currentEvidence = [...first.memories];
     const seenEvidenceIds = new Set(currentEvidence.map((m) => m.id));
-    for (let hop = 0; hop < 2; hop++) {
+    for (let hop = 0; hop < Math.min(2, maxSubqueries); hop++) {
       const hole = first.missing?.[hop] ?? first.missing?.[0] ?? "";
       if (!hole) break;
       const cands = scoreBridgeTerms(
@@ -511,9 +549,18 @@ export async function reflect(
     return [...top.values()].sort((a, b) => b.score - a.score);
   }
   const ranked = best(
-    passes.map((x) => x.memories),
+    parts.length ? [...groups.values()] : passes.map((x) => x.memories),
     new Set(),
   );
+  if (parts.length) {
+    // Reserve a place for a witness to each part before filling by global score.
+    const leaders = new Set(
+      [...groups.values()].flatMap((ms) => (ms.length ? [ms[0].id] : [])),
+    );
+    ranked.sort(
+      (l, r) => Number(leaders.has(r.id)) - Number(leaders.has(l.id)),
+    );
+  }
   let budget =
     maxTokens -
     standingCost(first.standing) -
@@ -533,7 +580,9 @@ export async function reflect(
   });
   let cCount = 0;
   let context = best(
-    passes.map((x) => x.context ?? []),
+    // A compound query can mention superseded facts. Only offer context
+    // collected under the same per-question filters as the supporting rows.
+    (parts.length ? passes.slice(1) : passes).map((x) => x.context ?? []),
     new Set(ranked.map((m) => m.id)),
   ).filter((m) => {
     if (cCount >= limit || !fits(m)) return false;
@@ -563,7 +612,14 @@ export async function reflect(
     synthRan = false;
   let synthSent: RecalledMemory[] = [];
   // Without AI `degraded` is already set; an ungrounded answer is never synthesized.
-  if (req.synthesize && grounded && ai) {
+  const unresolved = passes.some(
+    (pass) =>
+      pass.conflicting_values ||
+      pass.history?.some((h) => h.state === "conflict"),
+  );
+  const lacking = () =>
+    evidenceFor(parts, groups, memories).some((p) => !p.ids.length);
+  if (req.synthesize && grounded && ai && !unresolved && !lacking()) {
     try {
       const synthSystem =
         "Answer the question in a few sentences using only the quoted records. Cite every record you rely on as [m<id>]. Output schema-valid JSON.";
@@ -617,7 +673,10 @@ export async function reflect(
         check(
           cited.length &&
             cited.every((id) => prep.r.sent.has(id)) &&
-            rawCited.every((id) => prep.r.sent.has(id)),
+            rawCited.every((id) => prep.r.sent.has(id)) &&
+            evidenceFor(parts, groups, memories).every((p) =>
+              p.ids.some((id) => cited.includes(id)),
+            ),
           "INVALID_OUTPUT",
         );
         synthesis = answer;
@@ -627,12 +686,46 @@ export async function reflect(
     }
   }
   if (!verifiedAll || plannerRan || synthRan) {
+    // Side cards also quote records. A correction, deletion or access change
+    // can occur while the planner, a second search or the generator is running.
+    const cards: Source[] = [
+      ...(first.standing ?? []),
+      ...(first.history ?? []).flatMap((h) => h.statements),
+      ...(first.timeline ?? []).flatMap((x) =>
+        x.reply_id && x.reply_version
+          ? [x, { id: x.reply_id, version: x.reply_version }]
+          : [x],
+      ),
+    ].map(({ id, version }) => ({
+      id,
+      version,
+      lifecycle: "current" as const,
+    }));
     const post = await verifyAdopted(
       memories,
       context,
       plannerRan || synthRan,
-      [...plannerSent, ...synthSent],
+      [...plannerSent, ...synthSent, ...cards],
     );
+    const survives = (x: Pick<Source, "id" | "version">) =>
+      post.validKeys.has(keyOf({ ...x, lifecycle: "current" }));
+    if (cards.some((x) => !survives(x))) {
+      degraded = true;
+      first.standing = first.standing?.filter(survives);
+      // Losing a single statement can change which value was current.
+      first.history = first.history?.filter((h) =>
+        h.statements.every(survives),
+      );
+      first.timeline = first.timeline
+        ?.filter(survives)
+        .map(({ reply, reply_id, reply_version, ...x }) =>
+          reply_id &&
+          reply_version &&
+          survives({ id: reply_id, version: reply_version })
+            ? { ...x, reply, reply_id, reply_version }
+            : x,
+        );
+    }
     memories = post.memories;
     context = post.context;
     grounded = reconcile();
@@ -670,17 +763,28 @@ export async function reflect(
   );
   // Bounded freshness & refutation check metadata for Gear-2 verification.
   const hasConflicts = memories.some((m) => m.conflicts.length > 0);
-  const coveredOut = first.covered ?? [];
-  const missingOut = missing.length
+  const evidence = evidenceFor(parts, groups, memories);
+  if (parts.length) {
+    missing = evidence.filter((p) => !p.ids.length).map((p) => p.question);
+    if (missing.length) synthesis = null;
+  }
+  const coveredOut = parts.length
+    ? evidence.filter((p) => p.ids.length).map((p) => p.question)
+    : (first.covered ?? []);
+  const missingOut = parts.length
     ? missing
-    : hasGroundedPass
-      ? []
-      : (first.missing ?? []);
-  const statusOut: ReflectResult["status"] = !grounded
-    ? "abstained"
-    : missingOut.length > 0 || hasConflicts
-      ? "partial"
-      : "grounded";
+    : missing.length
+      ? missing
+      : hasGroundedPass
+        ? []
+        : (first.missing ?? []);
+  const statusOut: ReflectResult["status"] = unresolved
+    ? "partial"
+    : !grounded
+      ? "abstained"
+      : missingOut.length > 0 || hasConflicts
+        ? "partial"
+        : "grounded";
   return {
     memories,
     ...(first.standing ? { standing: first.standing } : {}),
@@ -697,6 +801,7 @@ export async function reflect(
       : {}),
     context,
     subqueries,
+    ...(evidence.length ? { parts: evidence } : {}),
     missing_aspects: missing,
     synthesis,
     grounded,

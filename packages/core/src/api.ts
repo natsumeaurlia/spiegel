@@ -1679,8 +1679,10 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
             if (res.timeline)
               res.timeline = res.timeline
                 .filter((x) => keep(x.id))
-                .map(({ reply, reply_id, ...x }) =>
-                  reply_id && keep(reply_id) ? { ...x, reply, reply_id } : x,
+                .map(({ reply, reply_id, reply_version, ...x }) =>
+                  reply_id && keep(reply_id)
+                    ? { ...x, reply, reply_id, reply_version }
+                    : x,
                 );
             // A history with a statement missing would say something else.
             if (res.history)

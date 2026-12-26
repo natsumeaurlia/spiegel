@@ -1,5 +1,16 @@
 # Spiegel architecture
 
+## Shared memory
+
+A session holds an exchange. A memory records a statement, its author, source and version. A page holds Markdown or a question. [The design notes](memory-design.md) walk through a correction, access checks and the limits of automatic resolution.
+
+- Each Hindsight bank selects one authorized scope before a tool performs a lookup. Native and Hindsight clients use the same store and review policy.
+- The value ledger links a claim to the exact statement that made it. A clear correction can suppress the old value during a current search. Conflicting assertions remain visible for review. Historical reads can recover the earlier state.
+- A search can return nearby context. When composing an answer, `reflect` gathers separate evidence for explicit subquestions, fits those sources into a shared budget and rechecks versions. A missing part remains marked even if the combined search found a plausible match.
+- A wiki note uses the existing record, permission and revision paths. Page paths are scoped. An agent submits a draft with the base version for an edit. The approval write checks the current path and version. A live page stores a question and reads the current evidence when refreshed.
+
+See the [connection, capture and migration guide](shared-memory.md) for the client-facing contract.
+
 ## D1 storage
 
 D1 holds the authoritative memory, revisions, sources and scope keys. A batch either records the new revision and its derived indexes or rolls back. The SQLite adapter uses savepoints for equivalent local behavior. Migrations are additive and idempotent, and `ensureSchema` checks `sp_migrations` in a single query on cold start when all migrations are already applied: `0005_v3.sql` adds context headers, the source-sequence index and image assets, `0006_sessions.sql` adds the sessions tables, `0007_efficiency.sql` adds image thumbnails (`sp_media_thumbs`), two partial indexes on memories that hold a vector, and the `sp_media_thumbs_stale`, `sp_fact_vector_dropped`, `sp_fact_vector_deleted`, `sp_digest_member_lifecycle` and `sp_principal_suspended_media` triggers, `0008_sessions_hardening.sql` adds session deduplication (`sp_session_seen`, backfilling existing un-dropped turns on upgrade) and sub-turn flush progress (`sp_session_progress`), `0009_sessions_review.sql` adds `sp_session_review` to persist explicit `status: "proposed"` per session turn (`seq > 0`) and across in-progress partial flushes (`seq = 0`), and `0014_zero_approval.sql` adds `sp_scope_modes` (no row means `auto`; owner opt-in `approve`), `sp_commits` (ledger of auto-applied memories/skills with `run` IDs for `undo`), `sp_covers` (replacement stack keeping person-approved rows intact underneath), `idx_sp_memories_learned`, and the `sp_cover_replaced` trigger.

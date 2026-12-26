@@ -1,3 +1,4 @@
+import { valueSupport, questions } from "./support";
 import {
   balancedPool,
   clipWeight,
@@ -247,8 +248,28 @@ export async function recall(
     longQuery: req.longQuery,
   });
   const q = req.longQuery ? compiledPlan.safe : question.text;
-  const intent = parseTimeIntent(q, ref, tz),
-    asOf = ms(req.asOf) ?? intent.asOf;
+  const intent = parseTimeIntent(q, ref, tz);
+  if (req.temporalWindow) {
+    const from = ms(req.temporalWindow.start),
+      end = ms(req.temporalWindow.end);
+    check(
+      from !== null &&
+        end !== null &&
+        from <= end &&
+        from >= -8640000000000000 &&
+        end < 8640000000000000,
+    );
+    intent.window = { from, to: end + 1 };
+    intent.hard = false;
+    intent.asOf = null;
+  }
+  if (req.minScores)
+    check(
+      Object.values(req.minScores).every(
+        (x) => x === undefined || Number.isFinite(x),
+      ),
+    );
+  const asOf = ms(req.asOf) ?? intent.asOf;
   const deadlineMs = req.deadlineMs ?? d.config?.retrieval?.deadlineMs;
   const hasDeadlineRoom = (reserveMs = 50) =>
     deadlineMs === undefined ||
@@ -350,6 +371,8 @@ export async function recall(
     else return null;
     return v;
   }
+  let valueCheck: ReturnType<typeof valueSupport>,
+    conflict = false;
   async function finish(reason: RecallResult["abstained"]) {
     // A profile card never grounds an answer by itself: without one it only joins the context tier.
     const hasEvidence = out.memories.some((x) => !profileCard(x));
@@ -372,6 +395,26 @@ export async function recall(
           supporting: [],
         });
     }
+    if (conflict) {
+      out.status = "partial";
+      out.conflicting_values = true;
+    }
+    if (valueCheck) {
+      if (!out.grounded) {
+        out.status = "abstained";
+        out.covered = [];
+        out.missing = [q];
+      } else if (
+        out.memories.some((m) => valueCheck?.(m.body) === "direct") &&
+        !conflict
+      ) {
+        out.status = "grounded";
+        out.covered = [q];
+        out.missing = [];
+      }
+    }
+    // Independent questions require separate evidence checks in reflect.
+    if (out.grounded && questions(q).length > 1) out.status = "partial";
     out.abstained = reason;
     explain.gate.abstained = reason;
     if (options.unseen) return out;
@@ -434,18 +477,22 @@ export async function recall(
   // What the user asked for once and for all comes with every recall, whatever the question.
   const standing =
     req.standing === false ||
+    req.filter !== undefined ||
     d.config?.standing?.enabled === false ||
     !scopeKeys.length
       ? []
       : standingStatements(d, p, scopeKeys, time, until);
   const history =
-    req.history === false ||
+    (req.history === false && !d.config?.values?.resolve) ||
+    (!!req.filter &&
+      Object.keys(req.filter).some((k) => !["kinds", "where"].includes(k))) ||
     d.config?.values?.enabled === false ||
     !scopeKeys.length
       ? []
-      : historyStatements(d, p, scopeKeys, time, until, asked);
+      : historyStatements(d, p, scopeKeys, time, until, asked, req.filter);
   const timeline =
     req.timeline === false ||
+    req.filter !== undefined ||
     d.config?.topics?.enabled === false ||
     !scopeKeys.length
       ? []
@@ -535,15 +582,35 @@ export async function recall(
       spent = tokens;
     }
   }
+  const outdated = new Map<number, number>();
   if (history.length && c.values?.enabled) {
-    const { items, tokens, omitted } = historyItems(
+    const {
+      items,
+      tokens,
+      omitted,
+      stale,
+      conflict: hasConflict,
+    } = historyItems(
       p,
       batch[historyAt].rows as Said[],
       asked,
       historyBudget(c.values, cap),
     );
-    if (items.length) {
-      out.history = items;
+    if (
+      c.values.resolve &&
+      !intent.history &&
+      !req.include?.superseded &&
+      !req.include?.historical &&
+      !intent.window &&
+      !/(?:経緯|変遷|以前|変更前|元の|最初|昔|履歴|時系列|過去|前は|originally|previous|before|history|formerly|timeline|used to)/iu.test(
+        q,
+      )
+    )
+      for (const [id, version] of stale) outdated.set(id, version);
+    conflict = hasConflict;
+    if (outdated.size) out.current_value_filter = true;
+    if (req.history !== false) {
+      if (items.length) out.history = items;
       if (omitted) out.history_omitted = omitted;
       spent += tokens;
     }
@@ -649,11 +716,21 @@ export async function recall(
     hiddenBy =
       coverAt === null ? sql`,${coveredBy(d, "m", time)} covered_by` : raw("");
   const lifecycleAllowed: SqlFragment[] = [];
+  if (outdated.size)
+    lifecycleAllowed.push(
+      sql`NOT EXISTS(SELECT 1 FROM json_each(${JSON.stringify([...outdated])}) old WHERE old.value->>0=m.id AND old.value->>1=m.version)`,
+    );
   if (asOf !== null)
     lifecycleAllowed.push(
       sql`(m.valid_from IS NULL OR m.valid_from<=${asOf}) AND (m.valid_until IS NULL OR m.valid_until>${asOf})`,
     );
-  else if (!intent.history) {
+  // A dated document can describe an earlier valid period. A statement about a
+  // changing value, with no explicit validity interval, starts when it was said.
+  if (asOf !== null && c.values?.resolve)
+    lifecycleAllowed.push(
+      sql`(m.valid_from IS NOT NULL OR coalesce(m.mentioned_at,m.created_at)<=${asOf} OR NOT EXISTS(SELECT 1 FROM sp_ledger v WHERE v.memory_id=m.id AND v.version=m.version AND v.kind='value'))`,
+    );
+  if (asOf === null && !intent.history) {
     if (!req.include?.historical)
       lifecycleAllowed.push(raw("m.lifecycle!='historical'"));
     if (!req.include?.superseded)
@@ -894,6 +971,18 @@ export async function recall(
   type Tokens = { ident_tokens?: string; body_tokens?: string };
   const lexical = new Map<number, Tokens>();
   const collect = (name: string, rows: (Hit & Tokens)[]) => {
+    // Only the owner sees raw word statistics across the store. A scoped
+    // threshold uses rank among visible results, never a global BM25 value.
+    if (name === "dense" && req.minScores?.semantic != null) {
+      const floor = req.minScores.semantic;
+      rows = rows.filter((x) => x.score >= floor);
+    } else if (
+      ["body_strict", "body_loose", "ident"].includes(name) &&
+      req.minScores?.keyword != null
+    ) {
+      const floor = req.minScores.keyword;
+      rows = rows.filter((_, i) => 1 / (i + 1) >= floor);
+    }
     const hits = [
       ...(legs[name] ?? []),
       ...rows.map(({ id, score, ...words }) => {
@@ -1803,6 +1892,18 @@ export async function recall(
             drilled.delete(x.id);
             x.rule = "R7";
           }
+        // For synthesis, a low probability assigned to an individual passage
+        // is a reason to keep it in context only. The threshold already belongs
+        // to this language and model. Unread candidates and exact matches stay.
+        if (req.evidencePolicy === "answer" && req.abstain !== "off")
+          for (const [i, x] of read.entries())
+            if (
+              x.rule &&
+              x.rule !== "R1" &&
+              !x.full &&
+              chances[i] < trust.refuse
+            )
+              x.rule = null;
         // It can only say that there is no answer when it read all that may be one: whatever the gate admitted, digests and
         // cards included, and whatever stands above a passage it did read.
         const least = Math.min(
@@ -2015,6 +2116,38 @@ export async function recall(
       if (x.rule !== "R5" && x.rule !== "R6" && x.rule !== "R7")
         x.rule = confirm(x.rule, null, false, undefined, marginOf(x));
   for (const x of candidates) if (isProfileCardRow(x.m)) x.rule = null;
+  valueCheck =
+    c.values?.resolve &&
+    req.abstain !== "off" &&
+    !req.also?.length &&
+    !options.baseline &&
+    !req.longQuery &&
+    question.state === "clean"
+      ? valueSupport(q)
+      : undefined;
+  if (valueCheck)
+    for (const x of candidates) {
+      const fit = valueCheck(x.m.body);
+      if (fit === "unsupported" && req.evidencePolicy === "answer")
+        x.rule = null;
+      else if (
+        fit === "direct" &&
+        !isProfileCardRow(x.m) &&
+        !view(x.m).injection_warning &&
+        !drilled.has(x.id)
+      )
+        x.rule ??= "R2";
+    }
+  if (req.minScores?.reranker != null) {
+    const floor = req.minScores.reranker;
+    for (const x of candidates)
+      if (
+        !d.reranker?.scale ||
+        x.rerank_logit == null ||
+        1 / (1 + Math.exp(-x.rerank_logit)) < floor
+      )
+        x.rule = null;
+  }
   const retrievalCfg = c.retrieval;
   if (retrievalCfg?.vnextDecide !== false) {
     const vnextCal = cal

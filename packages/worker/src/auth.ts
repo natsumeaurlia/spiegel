@@ -243,7 +243,9 @@ export async function issue(
       Array.isArray(scope),
   );
   check(
-    grants.every((x) => ["read", "write", "write:approved"].includes(x)) &&
+    (grants.every((x) => ["read", "write", "write:approved"].includes(x)) ||
+      (grants.includes("wiki:read") &&
+        grants.every((x) => x === "wiki:read" || x === "wiki:draft"))) &&
       scope.every(
         (x) =>
           typeof x === "string" &&

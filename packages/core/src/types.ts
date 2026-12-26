@@ -203,7 +203,7 @@ export interface WriteDecision {
 export interface PrivacyPolicy {
   terms(): Promise<PrivacyTerms>;
 
-  redact(text: string, terms: PrivacyTerms): RedactResult;
+  redact(text: string, terms: PrivacyTerms, format?: "markdown"): RedactResult;
 
   outbound(
     memory: MemoryRow,
@@ -399,6 +399,12 @@ export interface RecallRequest {
   limit?: number;
   rerank?: "off" | "auto" | "on";
   abstain?: "calibrated" | "off";
+  /** Answering can keep individually refused passages as context. Search preserves broad recall. */
+  evidencePolicy?: "search" | "answer";
+  /** Inclusive soft time preference for the temporal arm. */
+  temporalWindow?: { start: TimeInput; end: TimeInput };
+  /** Search thresholds. Keyword is reciprocal rank within each visible lexical arm. */
+  minScores?: { keyword?: number; semantic?: number; reranker?: number };
   include?: { historical?: boolean; superseded?: boolean };
   asOf?: TimeInput;
   /**
@@ -501,6 +507,8 @@ export interface SessionEvidence {
 }
 export interface ReflectRequest {
   query: string;
+  /** Use only the backing database. Live page reads can run without any model calls. */
+  localOnly?: boolean;
   scope?: string[];
   referenceTime?: TimeInput;
   timeZone?: string;
@@ -530,6 +538,8 @@ export interface ReflectResult {
   timeline_omitted?: number;
   context?: RecalledMemory[];
   subqueries: string[];
+  /** Exact, scoped evidence kept for each independent part of a multi-question request. */
+  parts?: { question: string; ids: number[] }[];
   missing_aspects: string[];
   synthesis?: string | null;
   grounded: boolean;
@@ -721,6 +731,8 @@ export interface StandingItem {
 /** What people said a value was, one after the other, or what somebody said they did and never did. */
 export interface HistoryItem {
   scope: string;
+  /** Only for an explicit, unambiguous correction. The record is a source, not a new instruction. */
+  current_id?: number;
   /**
    * `changed`: the later statements say that something changed, or something not done before was done later. `conflict`:
    * two statements do not fit together and none of them says that anything changed.
@@ -750,6 +762,8 @@ export interface TimelineItem {
   /** For a question about a whole: how the assistant's reply began, and the memory that holds it. */
   reply?: string;
   reply_id?: number;
+  /** Version of the quoted reply, rechecked when composing an answer. */
+  reply_version?: number;
 }
 
 /** One text to read. `passages` repeats what `memories` and `context` hold, so a model needs only one of them. */
@@ -787,6 +801,10 @@ export interface RecallResult {
   standing?: StandingItem[];
   /** How many more hold but did not fit the field's budget. */
   standing_omitted?: number;
+  /** The search excluded an obsolete value even if the history did not fit. */
+  current_value_filter?: boolean;
+  /** At least one unresolved change, even if the history did not fit. */
+  conflicting_values?: boolean;
   /** Values the question is about that were stated differently over time. Only while `values.enabled` is on. */
   history?: HistoryItem[];
   history_omitted?: number;
@@ -1016,6 +1034,13 @@ export interface TagView {
 }
 export interface ListRequest {
   scope?: string[];
+  /** Exact source constraints, applied before pagination. */
+  sourceType?: string;
+  sourceRef?: string;
+  /** Only live records and open questions, before applying the page cursor. */
+  currentOnly?: boolean;
+  /** Literal in title or body, also in the ID for named Hindsight documents. */
+  contains?: string;
   /** Same as `RecallRequest.audience`. */
   audience?: string[];
   status?: MemoryStatus;
@@ -1643,6 +1668,8 @@ export interface SpiegelConfig {
   /** Old and new values of what a question is about, with contradictions marked. Off by default. */
   values?: {
     enabled?: boolean;
+    /** Exclude superseded single-claim records on present-day searches, preserving the original evidence. */
+    resolve?: boolean;
     /** Most tokens it may take of one recall, and never more than 10% of `maxTokens`. */
     tokens?: number;
   };
@@ -1869,7 +1896,19 @@ export interface TasklogRemote {
   forgetSource(sourceRef: string): Promise<{ removed: number }>;
 }
 
+/** Literal tags in a revision. A non-strict match also includes untagged records. */
+export type TagExpression =
+  | {
+      tags: string[];
+      match?: "any" | "all" | "any_strict" | "all_strict" | "exact";
+    }
+  | { and: TagExpression[] }
+  | { or: TagExpression[] }
+  | { not: TagExpression };
+
 export interface TagFilter {
+  where?: TagExpression;
+  kinds?: MemoryKind[];
   all?: string[];
   any?: string[][];
   none?: string[];

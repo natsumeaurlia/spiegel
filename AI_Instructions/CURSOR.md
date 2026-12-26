@@ -1,5 +1,7 @@
 # Spiegel for Cursor
 
+These instructions use the full Spiegel tools. See [shared memory](../docs/shared-memory.md) to use a Hindsight client or to hand off a recorded exchange between agents.
+
 Register the server for the project, then paste the memory instructions into a project rule (for example `.cursor/rules/spiegel.mdc`).
 
 ## Connect
@@ -10,7 +12,7 @@ Issue an agent token as described in `docs/deployment.md` (Agent tokens) and exp
 {
   "mcpServers": {
     "spiegel": {
-      "url": "https://YOUR-WORKER.example.workers.dev/mcp",
+      "url": "https://YOUR-WORKER.example.workers.dev/mcp?tools=full",
       "headers": { "Authorization": "Bearer ${env:SPIEGEL_TOKEN}" }
     }
   }

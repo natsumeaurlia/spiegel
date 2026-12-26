@@ -6,7 +6,7 @@
 import { ownSentences, standingTerms } from "./standing";
 
 /** Raised when the rules find other entries than before, so stored memories are read again. */
-export const VALUE_RULES = 1;
+export const VALUE_RULES = 2;
 const MAX_SENTENCE = 240,
   MAX_PER_TEXT = 6;
 
@@ -22,6 +22,8 @@ export interface ValueClaim {
    */
   is: "value" | "never" | "did";
   subject: Set<string>;
+  /** Exact identity for resolving changes. Terms alone can drop qualifiers, e.g. "my" or a one-letter name. */
+  slot?: string;
   /** Only values of one type can take each other's place: a date never replaces a price. */
   type: string;
   value: string;
@@ -35,7 +37,17 @@ export interface ValueClaim {
 
 const MONTH =
   "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+const WEEKDAY = "(?:mon|tues|wednes|thurs|fri|satur|sun)day";
+const CLOCK = "\\d{1,2}(?::\\d{2})?(?: ?[ap]\\.?m\\.?\\b|:\\d{2}\\b)";
 const TYPES: [string, string][] = [
+  [
+    "schedule",
+    "(?:毎週|隔週)?[月火水木金土日]曜(?:日)?(?:の|\\s*)?(?:午前|午後)?\\d{1,2}(?:時(?:半|\\d{1,2}分)?|:\\d{2})|\\b" +
+      WEEKDAY +
+      "(?:s)? at " +
+      CLOCK,
+  ],
+  ["weekday", "(?:毎週|隔週)[月火水木金土日]曜日?"],
   [
     "date",
     `${MONTH}\\.? \\d{1,2}(?:st|nd|rd|th)?(?:,? \\d{4})?\\b|\\d{1,2}(?:st|nd|rd|th)? (?:of )?${MONTH}\\b(?:,? \\d{4})?|${MONTH} \\d{4}\\b|\\d{4}-\\d{2}-\\d{2}|(?:\\d{4}年)?\\d{1,2}月\\d{1,2}[日号號]|\\d{4}年\\d{1,2}月|\\d{1,2}月(?:末|上旬|中旬|下旬)|\\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\\b|[月火水木金土日]曜日?|(?:星期|周|週)[一二三四五六日天]`,
@@ -90,12 +102,15 @@ const enChange =
   /\b(?:now|no longer|instead|changed?|moved?|updated?|new|actually|correction|as of|since then|used to|originally|previously|anymore|these days|extended?|postponed|rescheduled|pushed|revised)\b/i;
 
 const JA_SUBJECT = "([^、。はがをもに\\s][^、。はがを\\s]{0,24})";
+// Assignments are one-valued only when the sentence actually names the field.
+const jaAssignment =
+  /^([^。、\n]{1,32}?(?:担当者?|責任者|窓口|連絡先|保存先|連絡手段|使用言語|開催場所|会場|拠点|支払方法|支払い方法|データベース|既定値|デフォルト))([はをが])(?:現在|今)?([^。、\s]{1,36}?)(?:です|だ|で確定|に(変更しました|変更した|交代しました|交代した|決まりました|移行しました|移行した|切り替えました|切り替えた))$/u;
 const jaMoved = new RegExp(
   `${JA_SUBJECT}(?:を|は|が)[、\\s]*(?:(?:[^、。]{0,12}の)?(${ANY})から[、\\s]*)?${APPROX}(${ANY})(?:まで)?(?:に|へ|と)(?:変更|変え|変わ|移|延期|前倒|更新|引き上げ|引き下げ|上げ|下げ|増や|増え|減ら|減っ|延ば|延び|早め|遅ら|修正|訂正|なっ|なり|決ま|決め|し(?:た|ま|て))`,
   "u",
 );
 const jaIs = new RegExp(
-  `${JA_SUBJECT}(?:は|が|：|:)[、\\s]*(?:今|現在|いま|今は)?[、\\s]*${APPROX}(${ANY})(?:まで)?(?:です|だ|でした|だった|の予定|に予定|で(?:確定|決定)|$)`,
+  `${JA_SUBJECT}(?:は|が|：|:)[、\\s]*(?:今|現在|いま|今は)?[、\\s]*${APPROX}(${ANY})(?:まで)?(?:です|だ|でした|だった|の予定|に予定|で(?:確定|決定)|に(?:行う|行います|開催|実施|開始|設定)|から(?:開催|開始)|$)`,
   "u",
 );
 const jaSwapped = new RegExp(
@@ -175,10 +190,57 @@ const enNever =
   zhDid =
     /^(?:[^，。]{0,10}，)?我(?:已经|已經|刚|剛|昨天|上周|上週)?((?=[^，。没沒不]*(?:了|[过過](?![敏程去来來期度])))[^，。没沒不]{2,40})/u;
 
+// Normalize the quantity after the topic marker only for matching. Leave names,
+// identifiers and stored quotes untouched. Malformed unit order stays unknown.
+function amountDigits(raw: string): string {
+  const n = raw
+    .normalize("NFKC")
+    .replace(/[〇零一二三四五六七八九]/gu, (c) =>
+      String("〇一二三四五六七八九".indexOf(c === "零" ? "〇" : c)),
+    );
+  if (/^\d+$/.test(n)) return n;
+  const units: Record<string, number> = { 十: 10, 百: 100, 千: 1000 };
+  let value = 0,
+    previous = 10000,
+    digit = "";
+  for (const c of n) {
+    const unit = units[c];
+    if (!unit) {
+      if (digit || c === "0") return raw;
+      digit = c;
+    } else {
+      if (unit >= previous) return raw;
+      previous = unit;
+      value += Number(digit || "1") * unit;
+      digit = "";
+    }
+  }
+  return String(value + Number(digit));
+}
+function japaneseQuantities(s: string) {
+  const boundary = s.search(/[はがを：:]/u);
+  if (boundary < 0) return s;
+  return (
+    s.slice(0, boundary + 1) +
+    s
+      .slice(boundary + 1)
+      .replace(
+        /(?<![0-9０-９〇零一二三四五六七八九十百千])[0-9０-９〇零一二三四五六七八九十百千]{1,8}(?=(?:[万億]?(?:円|ドル|人|名|個|件|台)|時|分|秒|月|年|日|回|週間|パーセント|[%％]))/gu,
+        amountDigits,
+      )
+  );
+}
+
 /** What one sentence states, or null. */
 export function claimOf(sentence: string): ValueClaim | null {
   const s = sentence.trim().replace(/[.!。！]+$/u, "");
-  if (NOT_SAID.test(sentence)) return null;
+  if (
+    NOT_SAID.test(sentence) ||
+    /(?:検討中|変更案|の案|候補|提案|仮決め|見送り|見送っ|却下|撤回|取り消|変更しな|変更しま(?:せん|せんでした)|変更せず|やめた|ではな|じゃな|に変えな|変更する予定|と言われ|と聞いた)|\b(?:reverted|rejected|cancelled|canceled|proposal|hypothetically|rumou?red|tentative|if|unless|wasn't|isn't|not (?:yet )?(?:moved|changed|set))\b/iu.test(
+      s,
+    )
+  )
+    return null;
   const kana = KANA.test(s),
     zh = !kana && HAN.test(s) && !/[a-z]{3,} [a-z]{2,} /i.test(s);
   const value = (
@@ -191,7 +253,7 @@ export function claimOf(sentence: string): ValueClaim | null {
     // "it is 500", "there are 3 apples": what has the value is not in the sentence.
     if (
       !terms.size ||
-      terms.size > 8 ||
+      terms.size > 24 ||
       /\b(?:these|those|this|that)$/i.test((subject ?? "").trim()) ||
       /^(?:it|there|this|that|these|those|which|what|he|she|they|we|i|you|here|one)\b/i.test(
         (subject ?? "").trim(),
@@ -201,6 +263,9 @@ export function claimOf(sentence: string): ValueClaim | null {
     return {
       is: "value",
       subject: terms,
+      slot: normal(subject ?? "")
+        .replace(/^(?:our|the|my)\s+/, "")
+        .replace(/\s+(?:date|time)$/, ""),
       type: typeOf(to.trim()),
       value: to.trim(),
       ...(from?.trim() ? { from: from.trim() } : {}),
@@ -210,9 +275,12 @@ export function claimOf(sentence: string): ValueClaim | null {
   };
   let m: RegExpExecArray | null;
   if (kana) {
-    if ((m = jaMoved.exec(s)))
-      return value(m[1], m[3], m[2], jaChange.test(s.slice(m.index)));
-    if ((m = jaIs.exec(s)))
+    if ((m = jaAssignment.exec(s)) && !m[3].includes("から"))
+      return value(m[1], m[3], undefined, !!m[4]);
+    const numeric = japaneseQuantities(s);
+    if ((m = jaMoved.exec(numeric)))
+      return value(m[1], m[3], m[2], jaChange.test(numeric.slice(m.index)));
+    if ((m = jaIs.exec(numeric)))
       return value(m[1], m[2], undefined, jaChange.test(s));
     if ((m = jaSwapped.exec(s)))
       return value(m[1] || m[2] + " " + m[3], m[3], m[2], true);
@@ -271,6 +339,8 @@ export interface ValueHistory<T> {
   /** `changed`: the later sentence says or allows that things moved on. `conflict`: both claim to hold. */
   state: "changed" | "conflict";
   notes: T[];
+  /** Includes repeated assertions. A duplicate of an older value is still obsolete. */
+  evidence?: T[];
 }
 const shared = (a: Set<string>, b: Set<string>) => {
   let n = 0;
@@ -305,8 +375,16 @@ export function valueHistories<T extends ValueNote>(
     );
     if (steps.length < 2 && !steps[0].c.from) continue;
     out.push({
-      state: steps.every((x, i) => !i || x.c.changed) ? "changed" : "conflict",
+      state: steps.every(
+        (x, i) =>
+          !i ||
+          (x.c.changed &&
+            (!x.c.from || sameValue(x.c.from, steps[i - 1].c.value))),
+      )
+        ? "changed"
+        : "conflict",
       notes: steps.map((x) => x.note),
+      evidence: g.map((x) => x.note),
     });
   }
   const did = read.filter((x) => x.c.is === "did");

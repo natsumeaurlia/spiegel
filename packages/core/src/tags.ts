@@ -1,11 +1,12 @@
 import type {
   TagFilter,
+  TagExpression,
   SpiegelDeps,
   Principal,
   RecallExplain,
   SqlFragment,
 } from "./types";
-import { check, raw, sql, stmt, and, ids } from "./driver";
+import { check, raw, sql, stmt, and, or, ids } from "./driver";
 import { normTag, unique } from "./text";
 import { visible } from "./policy";
 // A name can be fuzzy when it is Latin letters and digits and has a word long enough to carry a typo. Shorter words
@@ -64,6 +65,45 @@ export function tagParts(tag: string) {
   return { key: tag.slice(0, k), norm, display: tag.slice(k + 1) };
 }
 type Vocab = { id: number; key: string; norm: string; idx: number };
+/** Keep exact tag-set tests inside the candidate query, including during reflection.
+ * Use the original spellings on the current revision, never fuzzy vocabulary matches. */
+export function literalTags(root: TagExpression) {
+  let nodes = 0;
+  function compile(x: TagExpression, depth: number): SqlFragment {
+    check(x && typeof x === "object" && depth <= 5 && ++nodes <= 12);
+    if ("not" in x) return sql`NOT (${compile(x.not, depth + 1)})`;
+    if ("and" in x || "or" in x) {
+      const children = "and" in x ? x.and : x.or;
+      check(
+        Array.isArray(children) && children.length && children.length <= 12,
+      );
+      return ("and" in x ? and : or)(
+        ...children.map((y) => compile(y, depth + 1)),
+      );
+    }
+    const match = x.match ?? "any";
+    check(["any", "all", "any_strict", "all_strict", "exact"].includes(match));
+    check(
+      Array.isArray(x.tags) &&
+        x.tags.length <= 64 &&
+        x.tags.every(
+          (t) => typeof t === "string" && t.length && t.length <= 128,
+        ),
+    );
+    const tags = unique(x.tags);
+    if (!tags.length && match !== "exact") return raw("1");
+    const count = sql`COUNT(DISTINCT CASE WHEN j.value IN ${ids(tags)} THEN j.value END)`;
+    const test =
+      match === "exact"
+        ? sql`${count}=${tags.length} AND COUNT(DISTINCT j.value)=${tags.length}`
+        : match.startsWith("all")
+          ? sql`${count}=${tags.length}`
+          : sql`${count}>0`;
+    const includeEmpty = match === "any" || match === "all";
+    return sql`(SELECT ${includeEmpty ? sql`COUNT(*)=0 OR ${test}` : test} FROM sp_memory_revisions r CROSS JOIN json_each(r.tags_json) j WHERE r.memory_id=m.id AND r.version=m.version)`;
+  }
+  return compile(root, 1);
+}
 export function tagPlan(
   d: SpiegelDeps,
   p: Principal,
@@ -190,7 +230,19 @@ export function tagPlan(
     if (narrow.length) required.push(lookup(narrow));
     const has = (v: number[]): SqlFragment =>
       sql`EXISTS(SELECT 1 FROM sp_memory_tags t WHERE t.memory_id=m.id AND t.vocab_id IN ${ids(v.length ? v : [-1])})`;
-    const exclude = none.length ? sql`NOT ${has(lookup(none))}` : raw("1");
+    const restrictions = [];
+    if (none.length) restrictions.push(sql`NOT ${has(lookup(none))}`);
+    if (filter.where !== undefined)
+      restrictions.push(literalTags(filter.where));
+    if (filter.kinds !== undefined) {
+      check(
+        Array.isArray(filter.kinds) &&
+          filter.kinds.length <= 16 &&
+          filter.kinds.every((x) => typeof x === "string"),
+      );
+      restrictions.push(sql`m.kind IN ${ids(filter.kinds)}`);
+    }
+    const exclude = and(...restrictions);
     const predicate = and(...required.map(has), exclude);
     const filterPredicate = and(...callerRequired.map(has), exclude);
     return {

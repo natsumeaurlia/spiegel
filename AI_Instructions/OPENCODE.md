@@ -1,5 +1,7 @@
 # Spiegel for OpenCode
 
+These instructions use the full Spiegel tools. See [shared memory](../docs/shared-memory.md) to use a Hindsight client or to hand off a recorded exchange between agents.
+
 Register the remote server in the OpenCode configuration, then paste the memory instructions into the project `AGENTS.md`.
 
 ## Connect
@@ -12,7 +14,7 @@ Issue an agent token as described in `docs/deployment.md` (Agent tokens) and exp
   "mcp": {
     "spiegel": {
       "type": "remote",
-      "url": "https://YOUR-WORKER.example.workers.dev/mcp",
+      "url": "https://YOUR-WORKER.example.workers.dev/mcp?tools=full",
       "headers": { "Authorization": "Bearer {env:SPIEGEL_TOKEN}" },
       "enabled": true
     }

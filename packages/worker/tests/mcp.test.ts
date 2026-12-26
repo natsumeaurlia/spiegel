@@ -10,6 +10,7 @@ import {
 } from "@natsumeaurlia/spiegel-core";
 import { sqlite } from "../../core/src/drivers/sqlite";
 import { mcp } from "../src/mcp";
+import { pageInputs } from "../src/wiki";
 const p: Principal = { kind: "owner", ref: "owner", scopeKeys: ["s"] };
 const echo = async (_: Principal, input: unknown) => input;
 const api = {
@@ -440,10 +441,16 @@ test("every tool accepts exactly what tools/list publishes, at every depth", asy
         )
           continue;
         const args = place(s, path, value) as Record<string, unknown>;
-        const ok = await call(tool.name.slice(8), args).then(
-          async (r) => !(await r.json()).result?.isError,
-          () => false,
-        );
+        const name = tool.name.slice(8);
+        // Page operations consult real scope grants, path availability and
+        // revisions after parsing. Compare their actual parser to discovery
+        // here. wiki.test.ts exercises calls against an authenticated store.
+        const ok = Object.hasOwn(pageInputs, name)
+          ? pageInputs[name as keyof typeof pageInputs].safeParse(args).success
+          : await call(name, args).then(
+              async (r) => !(await r.json()).result?.isError,
+              () => false,
+            );
         expect([tool.name, path, value, ok]).toEqual([
           tool.name,
           path,

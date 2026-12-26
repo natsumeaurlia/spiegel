@@ -80,6 +80,8 @@ export interface SessionAppendRequest {
   sessionId: string;
   messages: SessionMessageInput[];
   turnEnd?: boolean;
+  /** Request an immediate handoff at the end of this exchange. Never enables a search-only document. */
+  handoff?: boolean;
   status?: "proposed";
   /** Applied when the request creates the session. */
   session?: SessionConfigInput;
@@ -1795,6 +1797,7 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         req.messages.length > 0 &&
         req.messages.length <= 100 &&
         (req.turnEnd === undefined || typeof req.turnEnd === "boolean") &&
+        (req.handoff === undefined || typeof req.handoff === "boolean") &&
         (req.status === undefined || req.status === "proposed"),
     );
     const config = configOf(req.session),
@@ -2294,7 +2297,10 @@ export function sessions(d: SpiegelDeps): SessionsApi {
         throw Error("FORBIDDEN");
       }
       result.lastSeq = advanced.last_seq;
-      if (advanced.document_enabled && advanced.pending_turn_ends >= 10)
+      if (
+        advanced.document_enabled &&
+        (advanced.pending_turn_ends >= 10 || (req.turnEnd && req.handoff))
+      )
         try {
           result.retained = (
             await flushSession(d, p, advanced, false, {

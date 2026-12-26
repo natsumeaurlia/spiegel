@@ -1,5 +1,7 @@
 # Spiegel for Claude Code
 
+These instructions use the full Spiegel tools. See [shared memory](../docs/shared-memory.md) to use a Hindsight client or to hand off a recorded exchange between agents.
+
 Copy the connection step once per machine, then paste the memory instructions into the project `CLAUDE.md` (or your user-level `CLAUDE.md`).
 
 ## Connect
@@ -7,7 +9,7 @@ Copy the connection step once per machine, then paste the memory instructions in
 Issue an agent token as described in `docs/deployment.md` (Agent tokens) and keep it in an environment variable such as `SPIEGEL_TOKEN`. Then register the remote MCP server:
 
 ```sh
-claude mcp add --transport http spiegel https://YOUR-WORKER.example.workers.dev/mcp \
+claude mcp add --transport http spiegel 'https://YOUR-WORKER.example.workers.dev/mcp?tools=full' \
   --header "Authorization: Bearer $SPIEGEL_TOKEN"
 ```
 

@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Shared memory and Markdown wiki
+
+- Connect clients using the [Hindsight MCP tool names](docs/shared-memory.md#compatibility) on `/mcp/{bank_id}/` or `/mcp/`. Keep native tools on `/mcp` and `/mcp?tools=full`. The client templates now request the full native set explicitly.
+- Connect a client to approved pages on `/mcp/kb/{bank_id}/`. The dashboard generates Codex and Claude Code settings, issues scoped keys and revokes recent keys. A `wiki:read` key can optionally submit drafts with `wiki:draft`.
+- Track supported Japanese and English corrections across agents, keep history and conflicts, and recheck evidence versions before returning a reflection. Multi-part questions expose the source IDs for each part and any unanswered parts.
+- Bind harness reads to a scope, look up named subjects of short work requests and opt into immediate handoff on a completed, recorded exchange. The Worker templates enable the value and topic indexes. Existing installations can opt in with `SPIEGEL_CONTINUITY=true`.
+- Review Markdown pages, links, revisions and agent drafts in the wiki. Keep questions as live pages refreshed from visible sources. Inspect an existing vault locally, select specific pages in the browser and export Markdown with the CLI. [English guide](docs/shared-memory.md) · [日本語](docs/shared-memory.ja.md)
+
 ### The judge reads more and says more
 
 - The judge reads the 24 best candidates instead of 8 (`rerank.final.top`). On five Japanese development sets the answer is among the first eight results in 0.903 instead of 0.873 of the questions. A judged recall takes 1.9 to 2.6 times as much of the daily search budget, so a day holds about half as many of them; `docs/deployment.md` has the numbers. `rerank.final.top: 8` goes back. An installation that still has `search_daily_tokens` 500,000 should raise it, because half of that no longer holds one reading of a long document.

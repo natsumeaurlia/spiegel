@@ -16,6 +16,7 @@ import {
   type SessionMessageInput,
   type UndoResult,
 } from "@natsumeaurlia/spiegel-core";
+import { inspectWiki, remoteWiki } from "./wiki";
 import { deploy } from "./deploy";
 import { indexGit, readGitCommits } from "./git";
 import {
@@ -29,7 +30,7 @@ const string = { type: "string" } as const,
   flag = { type: "boolean" } as const,
   repeat = { ...string, multiple: true } as const;
 const usage =
-  "spiegel retain|recall|reflect|brief|recent|undo|mode|dream|health|sync|principals|revoke|sessions|index-git|init|doctor|verify|lint-claims|deploy [--free] [--url URL] [--json]\nlint-claims --sources FILE --claims FILE [--max N] checks up to 30 claims against allowlisted primary sources (proposals only)\nindex-git --scope SCOPE [--repo PATH] [--diff] [--max-commits N] indexes commits without author/email, deduped by patch-id\ninit prints starter config and hook template (0600); doctor [--live] checks Node >=20, hook bundle, and local health\nverify [--replay N] [--repo PATH] [--guards FILE] replays declarative guard rules on git commit history\nrecent [--scope SCOPE] [--limit N] [--cursor TOKEN] lists what applied without a person\nundo c12 | m34 | s5 | RUN takes back one change, one memory, one skill version or a whole run\nmode [SCOPE auto|approve] shows or sets which scopes wait for a person\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor TOKEN | --after REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\n  a tool call: --role assistant --tool-calls JSON (an array of id, name and arguments); its result: --role tool --tool-call-id c1 --tool-name shell --tool-output TEXT (- reads stdin)\nsessions append ID --scope SCOPE --messages FILE (- reads stdin) sends a JSON array of messages, chat-completions names included\nrecall QUERY --sessions [--exclude-session ID] also returns matching session turns and tool output, as unchecked evidence\nLocal session-ID checks cover credentials, and e-mail and phone patterns when SPIEGEL_PRIVACY is strict; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
+  "spiegel retain|recall|reflect|wiki|brief|recent|undo|mode|dream|health|sync|principals|revoke|sessions|index-git|init|doctor|verify|lint-claims|deploy [--free] [--url URL] [--json]\nwiki inspect DIR [--prefix FOLDER] [--details] [--personal] checks local Markdown, skips symlinks and hidden files\nwiki import DIR --scope SCOPE [--prefix FOLDER] [--personal] previews locally until --execute\nwiki list|lint|export NEW_DIR|ask QUESTION --scope SCOPE [--synthesize]\nlint-claims --sources FILE --claims FILE [--max N] checks up to 30 claims against allowlisted primary sources (proposals only)\nindex-git --scope SCOPE [--repo PATH] [--diff] [--max-commits N] indexes commits without author/email, deduped by patch-id\ninit prints starter config and hook template (0600); doctor [--live] checks Node >=20, hook bundle, and local health\nverify [--replay N] [--repo PATH] [--guards FILE] replays declarative guard rules on git commit history\nrecent [--scope SCOPE] [--limit N] [--cursor TOKEN] lists what applied without a person\nundo c12 | m34 | s5 | RUN takes back one change, one memory, one skill version or a whole run\nmode [SCOPE auto|approve] shows or sets which scopes wait for a person\nretain --image PATH attaches up to four PNG, JPEG, WebP or GIF images of at most 5 MB.\nprincipals [list] [--cursor TOKEN | --after REF] [--limit N] | suspend REF | resume REF\nrevoke --by REF [--since TIME] [--until TIME] [--write-status approved|proposed] [--expected N] [--execute]\nRevoking a token (DELETE /api/tokens/:id) only stops future requests and leaves stored memories visible; suspending a principal hides its unconfirmed memories and clears external copies.\nsessions list | get ID [--after-seq N] | search QUERY [--session ID] [--role ROLE] [--context-turns N] | flush ID\nsessions append ID --scope SCOPE --role ROLE --id MESSAGE_ID --content TEXT [--turn-end] [--search-only] [--chunking fixed|scan]\n  a tool call: --role assistant --tool-calls JSON (an array of id, name and arguments); its result: --role tool --tool-call-id c1 --tool-name shell --tool-output TEXT (- reads stdin)\nsessions append ID --scope SCOPE --messages FILE (- reads stdin) sends a JSON array of messages, chat-completions names included\nrecall QUERY --sessions [--exclude-session ID] also returns matching session turns and tool output, as unchecked evidence\nLocal session-ID checks cover credentials, and e-mail and phone patterns when SPIEGEL_PRIVACY is strict; the server enforces the private-term dictionary with 409 PRIVACY_HOLD.\nSet the token in SPIEGEL_TOKEN or the config file; --token TOKEN also works but stays in shell history and process lists.";
 /** The raster type named by the leading bytes, which the server checks again. */
 function rasterType(b: Uint8Array): MediaMimeType | undefined {
   const head = Buffer.from(b.subarray(0, 12)).toString("latin1");
@@ -121,6 +122,9 @@ export async function main(args: string[]) {
       until: string,
       expected: string,
       execute: flag,
+      details: flag,
+      prefix: string,
+      personal: flag,
       "write-status": string,
       repo: string,
       diff: flag,
@@ -139,6 +143,16 @@ export async function main(args: string[]) {
   }
   const show = (r: unknown) =>
     console.log(JSON.stringify(r, null, v.json ? undefined : 2));
+  if (cmd === "wiki") {
+    if (v["dry-run"] && v.execute)
+      throw Error("Choose either --dry-run or --execute");
+    if (rest[0] === "inspect" || (rest[0] === "import" && !v.execute))
+      return show(await inspectWiki(rest[1], v));
+    if (!v.scope) throw Error("wiki requires an explicit --scope");
+    if (!["import", "list", "export", "lint", "ask"].includes(rest[0]))
+      throw Error(usage);
+    if (v["dry-run"]) throw Error("--dry-run applies to wiki import");
+  }
   if (cmd === "deploy")
     return deploy(
       v.name ?? "spiegel",
@@ -166,6 +180,8 @@ export async function main(args: string[]) {
         "spiegel_observe",
       ],
       mcp_full_url_suffix: "?tools=full",
+      hindsight_mcp_url: "https://spiegel.example.workers.dev/mcp/space/",
+      hindsight_auth: "Bearer token issued by Spiegel for this scope",
     });
   }
   if (cmd === "doctor") {
@@ -320,6 +336,19 @@ export async function main(args: string[]) {
     }
     throw Error("Local privacy hold");
   };
+  if (cmd === "wiki" && v.scope) {
+    if (rest[0] === "import")
+      return show(await inspectWiki(rest[1], v, { scope: v.scope, call }));
+    if (rest[0] === "ask")
+      return show(
+        await call("wiki/compile", {
+          scope: v.scope,
+          query: scrubQuery(rest.slice(1).join(" ")),
+          synthesize: !!v.synthesize,
+        }),
+      );
+    return show(await remoteWiki(call, v.scope, rest[0], rest[1], v.details));
+  }
   function cleanRow(i: RetainInput): RetainInput {
     if (!i.scope || !(i.body.trim() || i.media?.length))
       throw Error("Body and --scope are required");

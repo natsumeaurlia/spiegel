@@ -322,6 +322,9 @@ export async function passages(
   // What a filter or another point in time leaves out must not come back as a neighbour.
   const f = r.filter,
     plain =
+      !f?.where &&
+      !f?.kinds &&
+      !res.current_value_filter &&
       !f?.all?.length &&
       !f?.any?.length &&
       !f?.none?.length &&

@@ -6,6 +6,24 @@ Spiegel is a memory engine for AI agents and people that runs entirely on Cloudf
 
 It aims to return the memories that matter and nothing else. Recall combines identifier, body, tag, temporal, dense and graph evidence through a scale-invariant chance gate, verifies weak matches with a cross-encoder when reranking is enabled, and returns an empty result when nothing is supported. On the PrecisionMemBench scale ladder (35 to 25,008 documents, `--rerank on`), empty-gold error stays between 0.08 and 0.16 (2 to 4 of 25 questions; 0.00 in structured mode, measured on v2); remaining retrieval gaps are passages inside long documents, `multi-hop` recall and raw-text structured extraction (`docs/benchmarks.md`).
 
+[日本語の使い方](docs/shared-memory.ja.md) · [Share memory between agents](docs/shared-memory.md) · [Design and research](docs/memory-design.md)
+
+## Share a decision
+
+An agent records a meeting on Tuesday. Someone moves it to Thursday in another session. A third agent can find the current day, check both sources and flag conflicting statements. A person can keep the decision in Markdown or save the question as a live wiki page.
+
+1. [Deploy](docs/deployment.md) and issue a scoped token for each client. For shared use, set `SPIEGEL_PRIVACY=strict` before adding data. The supplied templates use the personal preset.
+2. For clients using Hindsight's MCP tool names, set the URL to `https://YOUR-WORKER.example.workers.dev/mcp/space/` and send a Spiegel bearer token. Replace `space` with the desired scope. See the [supported subset and limits](docs/shared-memory.md#compatibility). Native clients can use `/mcp?tools=full`.
+3. For access to published notes only, use **Wiki → Connect AI** and choose the wiki-only profile. It generates Codex or Claude Code settings for `/mcp/kb/space/` and a separate scoped key. Add the draft grant to let an agent suggest changes for review.
+4. Open **Wiki** to write a page, review links, ask a question or preview an Obsidian folder locally. Choose the notes to import. [Export](docs/shared-memory.md#maintain-pages) writes a fresh Markdown tree.
+
+<details>
+<summary>Project wiki with linked notes and sources</summary>
+
+![Example wiki with project decisions, open questions and backlinks](assets/wiki-ja.png)
+
+</details>
+
 ## Features
 
 - Hybrid recall with rank fusion, personalized PageRank over entities and a scale-invariant evidence gate (`fill` context tier and `frame` neighbor framing opt-in).
@@ -19,6 +37,8 @@ It aims to return the memories that matter and nothing else. Recall combines ide
 - CLI and a Tasklog plugin (in-process SDK, service binding or remote MCP).
 
 ## Benchmarks and comparison
+
+The table below reports earlier frozen runs. For the current shared-memory work, see the [Japanese session audit](docs/benchmarks.md#shared-memory-audits). It counts admitted evidence, optional context, missing answers and coverage of multiple sources separately.
 
 | Benchmark                 | Metric     | Spiegel | Hindsight | Supermemory | Honcho |  Mem0 |
 | ------------------------- | ---------- | ------: | --------: | ----------: | -----: | ----: |

@@ -3,7 +3,7 @@
 exports[`tool names and fields of /mcp stay as published 1`] = `
 {
   "append_session": [
-    "scope,sessionId,messages,turnEnd,session,ackedThought,knownMemories,audience",
+    "scope,sessionId,messages,turnEnd,handoff,session,ackedThought,knownMemories,audience",
     "scope,sessionId,messages",
   ],
   "audit_trajectory": [

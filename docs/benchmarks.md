@@ -47,6 +47,73 @@ benchmarks/amb/calibrate.py TAG
 
 It fits the reranker's probability scale (`shift`, `temp`), `accept` and `floor` on the memory benchmarks and writes `benchmarks/calibration/bge-reranker-base.json`, named by the calibration key (the model name after its last `/`). Copy the printed values into `defaults.calibration` in `packages/core/src/settings.ts`. `margin`, `band` and `near` are chosen on the development split, not fitted.
 
+## Shared memory audits
+
+The [shared-memory design](memory-design.md) calls for three checks. Can another agent use a correction on an ordinary task? Which supporting records does a search admit? How often does it return something when the bank has no answer? These checks do not grade an AI's final prose or measure a production deployment.
+
+### Local handoff and load
+
+```sh
+bun install --frozen-lockfile
+bun run build
+node benchmarks/continuity/handoff.mjs
+bun benchmarks/continuity/scale.ts 100000 30
+```
+
+The first check starts the built Worker on loopback with temporary local D1, strict privacy, separate credentials and no AI provider. It sends Claude Code and Codex hook events through the built Node executable. The user asks for a meeting invitation without mentioning memory. The next subject is a correction in Japanese. The script checks the current evidence, the older claim in history, bank isolation, a read-only consumer, a live page and a question whose second part is unanswered. These are simulated host events. There is no agent generating or judging an invitation. The same check runs the Node CLI on two linked Japanese Markdown files. It previews them offline, imports twice without duplicates, checks links and exports with a wiki-only key, compares the text and verifies refusal to overwrite an existing directory.
+
+To run the optional interoperability check, set the following environment variable to a Python interpreter with the [MCP SDK](https://github.com/modelcontextprotocol/python-sdk) installed. We tested `mcp==1.30.0`. The script launches that interpreter against the same disposable Worker and passes only locally generated test keys on standard input. It checks tool discovery on all three bank routes, storing and reading through different clients, a refreshed live page and a wiki-only key that may submit drafts.
+
+```sh
+SPIEGEL_TEST_MCP_PYTHON=/path/to/venv/bin/python node benchmarks/continuity/handoff.mjs
+```
+
+The second check inserts five ordinary memories through the API, then bulk loads 99,995 synthetic distractors. It asks the same four questions 30 times each after warm-up. All 120 reads returned the expected top record or abstention. None returned the forbidden example or the outdated meeting as current evidence. With concurrent offline jobs, local p95 was 368 ms for the changed meeting, 286 ms for the other note, 93 ms for an identifier and 93 ms for the unknown fee. This measures repeated SQLite reads on one machine. It gives no production latency or write-throughput guarantee.
+
+### Japanese conversations
+
+[LongMemEval-JA](https://huggingface.co/datasets/hisashi-ito/longmemeval-ja) is a Japanese adaptation of [LongMemEval](https://github.com/xiaowu0162/LongMemEval). The questions share ancestry with earlier English evaluations. These are diagnostic runs. The data, history text and model caches are outside this repository.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/control"
+git archive 31deea1 packages/core/src | tar -x -C "$work/control"
+rev=7b659d3780ef04c3c9fbe1a1f6278a290bca8435
+curl --fail --location --output "$work/ja.json" \
+  "https://huggingface.co/datasets/hisashi-ito/longmemeval-ja/resolve/$rev/longmemeval_ja_s.json"
+echo "7d8343df37fa31a4e2bd409a02ee04d043bb025ad42fdbfc27d4da1968f3d6e5  $work/ja.json" | shasum -a 256 -c -
+bun benchmarks/continuity/japanese.ts "$work/ja.json" "$work/control" > "$work/rows.jsonl"
+bun benchmarks/continuity/japanese.ts summary "$work/rows.jsonl"
+```
+
+Use `SHARD=0/4` through `SHARD=3/4` for four disjoint runs and pass all four JSONL files to `summary`. Confirm 500 rows. For each question the driver builds a fresh, in-memory, personal-mode database with the same new ingestion path for both engines. It preserves conversation dates in Japan time and uses local ordinal IDs. The index sees the turns, roles and timestamps. Only the scorer receives the original session IDs and gold labels. The comparison isolates retrieval and does not compare two historical ingestion pipelines. There are no embeddings, reranker, judge or answer calls. Both sides use an exchange frame and up to eight hits.
+
+| Measure                                                              | Control `31deea1` |  Search | Answer policy |
+| -------------------------------------------------------------------- | ----------------: | ------: | ------------: |
+| At least one required session admitted                               |           355/470 | 355/470 |       348/470 |
+| All required sessions admitted                                       |           260/470 | 260/470 |       257/470 |
+| All required sessions admitted on multi-session questions            |           128/300 | 128/300 |       126/300 |
+| All complete marked turns present in admitted exchanges              |           221/470 | 221/470 |       220/470 |
+| All required sessions in the first eight including extra context     |           397/470 | 397/470 |       397/470 |
+| All complete marked turns in the first eight including extra context |           346/470 | 346/470 |       346/470 |
+| No admitted memories on absent questions                             |             14/30 |   14/30 |         14/30 |
+
+The 500 rows contain 23,867 sessions and 260,639 turns, counted across questions. A complete turn requires its full NFC-normalized text, ignoring whitespace, in a returned body or exchange field from the correct session. A clipped excerpt may be useful without passing that test. A correct session can still contain the wrong passage. The answer-policy column scores `recall` with a stricter evidence threshold. It does not call `reflect` or grade generated answers.
+
+Initially the strict threshold also affected ordinary search and lowered all-session coverage from 260 to 257. After seeing those aggregate results we limited that policy to answering and explicit pruning. The repeats are regression tests. The outstanding issues are incomplete support across conversations and accepting a related memory on 16 of 30 absent questions. Treat the [earlier held-out results](#round-10-held-out-results-questions-in-japanese) as historical.
+
+### Development replay
+
+See [Round 11](../benchmarks/TUNING.md#round-11) for the separate replay of five development indexes. Reproduction requires local copies of the development corpus, indexes and the exact optional model caches. Given `DEV_ROOT/dev/*_dev.{questions,corpus}.jsonl`, matching `DEV_ROOT/db/*_dev.sqlite` for local retrieval or `DEV_ROOT/dbp/*_dev.sqlite` for cached retrieval, run the following with the control checkout above.
+
+```sh
+bun benchmarks/continuity/dev.ts "$DEV_ROOT" "$work/control"
+bun benchmarks/continuity/dev.ts "$DEV_ROOT" "$work/control" "$CACHE_A" "$CACHE_B"
+ANSWER_POLICY=1 bun benchmarks/continuity/dev.ts "$DEV_ROOT" "$work/control" "$CACHE_A" "$CACHE_B"
+```
+
+The driver rejects questions outside the development split. It rebuilds the optional ledgers on temporary copies. Model replay reads previously saved provider results without an online fallback. Check the per-model miss counters and the set names before comparing runs.
+
 ## Round 10 held-out results: questions in Japanese
 
 Freeze in `benchmarks/FREEZE.md` (core SHA-256 `0c2a71fea5bc`), `@cf/google/embeddinggemma-2` and `@cf/cloudflare/clef-flash` on Workers AI, a local copy of `bge-reranker-base` (`scale: "logit"`), no model call when storing, unlimited search budget, `limit: 8, fill: 8`, the reply cut at 5,300 tokens. The baseline is the engine of round 9 (`3253e2b`). Each system ran once. The questions of `jqara`, `xor` and `k8s` had never been opened. `locomo_ja` is a new translation of eight LoCoMo conversations: the English originals of three of them belong to the development split of rounds 1 to 5 and those of the other five ran as held-out questions of v2. Brackets hold 95% bootstrap intervals of the paired difference; the mean gives every set the same weight.

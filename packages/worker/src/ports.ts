@@ -43,6 +43,11 @@ export interface Env {
     }>;
   };
   SETUP_TOKEN: string;
+  SPIEGEL_DEFAULT_BANK?: string;
+  /** Set to hindsight to serve bare /mcp as the multi-bank dialect. */
+  SPIEGEL_MCP_DIALECT?: string;
+  /** Local, quote-backed histories and timelines. No extra AI calls. */
+  SPIEGEL_CONTINUITY?: string;
   SPIEGEL_EMBEDDING_MODEL?: string;
   /** `logit` or `probability`: what the reranker returns. Unset leaves the calibrated gates off. */
   SPIEGEL_RERANK_SCALE?: string;
@@ -404,10 +409,15 @@ export function service(
     "SPIEGEL_CELL_MODE",
   );
   const db = d1(e.DB),
-    baseConfig = withPreset(
-      e.SPIEGEL_TIER,
-      waits ? { autoApproveAgentWrites: false } : undefined,
-    ),
+    baseConfig = withPreset(e.SPIEGEL_TIER, {
+      ...(waits ? { autoApproveAgentWrites: false } : {}),
+      ...(e.SPIEGEL_CONTINUITY === "true"
+        ? {
+            values: { enabled: true, resolve: true, tokens: 400 },
+            topics: { enabled: true, tokens: 600 },
+          }
+        : {}),
+    }),
     config =
       cellMode !== "off"
         ? {

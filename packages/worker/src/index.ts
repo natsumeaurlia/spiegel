@@ -48,6 +48,8 @@ import {
   pruneSessions,
   audit,
 } from "./auth";
+import { wikiIndex, readWiki, saveWiki, compileWiki } from "./wiki";
+import { bankEndpoint } from "./hindsight";
 import { mcp, versions } from "./mcp";
 import { handleEvents } from "./events";
 const schemas = new WeakMap<Env["DB"], Promise<void>>();
@@ -307,14 +309,14 @@ app.onError((err, c) => {
     "Cache-Control": "no-store",
   });
 });
-// Only /api/ and /mcp reach the API. Every other path is a dashboard asset.
+const isMcp = (path: string) => path === "/mcp" || path.startsWith("/mcp/");
 app.use(async (c, next) => {
   const path = c.req.path;
-  if (path !== "/mcp" && !path.startsWith("/api/"))
+  if (!isMcp(path) && !path.startsWith("/api/"))
     return c.env.ASSETS.fetch(c.req.raw);
   const origin = c.req.header("Origin");
   check(!origin || origin === new URL(c.req.url).origin, "FORBIDDEN");
-  if (path === "/mcp" && c.req.method !== "POST")
+  if (isMcp(path) && c.req.method !== "POST")
     return c.body(null, 405, { Allow: "POST", "Cache-Control": "no-store" });
   const { db, api, deps, externalRerank, models } = await open(c.env);
   c.set("db", db);
@@ -393,8 +395,26 @@ app.delete("/api/session", async (c) => {
   return c.json({ ok: true });
 });
 app.use(async (c, next) => {
-  const sent = c.req.path === "/mcp" ? "" : getCookie(c, "spiegel");
-  c.set("p", await verify(c, signingIn(c) ? c.var.body.token : sent));
+  const sent = isMcp(c.req.path) ? "" : getCookie(c, "spiegel");
+  const principal = await verify(c, signingIn(c) ? c.var.body.token : sent);
+  // A published-wiki client cannot sign in to the dashboard or switch to
+  // memory tools, session history, AI compilation or any other route.
+  if (principal.kind === "agent" && principal.grants?.includes("wiki:read")) {
+    const page =
+      c.req.method === "GET" && /^\/api\/wiki(?:\/[1-9]\d*)?$/.test(c.req.path);
+    const kb =
+      c.req.method === "POST" &&
+      c.req.path.startsWith("/mcp/kb/") &&
+      bankEndpoint(c.req.path)?.knowledge === true;
+    check((page || kb) && !!bearer(c), "FORBIDDEN");
+    c.set("p", {
+      ...principal,
+      grants:
+        kb && principal.grants.includes("wiki:draft")
+          ? ["read", "write"]
+          : ["read"],
+    });
+  } else c.set("p", principal);
   await next();
 });
 app.post("/api/session", async (c) => {
@@ -402,11 +422,17 @@ app.post("/api/session", async (c) => {
   setCookie(c, "spiegel", value, { ...cookie, maxAge: 43200 });
   return c.json({ ok: true });
 });
-app.post("/mcp", (c) => {
+const rpc = (c: C) => {
   if (c.var.body?.params?.name === "spiegel_append_session") background(c);
   const version = c.req.header("MCP-Protocol-Version");
   check(!version || versions.includes(version));
   return mcp(c.var.api, c.var.p, c.var.body, {
+    banks: bankEndpoint(
+      c.req.path,
+      c.req.header("X-Bank-Id"),
+      c.req.query("tools") ?? c.env.SPIEGEL_MCP_DIALECT,
+      c.env.SPIEGEL_DEFAULT_BANK,
+    ),
     toolset: c.req.query("tools") === "full" ? "full" : "slim",
     autoApprove: async () =>
       (await settings(c.var.deps)).auto_approve_agent_writes,
@@ -421,7 +447,9 @@ app.post("/mcp", (c) => {
         : c.var.api.retain(p, input);
     },
   });
-});
+};
+app.post("/mcp", rpc);
+app.post("/mcp/*", rpc);
 // A resource path checks its id before the grant, so a malformed id is a 400 for every token.
 for (const path of [
   "/api/memories/:id",
@@ -451,6 +479,7 @@ app.use(async (c, next) => {
       "/api/brief",
       "/api/recall",
       "/api/reflect",
+      "/api/wiki/compile",
       "/api/usage",
       "/api/decide",
       "/api/audit-trajectory",
@@ -577,6 +606,31 @@ app.delete(
     api.sessions.remove(p, c.var.sid, { scope: c.req.queries("scope") }),
   ),
 );
+app.get(
+  "/api/wiki",
+  json((api, p, _, c) =>
+    wikiIndex(
+      api,
+      p,
+      c.req.query("scope") ?? "space",
+      c.req.query("cursor"),
+      c.req.query("q"),
+    ),
+  ),
+);
+app.get(
+  "/api/wiki/:id",
+  json((api, p, _, c) =>
+    readWiki(
+      api,
+      p,
+      c.req.query("scope") ?? "space",
+      id.parse(c.req.param("id")),
+    ),
+  ),
+);
+app.post("/api/wiki", owner(saveWiki));
+app.post("/api/wiki/compile", json(compileWiki));
 app.get(
   "/api/memories",
   json((api, p, _, c) =>
