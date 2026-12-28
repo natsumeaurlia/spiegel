@@ -63,6 +63,8 @@ try {
     "night.propose",
     "delete.stage",
     "leg.dense",
+    "knn.link",
+    "knn.stale",
   ])
     if (!names.has(n)) throw Error("Missing statement " + n);
   const ddl = [

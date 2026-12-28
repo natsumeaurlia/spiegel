@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { test, expect, afterAll } from "bun:test";
+import { test, expect, beforeAll, afterAll } from "bun:test";
 import { appendFileSync } from "node:fs";
 import {
   createSpiegel,
@@ -21,13 +21,20 @@ import { extractAtomicFacts } from "../src/extract";
 import { consolidateProfiles } from "../src/profiles";
 import { chunkHeaders, extractContextHeader, frameTurn } from "../src/sessions";
 import { syncCopies } from "../src/queue";
-afterAll(() => {
+function captureStatements() {
   if (process.env.SQL_CAPTURE)
     appendFileSync(
       process.env.SQL_CAPTURE,
       JSON.stringify([...registry]) + "\n",
     );
+}
+// Plan checks need all shapes exercised in this file. Earlier suites can fill
+// the bounded process-wide registry, so save their SQL before starting afresh.
+beforeAll(() => {
+  captureStatements();
+  registry.clear();
 });
+afterAll(captureStatements);
 const owner: Principal = {
   kind: "owner",
   ref: "user:7",
