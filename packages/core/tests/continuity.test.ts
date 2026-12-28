@@ -357,3 +357,136 @@ test("written Japanese quantities resolve against Arabic numerals while history 
   expect(claimOf("月の予算は十十万円です。")).toBeNull();
   expect(claimOf("月の予算は十二万円に変更する予定。")).toBeNull();
 });
+
+test("two first-person reports outrank a hypothetical example in a reply", async () => {
+  const s = await ledger(config);
+  await s.say("秋に参加した陶芸教室では、手びねりで青い小鉢を作りました。");
+  await s.say("春の陶芸教室で焼いたのは、海の色をしたマグカップです。");
+  for (const t of [
+    "秋の水彩画の講座で描いたのは花束です。",
+    "次の片付けに向けて、収納棚を整理しておこう。",
+    "今週は展示の片付けがあります。",
+    "食器の出品に備え、大切な作品を梱包しています。",
+    "自転車を修理するのにいくら必要か知っていますか？",
+    "この前はスポーツ大会を運営した。",
+    "先月は清掃と買い出しを担当しました。",
+    "朝から地域の食堂で出店の相談をした。",
+  ])
+    await s.say(t);
+  await s.talk([
+    ["user", "週末に何をしようかな。"],
+    [
+      "assistant",
+      "春の陶芸教室で作った作品のような例として、小皿やお茶碗があります。",
+    ],
+  ]);
+  const ask = (query: string) =>
+    s.api.recall(owner, {
+      query,
+      scope: ["team"],
+      frame: "exchange",
+      fill: 8,
+      rerank: "off",
+      evidencePolicy: "answer",
+    });
+  const r = await ask("陶芸教室で私が作った器はどれ？");
+  const answer = r.memories.map((m) => m.body).join("\n");
+  expect(answer).toContain("青い小鉢");
+  expect(answer).toContain("マグカップ");
+  expect(answer).not.toContain("小皿");
+  expect(r.context?.some((x) => x.body.includes("例として"))).toBeTrue();
+  expect((await ask("陶芸教室の参加料金はいくら？")).memories).toHaveLength(0);
+  expect(
+    (await ask("ガラス工房の講座で何を作りましたか？")).memories,
+  ).toHaveLength(0);
+});
+
+test("a Japanese list keeps the second subject in view and filters every vector result", async () => {
+  const s = await ledger(config);
+  await s.say("美術館の企画展で使った照明設備と展示台は南倉庫に返しました。");
+  await s.say("朗読劇の音響機材と録音装置は東公民館の舞台袖にあります。");
+  await s.say("他社専用の朗読劇の録音装置は西公民館にある。", {
+    scope: "other",
+  });
+  for (const body of [
+    "美術館の休館日は月曜日です。",
+    "展覧会の後はお弁当を配りました。",
+    "駅前の劇場には花を届けました。",
+    "週末は図書室で読書をします。",
+    "地域の運動会にはお茶と水を備えました。",
+    "部室の備品リストは新しく作り直しました。",
+  ])
+    await s.say(body);
+  const query = [
+    "美術館の企画展が終了したあと、使用した照明設備と展示台をどこに返したか確認してください。",
+    "朗読劇に必要な音響機材と録音装置についても記録を探して、それぞれの保管場所を教えてください。",
+  ].join("\n");
+  const ask = (rerank: "on" | "off", options = {}) =>
+    s.api.recall(owner, {
+      query,
+      scope: ["team"],
+      frame: "exchange",
+      rerank,
+      fill: 8,
+      explain: true,
+      ...options,
+    });
+  const check = (rows: { body: string }[]) => {
+    const text = rows.map((x) => x.body).join("\n");
+    expect(text).toContain("南倉庫");
+    expect(text).toContain("東公民館");
+    expect(text).not.toContain("西公民館");
+  };
+  const lexical = await ask("off");
+  check([...lexical.memories, ...(lexical.context ?? [])]);
+  const calls: string[][] = [];
+  s.d.embedder = {
+    model: "BAAI/bge-m3",
+    dims: 1024,
+    async embed(texts) {
+      calls.push(texts);
+      return texts.map(() => new Float32Array(1024).fill(1 / 32));
+    },
+  };
+  await s.db.run(
+    "UPDATE sp_memories SET vector_id='sp-m'||id||'-v'||version||'-g'||scope_generation",
+  );
+  const all = await s.db.all<{ id: string }>(
+    "SELECT vector_id id FROM sp_memories ORDER BY id",
+  );
+  s.d.vectors = {
+    async upsert() {},
+    async delete() {},
+    async query() {
+      return all.map((x, i) => ({ id: x.id, score: 1 - i / 100 }));
+    },
+  };
+  const sent: string[] = [];
+  s.d.reranker = {
+    model: "BAAI/bge-reranker-v2-m3",
+    scale: "logit",
+    async rank(_, texts) {
+      sent.push(...texts);
+      return texts.map((t) =>
+        t.includes("南倉庫") ? 4 : t.includes("東公民館") ? 3 : -9,
+      );
+    },
+  };
+  await s.db.run(
+    "UPDATE sp_settings SET ai_enabled=1,vector_enabled=1,consent_at=1,search_daily_calls=100,search_daily_tokens=500000",
+  );
+  const ranked = await ask("on");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.length).toBe(2);
+  expect(calls[0]!.join("\n")).toContain("音響機材");
+  expect(sent.length).toBeGreaterThan(2);
+  expect(sent.join("\n")).not.toContain("他社専用");
+  expect(ranked.explain!.gate.logit_accept).toBe(1);
+  check(ranked.memories);
+  const strict = await ask("on", { minScores: { reranker: 0.97 } });
+  expect(strict.memories.map((x) => x.body).join("\n")).not.toContain(
+    "東公民館",
+  );
+  await ask("on", { also: ["機材の保管場所"] });
+  expect(calls.at(-1)).toEqual([query, "機材の保管場所"]);
+});

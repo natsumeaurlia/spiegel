@@ -163,6 +163,34 @@ test("external HTTP reranker enforces scheme, avoids redirects, parses all forma
       return_documents: false,
     });
 
+    respond([
+      { index: 1, score: 2 },
+      { index: 0, score: -3 },
+    ]);
+    const tei = service(
+      env({
+        SPIEGEL_RERANK_URL: "http://127.0.0.1:8080/rerank",
+        SPIEGEL_RERANK_MODEL: "BAAI/bge-reranker-v2-m3",
+        SPIEGEL_RERANK_SCALE: "logit",
+        SPIEGEL_RERANK_FORMAT: "tei",
+        SPIEGEL_RERANK_TIMEOUT_MS: "15000",
+      }),
+    ).deps.reranker!;
+    expect(await tei.rank("query", ["first", "second"])).toEqual([-3, 2]);
+    expect(JSON.parse(String(seen.at(-1)!.init.body))).toEqual({
+      query: "query",
+      texts: ["first", "second"],
+      raw_scores: true,
+    });
+    expect(() =>
+      service(
+        env({
+          SPIEGEL_RERANK_URL: "http://127.0.0.1:8080/rerank",
+          SPIEGEL_RERANK_FORMAT: "unknown",
+        }),
+      ),
+    ).toThrow("SPIEGEL_RERANK_FORMAT");
+
     // Does not inherit Workers AI @cf/... model or scale when URL alone is set.
     respond([{ index: 0, score: 0.4 }]);
     const noInherit = service(
@@ -721,4 +749,67 @@ test("a slow moment does not rest Clef, only failures one after another do", asy
     Date.now = clock;
   }
   expect(clock() - start).toBeLessThan(4000);
+});
+
+test("the external reranker accepts a bounded request timeout", () => {
+  const external = (ms: string) =>
+    service(
+      env({
+        SPIEGEL_RERANK_URL: "https://rerank.example.invalid/v1/rerank",
+        SPIEGEL_RERANK_TIMEOUT_MS: ms,
+      }),
+    );
+  for (const ms of ["0", "-1", "1.5", "30001", "NaN"])
+    expect(() => external(ms)).toThrow("SPIEGEL_RERANK_TIMEOUT_MS");
+  expect(external("12000").externalRerank).toBe("ok");
+});
+
+test("BGE-M3 uses the text binding, a separate 1024d index and no image embedding", async () => {
+  let reply: unknown;
+  const calls: unknown[] = [];
+  const envM3 = env({
+    SPIEGEL_EMBEDDING_MODEL: "@cf/baai/bge-m3",
+    AI: {
+      async run(model, input) {
+        calls.push([model, input]);
+        return reply;
+      },
+    },
+  });
+  const e = service(envM3).deps.embedder!;
+  expect(e.model).toBe("@cf/baai/bge-m3");
+  expect(e.dims).toBe(1024);
+  expect(e.embedMultimodal).toBeUndefined();
+  expect(() => service({ ...envM3, SPIEGEL_EMBEDDING_DIMS: "768" })).toThrow(
+    "SPIEGEL_EMBEDDING_DIMS",
+  );
+  expect(() => service(env({ SPIEGEL_EMBEDDING_DIMS: "1024" }))).toThrow(
+    "SPIEGEL_EMBEDDING_DIMS",
+  );
+  const row = (n: number, v = 1) => Array(n).fill(v);
+  reply = { data: [row(1024, 0.25)] };
+  expect((await e.embed(["会議はいつ？"], "query"))[0][0]).toBe(0.25);
+  await e.embed(["要約 | 開催地\n\n大阪"], "document", { titles: ["要約"] });
+  reply = { data: [row(1024, 0.5), row(1024, 0.75)] };
+  const docs = await e.embed(["木曜です", "議事録\n\n金曜です"], "document", {
+    titles: ["決定", "議事録"],
+  });
+  expect(docs.map((v) => v[0])).toEqual([0.5, 0.75]);
+  expect(calls).toEqual([
+    [e.model, { text: ["会議はいつ？"] }],
+    [e.model, { text: ["要約 | 開催地\n\n大阪"] }],
+    [e.model, { text: ["決定\n\n木曜です", "議事録\n\n金曜です"] }],
+  ]);
+  for (const data of [
+    [],
+    [row(768)],
+    [row(1025)],
+    [row(1024, 0)],
+    [row(1024, NaN)],
+    [row(1024).map(String)],
+    [{ index: 0, embedding: row(1024) }],
+  ]) {
+    reply = { data };
+    await expect(e.embed(["x"], "query")).rejects.toThrow("INVALID_INPUT");
+  }
 });

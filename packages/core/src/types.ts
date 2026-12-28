@@ -377,7 +377,9 @@ export interface RetainInput {
     version?: string;
     visibilityKey?: string | null;
   };
-  chunk?: "auto" | "none";
+  /** "paragraph" keeps headings and prose together in short, verbatim passages.
+   * Use the same mode when retaining the document again. */
+  chunk?: "auto" | "paragraph" | "none";
   labels?: ExtractionLabel[];
   status?: "proposed" | "approved";
   confirmPrivacy?: boolean;
@@ -1745,6 +1747,19 @@ export interface LanguageConfig {
   dense?: number;
   /** `rerank.weight` by the last part of the reranker's name. */
   rerankWeight?: Record<string, number>;
+  /** An embedding and cross-encoder measured as a pair, without a final judge.
+   * Use null to keep the general search settings for that pair. */
+  passageRanker?: {
+    embedding: string;
+    model: string;
+    calibration: {
+      accept: number;
+      near: number;
+      floor: number;
+      shift: number;
+      temp: number;
+    };
+  } | null;
   /**
    * By the last part of the judge's name: a passage it gives at least `admit` joins the answer although the gate left it
    * out, and when it read all that may be the answer and gives every passage less than `refuse` there is none.

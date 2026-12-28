@@ -10,7 +10,7 @@ import {
   type SpiegelDeps,
 } from "../src";
 import { sqlite } from "../src/drivers/sqlite";
-import { inLanguage } from "../src/settings";
+import { inLanguage, passageSettings } from "../src/settings";
 import { isJapanese, mostlyJapanese } from "../src/text";
 
 const owner: Principal = {
@@ -144,6 +144,69 @@ test("a language replaces defaults and never what the owner chose", () => {
     kept = inLanguage(own, "ja", bge);
   expect(kept.fusion.a.dense).toBe(0.4);
   expect(kept.rerank.weight).toBe(0.9);
+});
+
+test("the Japanese passage calibration requires both models, a known scale and no judge", async () => {
+  const db = sqlite(new Database(":memory:"));
+  const d: SpiegelDeps = {
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+    embedder: {
+      model: "@cf/baai/bge-m3",
+      dims: 1024,
+      async embed() {
+        return [];
+      },
+    },
+    reranker: {
+      model: "BAAI/bge-reranker-v2-m3",
+      scale: "logit",
+      async rank() {
+        return [];
+      },
+    },
+  };
+  const tuned = passageSettings(defaults, "ja", d)!;
+  expect(tuned.rerank.max).toBe(60);
+  expect(tuned.calibration["bge-reranker-v2-m3"]).toMatchObject({ temp: 1.61 });
+  expect(defaults.rerank.max).toBe(40);
+  expect(defaults.calibration["bge-reranker-v2-m3"]).toBeUndefined();
+  const custom = passageSettings(
+    {
+      ...defaults,
+      rerank: { ...defaults.rerank, tokens: 8000, max: 14, weight: 0.35 },
+      calibration: { "bge-reranker-v2-m3": { accept: 3 } },
+    },
+    "ja",
+    d,
+  )!;
+  expect(custom.rerank).toMatchObject({ tokens: 8000, max: 14, weight: 0.35 });
+  expect(custom.calibration["bge-reranker-v2-m3"]).toEqual({ accept: 3 });
+  expect(passageSettings(defaults, "en", d)).toBeUndefined();
+  expect(
+    passageSettings(
+      { ...defaults, languages: { ja: { passageRanker: null } } },
+      "ja",
+      d,
+    ),
+  ).toBeUndefined();
+  for (const other of [
+    { ...d, embedder: { ...d.embedder!, model: "other" } },
+    { ...d, reranker: { ...d.reranker!, model: "other" } },
+    { ...d, reranker: { ...d.reranker!, scale: undefined } },
+    {
+      ...d,
+      judge: {
+        model: "eval",
+        tokenCost: 1,
+        async read() {
+          return [];
+        },
+      },
+    },
+  ])
+    expect(passageSettings(defaults, "ja", other)).toBeUndefined();
 });
 
 test("in Japanese the judge lets in what the gate left out", async () => {

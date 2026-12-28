@@ -151,6 +151,18 @@ export const defaults: SpiegelConfig = {
     ja: {
       dense: 2,
       rerankWeight: { "bge-reranker-base": 0.55 },
+      // Raw v2-m3 logits, fitted on Japanese development queries (round 12).
+      passageRanker: {
+        embedding: "bge-m3",
+        model: "bge-reranker-v2-m3",
+        calibration: {
+          accept: 1,
+          near: -2.5,
+          floor: -6.5,
+          shift: 3.9,
+          temp: 1.61,
+        },
+      },
       judge: { "clef-flash": { admit: 0.8, refuse: 0.04 } },
     },
   },
@@ -260,6 +272,41 @@ export function inLanguage(
         : c.rerank,
   };
 }
+/** Use the dense shortlist and rerank whole passages only for a measured
+ * model pair. Keep the owner's limits and any explicit calibration. */
+export function passageSettings(
+  c: SpiegelConfig,
+  language: string,
+  d: SpiegelDeps,
+): SpiegelConfig | undefined {
+  const pair = c.languages?.[language]?.passageRanker;
+  if (
+    !pair ||
+    d.judge ||
+    !d.embedder ||
+    !d.reranker?.scale ||
+    calibrationKey(d.embedder.model) !== pair.embedding ||
+    calibrationKey(d.reranker.model) !== pair.model
+  )
+    return;
+  const { rerank, select } = c;
+  return {
+    ...c,
+    select: {
+      ...select,
+      perSource:
+        select.perSource === defaults.select.perSource ? 16 : select.perSource,
+    },
+    rerank: {
+      ...rerank,
+      max: rerank.max === defaults.rerank.max ? 60 : rerank.max,
+      tokens: rerank.tokens === defaults.rerank.tokens ? 52000 : rerank.tokens,
+      weight: rerank.weight === defaults.rerank.weight ? 0.99 : rerank.weight,
+    },
+    calibration: { [pair.model]: pair.calibration, ...c.calibration },
+  };
+}
+
 /** Logit of a probability, clamped so 0 and 1 stay finite. */
 export const logit = (p: number) => {
   const x = Math.min(1 - 1e-6, Math.max(1e-6, p));

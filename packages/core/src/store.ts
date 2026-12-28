@@ -69,6 +69,7 @@ import {
 import { detectInstructionInjection } from "./poisoning";
 import {
   splitAsBefore,
+  splitSections,
   splitSession,
   splitExchanges,
   transcriptTurns,
@@ -806,12 +807,21 @@ export function store(d: SpiegelDeps) {
           typeof i.contextHeader === "string") &&
         (!i.source || (typeof i.source.ref === "string" && !!i.source.ref)),
     );
-    if (i.chunk === "auto" && weigh(i.body) > 1200) {
+    const paragraphs = i.chunk === "paragraph";
+    if (
+      (paragraphs && i.body.length > 800) ||
+      (i.chunk === "auto" && weigh(i.body) > 1200)
+    ) {
       const turns = transcriptTurns(i.body);
       let units = turns && splitExchanges(turns, { join: "" }),
-        chunks = units ? units.map((u) => u.text) : splitSession(i.body);
-      const older = splitAsBefore(i.body);
+        chunks = units
+          ? units.map((u) => u.text)
+          : paragraphs
+            ? splitSections(i.body)
+            : splitSession(i.body);
+      const older = paragraphs ? undefined : splitAsBefore(i.body);
       if (
+        older &&
         (older.length !== chunks.length ||
           older.some((x, k) => x !== chunks[k])) &&
         (await storedBefore(p, i, derived))

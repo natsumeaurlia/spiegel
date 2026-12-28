@@ -12,11 +12,11 @@ import {
   keysetPolicy,
   type Principal,
   type RecallResult,
-  type RecalledMemory,
   type SpiegelDeps,
 } from "../../packages/core/src";
 import { sqlite } from "../../packages/core/src/drivers/sqlite";
 import { sessions } from "../../packages/core/src/session-store";
+import { readerTokens } from "../../packages/core/src/sessions";
 import { recall } from "../../packages/core/src/recall/pipeline";
 
 type Turn = {
@@ -76,6 +76,16 @@ async function ingest(
     if (flushed !== turns.length) throw Error("Incomplete session");
   }
 }
+// An optional external js-tiktoken module lets two checkouts pay exactly the same
+// token prices. The engine never sees the tokenizer or the answer key.
+const tokenizer = process.env.CL100K_MODULE
+  ? (await import(resolve(process.env.CL100K_MODULE))).getEncoding(
+      "cl100k_base",
+    )
+  : undefined;
+const encoding = tokenizer ? "cl100k_base" : "estimate";
+const cost = (s: string): number =>
+  tokenizer ? tokenizer.encode(s, [], []).length : readerTokens(s);
 const norm = (text: string) => text.normalize("NFC").replace(/\s+/gu, "");
 function score(q: Example, r: RecallResult) {
   const ids = new Map(
@@ -87,27 +97,39 @@ function score(q: Example, r: RecallResult) {
       .filter((t) => t.has_answer)
       .map((t) => ({ ref: "session:" + session(i), text: norm(t.content) })),
   );
-  function hits(ms: RecalledMemory[]) {
-    const found = new Set(ms.map((m) => ids.get(m.source_ref ?? "")));
-    const sessions = [...gold].filter((id) => found.has(id)).length;
-    // A strict lower bound. A clipped quote or a paraphrase cannot receive
-    // credit for the complete labelled turn. A different turn in the same
-    // conversation only receives session credit.
-    const turns = turnText.filter(
-      (t) =>
-        t.text &&
-        ms.some(
-          (m) =>
-            m.source_ref === t.ref &&
-            [
-              m.body,
-              m.exchange?.answer,
-              m.exchange?.prompt,
-              m.exchange?.next,
-            ].some((x) => x && norm(x).includes(t.text)),
-        ),
-    ).length;
+  const candidates = [...r.memories, ...(r.context ?? [])].slice(0, 8);
+  const sized = candidates.map((m) => {
+    const ref = m.source_ref ?? "";
+    const parts = [
+      m.exchange?.prompt,
+      m.body,
+      m.exchange?.answer,
+      m.exchange?.next,
+    ].filter((x): x is string => !!x);
+    const text = parts.map(norm);
+    const source = q.haystack_session_ids.indexOf(ids.get(ref) ?? "");
+    if (source < 0) throw Error("Unrecognized source in session recall");
     return {
+      source,
+      relevant: gold.has(ids.get(ref)!),
+      tokens: cost(parts.join("\n\n")),
+      turns: turnText.flatMap((t, i) =>
+        t.ref === ref && t.text && text.some((s) => s.includes(t.text))
+          ? [i]
+          : [],
+      ),
+    };
+  });
+  function hits(count: number) {
+    const prefix = sized.slice(0, count),
+      relevant = prefix.filter((h) => h.relevant);
+    const sessions = new Set(relevant.map((h) => h.source)).size;
+    // A quoted fragment does not receive credit for a complete labelled turn.
+    const turns = new Set(prefix.flatMap((h) => h.turns)).size;
+    return {
+      count: prefix.length,
+      relevant: relevant.length,
+      tokens: prefix.reduce((n, h) => n + h.tokens, 0),
       any: +(sessions > 0),
       all: +(gold.size > 0 && sessions === gold.size),
       any_turn: +(turns > 0),
@@ -115,9 +137,11 @@ function score(q: Example, r: RecallResult) {
     };
   }
   return {
+    encoding,
+    hits: sized,
     empty: +!r.memories.length,
-    admitted: hits(r.memories.slice(0, 8)),
-    candidates: hits([...r.memories, ...(r.context ?? [])].slice(0, 8)),
+    admitted: hits(r.memories.length),
+    candidates: hits(candidates.length),
   };
 }
 async function evaluate(q: Example, control?: typeof recall) {
@@ -151,13 +175,25 @@ async function evaluate(q: Example, control?: typeof recall) {
       frame: "exchange" as const,
       rerank: "off" as const,
     };
-    const before = control ? score(q, await control(base, p, req)) : undefined;
-    const after = score(q, await recall(d, p, req));
+    // Older comparisons deliberately disabled the optional ledgers on the control.
+    const before = control
+      ? score(
+          q,
+          await control(process.env.LEGACY_CONTROL === "1" ? base : d, p, req),
+        )
+      : undefined;
+    const start = performance.now();
+    const response = await recall(d, p, req);
+    const elapsed = performance.now() - start;
+    if (Object.values(response.degraded).some(Boolean))
+      throw Error("Degraded recall");
+    const after = score(q, response);
     const answer = score(
       q,
       await recall(d, p, { ...req, evidencePolicy: "answer" }),
     );
     return {
+      elapsed,
       type: q.question_type,
       abs: q.question_id.endsWith("_abs"),
       sessions: q.haystack_sessions.length,
@@ -172,7 +208,10 @@ async function evaluate(q: Example, control?: typeof recall) {
     raw.close();
   }
 }
-type Row = Awaited<ReturnType<typeof evaluate>> & { index: number };
+export type Row = Awaited<ReturnType<typeof evaluate>> & {
+  index: number;
+  cluster: number;
+};
 function summary(rows: Row[]) {
   if (new Set(rows.map((x) => x.index)).size !== rows.length)
     throw Error("Duplicate row index");
@@ -233,6 +272,18 @@ if (process.argv[2] === "summary") {
         .recall
     : undefined;
   const data: Example[] = await Bun.file(path).json();
+  // Link questions sharing an annotated source. Ordinal group identifiers work
+  // across shards and keep the output free of the original session IDs.
+  const groups = data.map((_, i) => i);
+  const group = (i: number): number =>
+    groups[i] === i ? i : (groups[i] = group(groups[i]));
+  const owners = new Map<string, number>();
+  for (const [i, q] of data.entries())
+    for (const id of q.answer_session_ids) {
+      const prev = owners.get(id);
+      if (prev === undefined) owners.set(id, i);
+      else groups[group(i)] = group(prev);
+    }
   const [index, total] = (process.env.SHARD ?? "0/1").split("/").map(Number);
   if (
     !Number.isSafeInteger(index) ||
@@ -245,7 +296,11 @@ if (process.argv[2] === "summary") {
     if (i % total === index && i >= Number(process.env.FROM ?? 0)) {
       try {
         console.log(
-          JSON.stringify({ index: i, ...(await evaluate(q, control)) }),
+          JSON.stringify({
+            index: i,
+            cluster: group(i),
+            ...(await evaluate(q, control)),
+          }),
         );
       } catch (err) {
         console.error("Failed to process row", i);

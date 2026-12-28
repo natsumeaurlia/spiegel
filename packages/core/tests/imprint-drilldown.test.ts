@@ -20,6 +20,7 @@ import {
 } from "../src";
 import { sqlite } from "../src/drivers/sqlite";
 import { registry } from "../src/driver";
+import { splitSections } from "../src/sessions";
 import { columns, type Row } from "../src/policy";
 import { reindex } from "../src/queue";
 import { settings } from "../src/settings";
@@ -167,6 +168,10 @@ test("interleaveTop keeps each active leg's best hits inside the cap", () => {
   expect(
     interleaveTop(ranked, ["body_strict", "dense"], 2, 4).map((x) => x.id),
   ).toEqual([1, 2, 5, 6]);
+  // Reserve more dense hits within the same cap, after each arm's head.
+  expect(
+    interleaveTop(ranked, ["body_strict", "dense"], 1, 3, 2).map((x) => x.id),
+  ).toEqual([1, 5, 6]);
   // A leg that is not active is not protected; fused order fills the rest.
   expect(interleaveTop(ranked, ["body_strict"], 1, 3).map((x) => x.id)).toEqual(
     [1, 2, 3],
@@ -251,6 +256,39 @@ test("extractContextHeader keeps title, heading, parties, source and date", () =
     extractContextHeader("Plain text.", "", "logs/1700000000.123"),
   ).toBeNull();
   expect(extractContextHeader("x", "T".repeat(400))!.length).toBe(320);
+});
+
+test("paragraph retention preserves boundaries and is repeatable", async () => {
+  const a = "夜間作業の申し送り。".repeat(52) + "\r\n\r\n";
+  const b = "## 電源の確認\n" + "機材を点検する。".repeat(78);
+  const doc = a + b;
+  expect(splitSections(doc)).toEqual([a, b]);
+  for (const s of [
+    "あ".repeat(799) + "🎐" + "b".repeat(807),
+    "あ".repeat(799) + "\r\n" + "b".repeat(807),
+  ]) {
+    const pieces = splitSections(s);
+    expect(pieces.join("")).toBe(s);
+    expect(
+      pieces.every((x) => x.length <= 800 && !/[\r\uD800-\uDBFF]$/.test(x)),
+    ).toBe(true);
+  }
+  const { api } = await base();
+  const input = {
+    scope: "space",
+    body: doc,
+    chunk: "paragraph" as const,
+    source: { ref: "manual" },
+    idempotencyKey: "manual-1",
+  };
+  const first = await api.retain(owner, input);
+  expect(first.created).toBe(2);
+  expect((await api.get(owner, first.memories[1]!.id))!.body).toBe(b);
+  const again = await api.retain(owner, input);
+  expect(again.created).toBe(0);
+  expect(again.memories.map((x) => x.id)).toEqual(
+    first.memories.map((x) => x.id),
+  );
 });
 
 test("chunked documents keep their header per chunk while bodies stay verbatim", async () => {

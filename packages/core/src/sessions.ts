@@ -304,6 +304,38 @@ export function splitAsBefore(text: string, chars = 1200) {
   if (pending) parts.push(pending);
   return parts;
 }
+/** Prefer a section or paragraph, then a sentence or a word. Keep every
+ * character exactly once, including line endings and surrogate pairs. */
+export function splitSections(text: string) {
+  const chunks: string[] = [],
+    cap = 800;
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(text.length, start + cap);
+    if (end < text.length) {
+      const part = text.slice(start, end);
+      for (const boundary of [
+        /\r?\n(?=#{1,6}\s)|\r?\n\r?\n/g,
+        /[。！？]\s*|[.!?]\s+|\r?\n/g,
+        /\s/g,
+      ]) {
+        const last = [...part.matchAll(boundary)].at(-1);
+        if (last && last.index + last[0].length >= cap * 0.55) {
+          end = start + last.index + last[0].length;
+          break;
+        }
+      }
+      if (
+        /[\uD800-\uDBFF]/.test(text[end - 1]) ||
+        (text[end - 1] === "\r" && text[end] === "\n")
+      )
+        end--;
+    }
+    chunks.push(text.slice(start, end));
+    start = end;
+  }
+  return chunks;
+}
+
 export function balancedPool<T>(
   items: T[],
   kind: (value: T) => string,

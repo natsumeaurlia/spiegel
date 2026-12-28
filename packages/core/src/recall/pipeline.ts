@@ -1,3 +1,4 @@
+import { conversationEvidence, listParts, coverRequests } from "./conversation";
 import { valueSupport, questions } from "./support";
 import {
   balancedPool,
@@ -57,6 +58,7 @@ import {
   reserve,
   breaker,
   calibrationKey,
+  passageSettings,
   inLanguage,
   logit,
   type SettingsRow,
@@ -279,8 +281,19 @@ export async function recall(
       .map((x) => scrub(d.privacy, t, x))
       .filter((x) => x.state !== "held" && x.text.trim())
       .map((x) => x.text),
+    // A long list can exhaust the lexical index terms on its first item. Use
+    // the same bounded sections for dense lookup in one embedding request.
+    sections =
+      !req.longQuery &&
+      !req.also?.length &&
+      !options.baseline &&
+      question.state === "clean" &&
+      isJapanese(q)
+        ? listParts(intent.cleanedQuery)
+        : [],
     wordings = [
       intent.cleanedQuery,
+      ...sections,
       ...also.map((x) => parseTimeIntent(x, ref, tz).cleanedQuery),
     ].map(queryTerms),
     terms = {
@@ -550,21 +563,6 @@ export async function recall(
       tokens: number;
       sources: number;
     }) ?? { docs: 0, tokens: 0, sources: 0 };
-  // Calibrated constants are logits; a reranker that does not declare its scale only reorders.
-  const cal = d.reranker?.scale
-    ? (c.calibration[calibrationKey(d.reranker.model)] as
-        Partial<Record<string, number>> | undefined)
-    : undefined;
-  if (cal)
-    c.gate = {
-      ...c.gate,
-      logitAccept: cal.accept ?? null,
-      logitFloor: cal.floor ?? null,
-      logitMargin: cal.margin ?? c.gate.logitMargin,
-      logitWeak: cal.weak ?? c.gate.logitWeak,
-      logitBand: cal.band ?? c.gate.logitBand,
-      logitNear: cal.near ?? c.gate.logitNear,
-    };
   const vectored = new Set((batch[3].rows as { k: string }[]).map((x) => x.k));
   const tags = plan.resolve(batch.slice(4, standingAt).map((x) => x.rows));
   explain.tags = tags.info;
@@ -869,7 +867,10 @@ export async function recall(
     }
   };
   const vectorLeg = async (partitions: string[]) => {
-    const vs = await d.embedder!.embed([q, ...also], "query");
+    const vs = await d.embedder!.embed(
+      sections.length ? sections : [q, ...also],
+      "query",
+    );
     const seen = new Set<string>();
     return (
       await Promise.all(
@@ -1143,6 +1144,26 @@ export async function recall(
       : null;
   explain.query.language = language;
   if (language) c = inLanguage(c, language, d.reranker?.model);
+  const passageProfile =
+    language && budget && rerank && gateV2 && legs.dense?.length
+      ? passageSettings(c, language, d)
+      : undefined;
+  if (passageProfile) c = passageProfile;
+  // Calibrated constants are logits; a reranker that does not declare its scale only reorders.
+  const cal = d.reranker?.scale
+    ? (c.calibration[calibrationKey(d.reranker.model)] as
+        Partial<Record<string, number>> | undefined)
+    : undefined;
+  if (cal)
+    c.gate = {
+      ...c.gate,
+      logitAccept: cal.accept ?? null,
+      logitFloor: cal.floor ?? null,
+      logitMargin: cal.margin ?? c.gate.logitMargin,
+      logitWeak: cal.weak ?? c.gate.logitWeak,
+      logitBand: cal.band ?? c.gate.logitBand,
+      logitNear: cal.near ?? c.gate.logitNear,
+    };
   const gap = classifyDense(
     (legs.dense ?? []).map((x) => x.score),
     n,
@@ -1200,7 +1221,13 @@ export async function recall(
     perLeg = c.interleave?.enabled ? (c.interleave.perLeg ?? 2) : 0;
   const fused = fuse(legs, c),
     ranked = perLeg
-      ? interleaveTop(fused, arms, perLeg, c.select.pool)
+      ? interleaveTop(
+          fused,
+          arms,
+          perLeg,
+          c.select.pool,
+          passageProfile ? Math.floor(c.select.pool * 0.8) : 0,
+        )
       : fused.slice(0, c.select.pool);
   if (!ranked.length && intent.hard && window && !options.soft)
     return recall(d, p, req, { ...options, soft: true });
@@ -1219,7 +1246,10 @@ export async function recall(
         scopeStats.docs >= n &&
         scopeStats.docs === scopeStats.sources
       ),
-    drill = req.drilldown !== false && dd.enabled !== false && hasMultiChunk;
+    drill =
+      (req.drilldown ?? !passageProfile) &&
+      dd.enabled !== false &&
+      hasMultiChunk;
   const [detail, relations, deep] = await db.batch([
     stmt(
       "recall.recheck",
@@ -1413,6 +1443,13 @@ export async function recall(
   const lnSecond = lnOrder[1] ?? Infinity;
   const marginOf = (x: (typeof items)[number]) =>
     typeof x.ln_e === "number" && byMargin(x.ln_e, lnBest, lnSecond);
+  const threads = new Map<number, string>();
+  const lexicalBefore =
+    sections.length && passageProfile
+      ? new Map(
+          items.map((x) => [x.id, { admit: x.rule === "R2", score: x.score }]),
+        )
+      : undefined;
   let rerankRan = false;
   // One long thread or chat may not fill the reranker's window and the answer on its own.
   const counts = new Map<string, number>(),
@@ -1534,6 +1571,7 @@ export async function recall(
       b.score - a.score,
     /** The reranker read it and found nothing in it. */
     tooLow = (x: (typeof candidates)[number]) =>
+      !(lexicalBefore && threads.has(x.id)) &&
       !!cal &&
       c.gate.logitFloor !== null &&
       x.rerank_logit !== null &&
@@ -1777,9 +1815,12 @@ export async function recall(
       }
       return { pairs, tokens };
     };
-    // The ten best candidates show the reranker a full excerpt; the rest their best-matching passages.
+    // Short windows lose the surrounding explanation in long documents.
+    // The paired model reads a full excerpt within the same token accounting.
     const { pairs, tokens } = passages(sent, weights, (place) =>
-      place < 10 ? c.rerank.excerptChars : Math.min(600, c.rerank.excerptChars),
+      passageProfile || place < 10
+        ? c.rerank.excerptChars
+        : Math.min(600, c.rerank.excerptChars),
     );
     const failed = () => {
       out.degraded.rerank = true;
@@ -2044,7 +2085,7 @@ export async function recall(
               : top === sorted.at(-1)
                 ? 0.5
                 : 1 - sorted.indexOf(l) / (sorted.length - 1),
-          unread = chance(sorted[sorted.length >> 1]),
+          unread = passageProfile ? 0 : chance(sorted[sorted.length >> 1]),
           most = Math.max(...candidates.map((x) => x.score)) || 1;
         for (const x of candidates) {
           const l = best.get(x.id);
@@ -2080,6 +2121,21 @@ export async function recall(
             )
               x.rule = null;
           }
+          // A weak lexical match must not displace a much stronger passage.
+          // Keep identities and graph decisions. The rejected passage may
+          // still appear as context, never as a citation on this basis.
+          if (
+            passageProfile &&
+            (x.rule === "R2" || x.rule === "R3" || x.rule === "R4") &&
+            (l === undefined ||
+              l <
+                Math.min(
+                  0,
+                  top - 2.5,
+                  Math.max(logitNear ?? -Infinity, top - 4),
+                ))
+          )
+            x.rule = null;
           x.score =
             (1 - c.rerank.weight) * (x.score / most) +
             c.rerank.weight * (l === undefined ? unread : chance(l));
@@ -2115,6 +2171,60 @@ export async function recall(
     for (const x of candidates)
       if (x.rule !== "R5" && x.rule !== "R6" && x.rule !== "R7")
         x.rule = confirm(x.rule, null, false, undefined, marginOf(x));
+  if (
+    japanese &&
+    gateV2 &&
+    (!rerankRan || lexicalBefore) &&
+    !refused &&
+    c.values?.resolve &&
+    !req.also?.length &&
+    !req.longQuery &&
+    req.abstain !== "off" &&
+    question.state === "clean"
+  ) {
+    const byScope = new Map<string, typeof candidates>();
+    for (const x of candidates) {
+      const m = x.m;
+      if (
+        !m.source_ref?.startsWith("session:") ||
+        m.origin !== "source" ||
+        m.lifecycle !== "current" ||
+        m.covered_by ||
+        drilled.has(x.id) ||
+        isProfileCardRow(m)
+      )
+        continue;
+      const v = view(m);
+      if (
+        v.injection_warning ||
+        !v.sources.some(
+          (s) => s.type === "session" && s.cited && s.ref === m.source_ref,
+        )
+      )
+        continue;
+      const parts = byScope.get(m.scope_key) ?? [];
+      parts.push(x);
+      byScope.set(m.scope_key, parts);
+    }
+    for (const parts of byScope.values()) {
+      const evidence = rerankRan
+        ? null
+        : conversationEvidence(q, parts, scopeStats.docs, unitDf);
+      for (const x of parts) {
+        if (evidence?.has(x.id)) x.rule ??= "R2";
+        // A global reading can miss the second request. Preserve independent
+        // matches with a strong chance bound, after visibility and source checks.
+        const before = rerankRan && lexicalBefore?.get(x.id);
+        if (before) {
+          if (before.admit && (x.ln_e ?? Infinity) <= -6) x.rule ??= "R2";
+          x.score = (before.score + x.score) / 2;
+        }
+        if (req.frame === "exchange" && req.dedupe !== "none")
+          threads.set(x.id, writerOf(x.m));
+      }
+      if (sections.length) coverRequests(parts, units, (x) => writerOf(x.m));
+    }
+  }
   for (const x of candidates) if (isProfileCardRow(x.m)) x.rule = null;
   valueCheck =
     c.values?.resolve &&
@@ -2215,7 +2325,13 @@ export async function recall(
         (x.rule || (req.abstain === "off" && !drilled.has(x.id))),
     )
     .sort((a, b) => b.score - a.score);
-  const selected = mmr(pass, c.mmr.lambda, 60);
+  const thread = threads.size
+    ? (x: { id: number }) => threads.get(x.id)
+    : undefined;
+  const readPassages = !!passageProfile && rerankRan;
+  const diversity =
+    readPassages && c.mmr.lambda === defaults.mmr.lambda ? 1 : c.mmr.lambda;
+  const selected = mmr(pass, diversity, 60, thread);
   if (selected.length > 1) {
     const sure = selected.findIndex(
       (x) => x.m.authority !== "observed" && x.rule && x.cov >= selected[0].cov,
@@ -2242,8 +2358,10 @@ export async function recall(
         candidates
           .filter((x) => !x.rule && !drilled.has(x.id) && !tooLow(x))
           .sort(byScore),
-        c.mmr.lambda,
+        diversity,
         60,
+        thread,
+        new Set(selected.flatMap((x) => threads.get(x.id) ?? [])),
       )
     : [];
   const frameWhere = and(
@@ -2376,7 +2494,9 @@ export async function recall(
   const isFull = () => out.memories.length + out.open_questions.length >= limit,
     /** One memory speaks for its source, unless all are asked for or the judge finds that this one helps too. */
     oneEach = (id: number) =>
-      req.dedupe === undefined ? !liked.has(id) : req.dedupe === "source";
+      req.dedupe === undefined
+        ? !liked.has(id) && !(readPassages && rows.get(id)?.source_seq != null)
+        : req.dedupe === "source";
   for (const x of selected) {
     if (emitted.has(x.id)) continue;
     const full = view(x.m),
@@ -2456,7 +2576,10 @@ export async function recall(
   }
   const fillLimit = req.fill === true ? limit : bounded(req.fill || 1, 1, 50),
     vectorPlaces = Math.min(
-      c.retrieval!.vectorPlaces ?? 0,
+      readPassages &&
+        c.retrieval!.vectorPlaces === defaults.retrieval!.vectorPlaces
+        ? 0
+        : (c.retrieval!.vectorPlaces ?? 0),
       Math.floor((limit * 3) / 8),
     ),
     ctxOut: RecalledMemory[] = [];

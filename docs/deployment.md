@@ -19,12 +19,14 @@ bun packages/cli/src/index.ts deploy --name my-spiegel --dry-run
 bun packages/cli/src/index.ts deploy --name my-spiegel --with vectorize
 # Workers Free plan: a 256-dimension index and the free preset.
 bun packages/cli/src/index.ts deploy --name my-spiegel --free
+# Preview a new text-only index for BGE-M3.
+bun packages/cli/src/index.ts deploy --name my-notes --embedding bge-m3 --dry-run
 ```
 
 `--dry-run` prints the plan, including the tier, without touching the account. A real run asks you to type the name to confirm. It then:
 
 1. creates or reuses the D1 database named after the deployment,
-2. creates the optional resources given with `--with` (`vectorize`, `r2`, `agent-memory`); `--free` always adds Vectorize,
+2. creates the optional resources given with `--with` (`vectorize`, `r2`, `agent-memory`); `--free` and `--embedding bge-m3` each add Vectorize,
 3. applies the D1 migrations (`0001_init.sql` to `0019_standing.sql`),
 4. stores a fresh random `SETUP_TOKEN` secret and prints it once,
 5. deploys the Worker and checks `/api/status`.
@@ -68,11 +70,11 @@ The vNext `sg_*` cell stays dormant by default (`runtime.cellMode = "off"`, DO b
 
 ## Free and paid plans
 
-`SPIEGEL_TIER` (`paid` by default, or `free`) and `SPIEGEL_EMBEDDING_DIMS` decide how much work one deployment does. `spiegel deploy --free` sets them to `free` and `256`, creates a 256-dimension Vectorize index named `<name>-memories-256` (a paid deployment uses the 768-dimension `<name>-memories`), sets a single `"*/5 * * * *"` cron trigger (`nightlyInCron: true`), and leaves R2 out unless you add `--with r2`.
+`SPIEGEL_TIER` (`paid` by default, or `free`) and `SPIEGEL_EMBEDDING_DIMS` decide how much work one deployment does. With the default Gemma embedding, `spiegel deploy --free` sets them to `free` and `256`, creates a 256-dimension Vectorize index named `<name>-memories-256` (a paid deployment uses the 768-dimension `<name>-memories`), sets a single `"*/5 * * * *"` cron trigger (`nightlyInCron: true`), and leaves R2 out unless you add `--with r2`.
 
 | Setting                                                           | Paid (default)             | Free (`SPIEGEL_TIER=free`)                                                                                                                       |
 | ----------------------------------------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Embedding dimensions (`SPIEGEL_EMBEDDING_DIMS`)                   | 768                        | 256                                                                                                                                              |
+| Gemma dimensions (`SPIEGEL_EMBEDDING_DIMS`)                       | 768                        | 256                                                                                                                                              |
 | Queue items per cron run (`runtime.queueLimit`)                   | 15                         | 4                                                                                                                                                |
 | Fact extraction calls per run (`runtime.extractLimit`)            | 5 (pack up to 4)           | 2 (pack up to 2; batched fact writes with D1 budget deferral)                                                                                    |
 | Digests, proposals and expired turns per sweep (`sweepLimit`)     | 200                        | 100                                                                                                                                              |
@@ -85,9 +87,33 @@ The vNext `sg_*` cell stays dormant by default (`runtime.cellMode = "off"`, DO b
 | Dense leg (`lazyDense`)                                           | runs with the lexical legs | skipped when the lexical legs settle the question                                                                                                |
 | Vectorize partitions (`partitionMode`)                            | one per scope              | one public and one internal (`coarse`)                                                                                                           |
 
-`SPIEGEL_EMBEDDING_DIMS` accepts 128, 256, 512 or 768; any other value is rejected with a `SPIEGEL_EMBEDDING_DIMS` error. `mrlSlice` L2-renormalizes reduced prefixes (`dims < vec.length`), preserves input values at full dimensions (`dims === vec.length`) and rejects all-zero or non-finite vectors in both cases. The Vectorize index must have the same number of dimensions, and `spiegel deploy` creates only 768- and 256-dimension indexes, so create the index yourself for 128 or 512. Under the free tier the preset's `runtime` and `vector` objects replace those in `sp_settings.config_json`. A host that embeds the core library passes its own `config` to `withPreset("free", config)`; a `runtime` or `vector` object there replaces the preset's whole object too, so spread `freePreset().runtime` into it to change a single value.
+With Gemma, `SPIEGEL_EMBEDDING_DIMS` accepts 128, 256, 512 or 768. `mrlSlice` L2-renormalizes reduced prefixes (`dims < vec.length`), preserves input values at full dimensions (`dims === vec.length`) and rejects all-zero or non-finite vectors in both cases. The Vectorize index must have the same number of dimensions, and `spiegel deploy` creates only 768- and 256-dimension Gemma indexes, so create the index yourself for 128 or 512. Under the free tier the preset's `runtime` and `vector` objects replace those in `sp_settings.config_json`. A host that embeds the core library passes its own `config` to `withPreset("free", config)`; a `runtime` or `vector` object there replaces the preset's whole object too, so spread `freePreset().runtime` into it to change a single value.
 
 Choose the tier when you create a deployment. Spiegel does not re-embed stored memories when the tier or the dimensions change: their vectors stay where they were written (another index, or per-scope partitions), so the dense leg misses them until they are written again. The full-text legs still find them.
+
+### Optional multilingual text retrieval
+
+For a **new** installation, `deploy --embedding bge-m3` selects [Workers AI BGE-M3](https://developers.cloudflare.com/workers-ai/models/bge-m3/) and provisions a separate 1,024-dimensional cosine index named `<name>-memories-m3` on either tier. The default remains Gemma. BGE-M3 embeds text only. If you use direct image embeddings, keep Gemma. Existing records are not re-embedded by deployment. Use a separate name, database and index to evaluate a change. Re-ingest original documents with their intended visibility before switching readers.
+
+For manual setup, configure a 1,024-dimensional Vectorize binding, `SPIEGEL_EMBEDDING_MODEL="@cf/baai/bge-m3"` and `SPIEGEL_EMBEDDING_DIMS="1024"`. The reranker is a separate decision. The following example uses a trusted [Text Embeddings Inference](https://huggingface.co/docs/text-embeddings-inference/) service running [bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3).
+
+```json
+{
+  "SPIEGEL_EMBEDDING_MODEL": "@cf/baai/bge-m3",
+  "SPIEGEL_EMBEDDING_DIMS": "1024",
+  "SPIEGEL_RERANK_URL": "https://your-service.example/rerank",
+  "SPIEGEL_RERANK_MODEL": "BAAI/bge-reranker-v2-m3",
+  "SPIEGEL_RERANK_FORMAT": "tei",
+  "SPIEGEL_RERANK_SCALE": "logit",
+  "SPIEGEL_RERANK_TIMEOUT_MS": "12000"
+}
+```
+
+The external endpoint receives the query and eligible excerpts. Check that it may process the data in every participating scope. Keep bearer tokens in Worker secrets. Remove the template's `SPIEGEL_JUDGE_MODEL` to use the measured pair without a final judge. There is no external endpoint by default. Enabling BGE-M3 alone keeps the existing reranker and judge.
+
+On Japanese queries with a usable dense leg and term statistics, this pair reads up to 60 passages in a single reranking pass with an estimated 52,000-token ceiling. It reserves space for close vector matches and allows multiple ranked passages from the same document. Use `dedupe: "source"` to request just one. `drilldown: true` requests a second pass where available. Set `languages.ja.passageRanker` to `null` in the core configuration to disable this profile. A long multiline Japanese request may use up to three vector lookups per partition, batched in one embedding call. Budget for the extra lookups and measure latency before raising a daily limit.
+
+For long manuals, `spiegel retain file.md --scope project --paragraphs` or `chunk: "paragraph"` prefers section and sentence boundaries within 800 UTF-16 units. Session transcripts keep their exchange boundaries. Keep the same mode for retries. Existing `auto` splits are unchanged.
 
 ## First login
 
@@ -224,18 +250,18 @@ The judge reads up to 24 leading candidates and 16 more passages of a long docum
 
 After that, recall falls back to D1 until the next day. Raise `search_daily_tokens` for more, at 283 neurons per million, or remove `SPIEGEL_JUDGE_MODEL`. With the default settings the judge sends at most six requests a recall, the number of connections a Worker may open at a time, each with four passages, or up to seven where a long document is read further, and a limit of 1.5 seconds; Workers AI allows 500 requests a minute. Of 150 single requests with four passages, six at a time, half took 0.36 seconds or less and none more than 1.1; 40 passages took no longer than 24. That was measured through a local Worker with a remote binding; a deployed one has not been timed. The judge reads all its passages or none: with `search_daily_tokens` 500,000, the value of installations from before migration `0016`, half of a day does not hold one reading of a long document, so raise it. Remove `SPIEGEL_JUDGE_MODEL` to keep the reranker's order. `@cf/cloudflare/clef`, `@cf/cloudflare/clef-2` and `@cf/cloudflare/clef-omni` are accepted too, but only `@cf/cloudflare/clef-flash` was measured. Any other name leaves the judge off. `GET /api/settings` names the model in use under `models.judge`, or `null`.
 
-To use an external reranker instead of Workers AI (for example a hosted `bge-reranker-v2-m3`, `gte-reranker-modernbert-base` or `Qwen3-Reranker-4B` endpoint), set `SPIEGEL_RERANK_URL` (HTTPS only, except loopback HTTP for local testing; userinfo is rejected), optional `SPIEGEL_RERANK_TOKEN` (sent as a bearer token), a non-`@cf/` `SPIEGEL_RERANK_MODEL` and `SPIEGEL_RERANK_SCALE`. Redirects are never followed (`redirect: "manual"`, any 3xx response fails and degrades `rerank`), calls abort at 800 ms across headers and body, and responses over 256 KB are rejected before JSON parsing. Requests send `{ model?, query, documents, top_n, return_documents: false }` and accept `{ results: [{ index, relevance_score }] }`, `[{ index, score }]` or `{ scores: number[] }`. Workers AI `@cf/...` model names and scales are not inherited when `SPIEGEL_RERANK_URL` is set, so an external endpoint without its own non-`@cf/` model name and calibration reorders candidates only. Leave `SPIEGEL_RERANK_URL` unset to keep the default Workers AI reranker. An invalid `SPIEGEL_RERANK_URL` does not crash routes or cron: `GET /api/settings` reports `EXTERNAL_RERANKER: "error"` and recall sets `degraded.rerank`.
+To use an external reranker instead of Workers AI (for example a hosted `bge-reranker-v2-m3`, `gte-reranker-modernbert-base` or `Qwen3-Reranker-4B` endpoint), set `SPIEGEL_RERANK_URL` (HTTPS only, except loopback HTTP for local testing; userinfo is rejected), optional `SPIEGEL_RERANK_TOKEN` (sent as a bearer token), a non-`@cf/` `SPIEGEL_RERANK_MODEL` and `SPIEGEL_RERANK_SCALE`. Redirects are never followed (`redirect: "manual"`, any 3xx response fails and degrades `rerank`), calls abort after 800 ms across headers and body by default (`SPIEGEL_RERANK_TIMEOUT_MS` accepts integers from 1 to 30000), and responses over 256 KB are rejected before JSON parsing. The default `cohere` format sends `{ model?, query, documents, top_n, return_documents: false }`. The `tei` format sends `{ query, texts, raw_scores }` and sets `raw_scores` only for an explicit logit scale. Both formats accept `{ results: [{ index, relevance_score }] }`, `[{ index, score }]` or `{ scores: number[] }`. Workers AI `@cf/...` model names and scales are not inherited when `SPIEGEL_RERANK_URL` is set, so an external endpoint without its own non-`@cf/` model name and calibration reorders candidates only. Leave `SPIEGEL_RERANK_URL` unset to keep the default Workers AI reranker. An invalid `SPIEGEL_RERANK_URL` does not crash routes or cron: `GET /api/settings` reports `EXTERNAL_RERANKER: "error"` and recall sets `degraded.rerank`.
 
-The benchmark numbers in `docs/benchmarks.md` were measured with `on`, a local `bge-reranker-base` that returns logits and an unlimited search budget, and only those of rounds 6 and 10 with the judge; end-to-end benchmark scores on Workers AI itself have not been measured. `auto` reranks whenever the best two scores are close or a dense, joint or graph admission needs confirmation, which on the development corpora is most questions, so it costs about as much as `on`. Each reranked recall reserves the tokens it actually sends against `search_daily_tokens`; when the daily budget runs out, recall falls back to D1 and reports it in `degraded`.
+Except for the separately labelled comparisons in [round 12](../benchmarks/continuity/PROTOCOL.md), the early model benchmarks were measured with `on`, a local `bge-reranker-base` that returns logits and an unlimited search budget, and only those of rounds 6 and 10 with the judge; end-to-end benchmark scores on Workers AI itself have not been measured. `auto` reranks whenever the best two scores are close or a dense, joint or graph admission needs confirmation, which on the development corpora is most questions, so it costs about as much as `on`. Each reranked recall reserves the tokens it actually sends against `search_daily_tokens`; when the daily budget runs out, recall falls back to D1 and reports it in `degraded`.
 
 Workers AI models are chosen with these variables. Leave them unset to use the defaults; `GET /api/settings` exposes the active model names under `models`.
 
-| Variable                   | Default                         | Used for                                                                                                                       |
-| -------------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `SPIEGEL_EMBEDDING_MODEL`  | `@cf/google/embeddinggemma-2`   | Text embeddings and the combined image and text embedding of retained images (768 dimensions, cut to `SPIEGEL_EMBEDDING_DIMS`) |
-| `SPIEGEL_GENERATION_MODEL` | `@cf/google/gemma-4-26b-a4b-it` | Scope label extraction, atomic fact extraction, profile and timeline cards                                                     |
-| `SPIEGEL_DECISION_MODEL`   | `@cf/google/gemma-4-26b-a4b-it` | `/api/decide`, `/api/audit-trajectory`, `/api/distill`, the nightly relation judge and the `reflect` planner                   |
-| `SPIEGEL_VISION_MODEL`     | `@cf/google/gemma-4-26b-a4b-it` | Captions and OCR text of retained images                                                                                       |
+| Variable                   | Default                         | Used for                                                                                                         |
+| -------------------------- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `SPIEGEL_EMBEDDING_MODEL`  | `@cf/google/embeddinggemma-2`   | Default text and combined image embeddings. Use `@cf/baai/bge-m3` for the optional 1,024-dimensional text index. |
+| `SPIEGEL_GENERATION_MODEL` | `@cf/google/gemma-4-26b-a4b-it` | Scope label extraction, atomic fact extraction, profile and timeline cards                                       |
+| `SPIEGEL_DECISION_MODEL`   | `@cf/google/gemma-4-26b-a4b-it` | `/api/decide`, `/api/audit-trajectory`, `/api/distill`, the nightly relation judge and the `reflect` planner     |
+| `SPIEGEL_VISION_MODEL`     | `@cf/google/gemma-4-26b-a4b-it` | Captions and OCR text of retained images                                                                         |
 
 `SPIEGEL_AUTO_APPROVE_AGENT_WRITES` defaults to **ON** when unset; set it to `"false"` or `"0"` to require review globally across all scopes. An explicit boolean stored in `sp_settings.config_json` (`$.autoApproveAgentWrites`, updated via `PATCH /api/settings`) overrides the environment default and never rotates `consent_generation` or revokes external copies. Individual scopes can opt into pre-approval with `review_mode = 'approve'` (`POST /api/scopes/mode`, `spiegel mode <scope> approve`, or Settings -> **Scopes that wait for a person**). The Dashboard sends dirty-only `PATCH /api/settings` payloads with `expected_auto_approve_agent_writes` (`409 CONFLICT` on stale concurrent updates), and in-flight writes recheck the flag atomically in SQL at commit time.
 
