@@ -83,6 +83,20 @@ test("two banks read separate Markdown trees and cannot publish pages through ob
     "作業の手引き",
   );
   expect((await call("search_pages", { query: "検査票" })).total).toBe(1);
+  const scored = await call("search_pages", {
+    query: "検査票",
+    min_scores: { semantic: 1, keyword: 1 },
+  });
+  expect(scored.results[0].scores).toEqual({ keyword: 1 });
+  expect(scored.search_mode).toBe("literal");
+  expect(
+    (
+      await call("search_pages", {
+        query: "検査票",
+        min_scores: { keyword: 1.1 },
+      })
+    ).total,
+  ).toBe(0);
   expect((await call("get_page", { page_id: String(page.id) })).markdown).toBe(
     markdown,
   );
@@ -128,6 +142,7 @@ test("an AI can propose a live page, read fresh evidence across clients and neve
     name: "出荷手順",
     source_query: "朝凪の出荷場所",
     tags: ["出荷", "朝凪"],
+    trigger: { mode: "full", tags_match: "any_strict" },
   };
   expect((await call("create_page", args, reader)).isError).toBeTrue();
   const pending = await call("create_page", args, agent);
@@ -145,17 +160,24 @@ test("an AI can propose a live page, read fresh evidence across clients and neve
   const first = await call("get_page", { page_id: pending.id });
   expect(first.source_query).toBe(args.source_query);
   expect(first.status).toBe("abstained");
-  const src = await body(
-    await send("/api/retain", owner, {
-      scope,
-      body: "朝凪の出荷場所は白波倉庫です。",
-      kind: "fact",
-    }),
+  await send("/api/retain", owner, {
+    scope,
+    body: "朝凪の出荷場所は夕波倉庫です。",
+    kind: "fact",
+  });
+  expect((await call("get_page", { page_id: pending.id })).status).toBe(
+    "abstained",
+  );
+  const src = await call(
+    "sync_retain",
+    { content: "朝凪の出荷場所は白波倉庫です。", tags: ["朝凪"] },
+    agent,
   );
   const found = await call("get_page", { page_id: pending.id });
   expect(found.markdown).toContain("白波倉庫");
+  expect(JSON.stringify(found)).not.toContain("夕波倉庫");
   expect(found.tags).toEqual(args.tags);
-  await send("/api/memories/" + src.memories[0].id, owner, undefined, "DELETE");
+  await send("/api/memories/" + src.memory_ids[0], owner, undefined, "DELETE");
   expect(
     (await call("get_page", { page_id: pending.id })).markdown,
   ).not.toContain("白波倉庫");
@@ -582,4 +604,218 @@ test("a wiki-only credential reads approved notes but cannot read sessions, comp
     expect(
       (await send("/api/tokens", owner, { scopeKeys: [scope], grants })).status,
     ).toBe(400);
+});
+
+test("a proposed mental model uses the reader's scope and its own source tags on every refresh", async () => {
+  const { call, send, owner, reader, agent, body, other } = await start();
+  const q = "飛行船の展示場所";
+  const options = {
+    name: "展示場所",
+    source_query: q,
+    tags: ["本館", "企画展"],
+    max_tokens: 800,
+  };
+  const propose = (extra: object = {}) =>
+    call("create_mental_model", { ...options, ...extra }, agent);
+  expect(
+    (await call("create_mental_model", options, reader)).isError,
+  ).toBeTrue();
+  expect((await propose({ max_tokens: 10 })).isError).toBeTrue();
+  expect(
+    (await propose({ trigger_refresh_after_consolidation: true })).isError,
+  ).toBeTrue();
+  expect((await propose({ tags_match: "bad" })).isError).toBeTrue();
+  for (const trigger of [
+    { mode: "delta" },
+    { refresh_after_consolidation: true },
+    { refresh_cron: "0 0 * * *" },
+    { tags_match: "any_strict" },
+  ])
+    expect(
+      (await propose({ tags_match: "all_strict", trigger })).isError,
+    ).toBeTrue();
+  expect(
+    (await propose({ tags: [], trigger: { tags_match: "exact" } })).isError,
+  ).toBeTrue();
+  const proposed = await propose();
+  expect(proposed.status).toBe("pending_review");
+  expect((await propose()).mental_model_id).toBe(proposed.id);
+  const input = { mental_model_id: proposed.id };
+  const refresh = () => call("refresh_mental_model", input, reader);
+  expect((await refresh()).isError).toBeTrue();
+  expect(
+    (
+      await send(
+        "/api/memories/" + proposed.id,
+        owner,
+        { action: "approve" },
+        "PATCH",
+      )
+    ).status,
+  ).toBe(200);
+  const retain = async (place: string, tags?: string[]) => {
+    const written = await call(
+      "sync_retain",
+      { content: q + "は" + place + "です。", tags },
+      agent,
+    );
+    expect(written.status).toBe("completed");
+    return written.memory_ids[0];
+  };
+  await retain("北棟", ["本館"]);
+  await retain("旧館");
+  expect((await refresh()).status).toBe("abstained");
+  const active = await retain("中央ホール", ["本館", "企画展"]);
+  const fresh = await refresh();
+  expect(fresh.refreshed).toBeTrue();
+  expect(fresh.tags_match).toBe("all_strict");
+  expect(fresh.max_tokens).toBe(800);
+  expect(fresh.content).toContain("中央ホール");
+  expect(
+    (await call("refresh_mental_model", input, other, "garden")).isError,
+  ).toBeTrue();
+  const get = await call("get_mental_model", input);
+  expect(get.content).toBe(fresh.content);
+  const page = await call("get_page", { page_id: proposed.id });
+  const optionsForPage = {
+    scope,
+    query: q,
+    page_id: Number(page.id),
+    version: page.version,
+  };
+  const inDashboard = await body(
+    await send("/api/wiki/compile", reader, optionsForPage),
+  );
+  expect(inDashboard.sources.map((s: { id: number }) => String(s.id))).toEqual([
+    active,
+  ]);
+  expect(JSON.stringify([fresh, get, page, inDashboard])).not.toMatch(
+    /北棟|旧館/,
+  );
+  for (const o of [{ query: "別件" }, { version: page.version + 1 }])
+    expect(
+      (await send("/api/wiki/compile", reader, { ...optionsForPage, ...o }))
+        .status,
+    ).toBe(409);
+  await send("/api/memories/" + active, owner, { action: "revoke" }, "PATCH");
+  expect((await refresh()).content).toBe("");
+});
+
+test("model and page edits keep the file and metadata intact until a person approves a specific version", async () => {
+  const { save, body, send, call, agent, owner, reader, other } = await start();
+  const original = [
+    "---",
+    "aliases: [青空, 空]",
+    "spiegel_query:",
+    "  - 中央図書館の入り口",
+    "  - 中央図書館の開館日",
+    "tags: [案内]",
+    "spiegel_source_tags: [確認]",
+    "spiegel_tags_match: exact",
+    "# Keep this comment",
+    "editor: 保守係",
+    "---",
+    "# 人が書いたメモ",
+    "  [[入口の図]]  ",
+    "",
+  ].join("\r\n");
+  const first = await body(await save({ markdown: original }));
+  const id = String(first.page.id);
+  const input = {
+    mental_model_id: id,
+    name: "来訪の手引き",
+    source_query: "本館の受付時間",
+    max_tokens: 900,
+    tags: ["来訪", "本館"],
+    trigger: { mode: "full", tags_match: "all_strict" },
+  };
+  const draft = (more: object = {}) =>
+    call("update_mental_model", { ...input, ...more }, agent);
+  const publish = (i: string) =>
+    send("/api/memories/" + i, owner, { action: "approve" }, "PATCH");
+  expect((await call("update_mental_model", input, reader)).isError).toBeTrue();
+  expect(
+    (await call("update_mental_model", input, other, "garden")).isError,
+  ).toBeTrue();
+  expect(
+    (await draft({ trigger: { refresh_cron: "hourly" } })).isError,
+  ).toBeTrue();
+  expect(
+    (
+      await call(
+        "update_page_node",
+        { node_id: id, name: "他所", parent_id: "dir:別の地域" },
+        agent,
+      )
+    ).isError,
+  ).toBeTrue();
+  expect(
+    (await call("update_page_node", { node_id: id }, agent)).isError,
+  ).toBeTrue();
+  const edit = await draft();
+  expect(edit.status).toBe("pending_review");
+  expect(edit.replaces).toBe(id);
+  expect(edit.mental_model_id).toBe(edit.id);
+  expect((await draft()).id).toBe(edit.id);
+  const competing = await call(
+    "update_page_node",
+    { node_id: id, source_query: "別の原稿" },
+    agent,
+  );
+  expect((await call("get_page", { page_id: id })).markdown).toStartWith(
+    original,
+  );
+  expect((await call("get_page", { page_id: edit.id })).isError).toBeTrue();
+  expect((await publish(edit.id)).status).toBe(200);
+  expect((await publish(competing.id)).status).toBe(409);
+  const model = await call("get_mental_model", { mental_model_id: edit.id });
+  expect(model).toMatchObject({
+    name: input.name,
+    tags: input.tags,
+    max_tokens: 900,
+    source_query: input.source_query,
+    tags_match: "all_strict",
+  });
+  const saved = await call("get_page", { page_id: edit.id });
+  expect(saved.markdown).toContain(
+    "aliases: [青空, 空]\r\n# Keep this comment\r\neditor: 保守係\r\n",
+  );
+  expect(saved.markdown).toContain("# 人が書いたメモ\r\n  [[入口の図]]  \r\n");
+  expect(saved.markdown).not.toContain("中央図書館");
+  expect((await call("get_page", { page_id: id })).isError).toBeTrue();
+  const pageEdit = await call(
+    "update_page_node",
+    {
+      node_id: edit.id,
+      parent_id: "dir:設計",
+      tags: [],
+    },
+    agent,
+  );
+  expect(pageEdit.node_id).toBe(pageEdit.id);
+  expect((await publish(pageEdit.id)).status).toBe(200);
+  const plain = await call("get_page", { page_id: pageEdit.id });
+  expect(plain.tags).toEqual([]);
+  expect(plain.markdown).not.toMatch(/spiegel_(source_tags|tags_match)/);
+  expect(plain.source_query).toBe(input.source_query);
+});
+
+test("a bank patch cannot replace a plain note or guess which duplicate property to change", async () => {
+  const { call, agent, save, body } = await start();
+  const ordinary = await body(await save({}));
+  const ambiguous = await body(
+    await save({
+      path: "二重.md",
+      markdown:
+        "---\nspiegel_query: 予定\nspiegel_query: 備品\n---\n# 手書き\n",
+    }),
+  );
+  for (const item of [ordinary, ambiguous]) {
+    const edit = await call(
+      "update_page_node",
+      { node_id: String(item.page.id), source_query: "受付" },
+      agent,
+    );
+    expect(edit.isError).toBeTrue();
+  }
 });

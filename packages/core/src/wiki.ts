@@ -85,6 +85,11 @@ export interface WikiNote {
   links: string[];
   sources: string[];
   query?: string;
+  /** Optional constraints on the records consulted by a saved query.
+   * Keep these distinct from tags used to organize the page itself. */
+  sourceTags?: string[];
+  sourceMatch?: string;
+  maxTokens?: number;
   truncated?: boolean;
 }
 export interface WikiPage extends WikiNote {
@@ -134,7 +139,15 @@ export function parseWikiNote(path: string, markdown: string): WikiNote {
       links.push(source);
   }
   const aliases = unique([...property("aliases"), ...property("alias")]);
-  const query = property("spiegel_query")[0]?.trim();
+  // A list property is portable between a vault and a live page. Keep
+  // each request separate when a reader refreshes the sources.
+  const requests = property("spiegel_query")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const query =
+    requests.length > 1
+      ? requests.map((s) => "- " + s).join("\n")
+      : requests[0];
   const outgoing = [
       ...new Map(links.filter(Boolean).map((s) => [pageStem(s), s])).values(),
     ],
@@ -148,6 +161,15 @@ export function parseWikiNote(path: string, markdown: string): WikiNote {
     links: outgoing.slice(0, 512),
     sources: sources.slice(0, 128),
     ...(query ? { query } : {}),
+    ...(fields.has("spiegel_source_tags")
+      ? { sourceTags: unique(property("spiegel_source_tags")) }
+      : {}),
+    ...(fields.has("spiegel_tags_match")
+      ? { sourceMatch: property("spiegel_tags_match").join(",") }
+      : {}),
+    ...(fields.has("spiegel_max_tokens")
+      ? { maxTokens: Number(property("spiegel_max_tokens").join(",")) }
+      : {}),
     ...(outgoing.length > 512 ||
     aliases.length > 32 ||
     labels.length > 64 ||

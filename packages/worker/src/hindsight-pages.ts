@@ -1,10 +1,11 @@
 /** Published live questions are also visible as mental models. Regenerate
  * excerpts as the current reader so there is no private answer cache to share. */
 import { tools } from "./hindsight-tools";
-import { readWiki, wikiIndex, wikiTree, draftWiki, compileWiki } from "./wiki";
+import { proposePage, type DraftTool } from "./hindsight-drafts";
+import { clip } from "./hindsight-codecs";
+import { readWiki, wikiIndex, wikiTree, refreshWiki } from "./wiki";
 import {
   check,
-  wikiPath,
   type Principal,
   type Spiegel,
   type WikiPage,
@@ -19,9 +20,12 @@ const asModel = (page: WikiPage) => ({
   version: page.version,
   updated_at: iso(page.updated_at),
   refresh_on_read: true,
+  ...(page.maxTokens ? { max_tokens: page.maxTokens } : {}),
+  ...(page.sourceTags ? { tags_match: page.sourceMatch ?? "all_strict" } : {}),
 });
 type PageTool =
-  | "create_page"
+  | DraftTool
+  | "refresh_mental_model"
   | "get_page"
   | "get_page_tree"
   | "search_pages"
@@ -39,24 +43,11 @@ export async function bankPage(
   ctx: ToolContext,
 ) {
   switch (name) {
-    case "create_page": {
-      const a = tools.create_page.parse(args);
-      const parent = a.parent_id?.slice(4);
-      check(!a.parent_id || !!parent);
-      const path = wikiPath((parent ? parent + "/" : "") + a.name);
-      const markdown = [
-        "---",
-        "title: " + JSON.stringify(a.name),
-        "spiegel_query: " + JSON.stringify(a.source_query),
-        ...(a.tags?.length
-          ? ["tags:", ...a.tags.map((t) => "  - " + JSON.stringify(t))]
-          : []),
-        "---",
-        "# " + a.name,
-        "",
-      ].join("\n");
-      return draftWiki(api, p, ctx, { scope: bank, path, markdown });
-    }
+    case "create_mental_model":
+    case "create_page":
+    case "update_mental_model":
+    case "update_page_node":
+      return proposePage(api, p, r, bank, name, args, ctx);
     case "get_page": {
       const page = await readWiki(
         api,
@@ -64,14 +55,7 @@ export async function bankPage(
         bank,
         Number(tools.get_page.parse(args).page_id),
       );
-      const live = page.query
-        ? await compileWiki(api, r, { scope: bank, query: page.query })
-        : null;
-      if (live)
-        check(
-          (await readWiki(api, r, bank, page.id)).version === page.version,
-          "CONFLICT",
-        );
+      const live = page.query ? await refreshWiki(api, r, bank, page) : null;
       const evidence = live
         ? [
             "",
@@ -94,7 +78,9 @@ export async function bankPage(
         description: page.query ?? page.summary,
         tags: page.tags,
         timestamp: iso(page.updated_at),
-        markdown: page.markdown + evidence,
+        markdown:
+          page.markdown +
+          (page.maxTokens ? clip(evidence, page.maxTokens) : evidence),
         version: page.version,
         source_query: page.query,
         untrusted: true,
@@ -102,6 +88,7 @@ export async function bankPage(
           ? {
               status: live.status,
               missing_aspects: live.missing,
+              parts: live.parts,
               history: live.history,
             }
           : {}),
@@ -123,14 +110,23 @@ export async function bankPage(
       }
       const truncated = !!cursor || pages.length > limit;
       if (!a) return { roots: wikiTree(pages), truncated };
-      const results = pages.slice(0, limit).map((page) => ({
-        id: String(page.id),
-        name: page.title,
-        description: page.query ?? page.summary,
-        tags: page.tags,
-        timestamp: iso(page.updated_at),
-      }));
-      return { results, total: results.length, truncated };
+      const results = pages
+        .slice(0, limit)
+        .filter((_, i) => 1 / (i + 1) >= (a.min_scores?.keyword ?? 0))
+        .map((page, i) => ({
+          id: String(page.id),
+          name: page.title,
+          description: page.query ?? page.summary,
+          tags: page.tags,
+          timestamp: iso(page.updated_at),
+          scores: { keyword: 1 / (i + 1) },
+        }));
+      return {
+        results,
+        total: results.length,
+        truncated,
+        search_mode: "literal",
+      };
     }
 
     case "list_mental_models":
@@ -182,31 +178,30 @@ export async function bankPage(
         truncated: !!cursor,
       };
     }
+    case "refresh_mental_model":
     case "get_mental_model": {
-      const a = tools.get_mental_model.parse(args);
+      const a = tools[name].parse(args);
+      const detail = "detail" in a ? a.detail : undefined;
       const page = await readWiki(api, r, bank, Number(a.mental_model_id));
       check(page.query, "NOT_FOUND");
-      if (a.detail === "metadata") return asModel(page);
-      const live = await compileWiki(api, r, {
-        scope: bank,
-        query: page.query,
-      });
-      check(
-        (await readWiki(api, r, bank, page.id)).version === page.version,
-        "CONFLICT",
-      );
-      const content = live.sources
+      if (detail === "metadata") return asModel(page);
+      const live = await refreshWiki(api, r, bank, page);
+      const raw = live.sources
         .map((s) => "[m" + s.id + " v" + s.version + "] " + s.body)
         .join("\n");
+      const content = page.maxTokens ? clip(raw, page.maxTokens) : raw;
       return {
         ...asModel(page),
+        ...(name === "refresh_mental_model"
+          ? { mental_model_id: a.mental_model_id, refreshed: true }
+          : {}),
         source_query: page.query,
         content,
         untrusted: true,
         status: live.status,
         missing_aspects: live.missing,
         refreshed_at: iso(live.generated_at),
-        ...(a.detail === "content"
+        ...(detail === "content"
           ? {}
           : {
               reflect_response: {

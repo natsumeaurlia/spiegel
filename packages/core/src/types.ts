@@ -544,6 +544,8 @@ export interface ReflectResult {
   parts?: { question: string; ids: number[] }[];
   missing_aspects: string[];
   synthesis?: string | null;
+  /** False when a premise check or the synthesizer explicitly found a gap. */
+  answerable?: boolean;
   grounded: boolean;
   abstained: RecallResult["abstained"];
   match_confidence: RecallResult["match_confidence"];

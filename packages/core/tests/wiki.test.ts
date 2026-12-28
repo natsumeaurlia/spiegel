@@ -76,3 +76,26 @@ test("vault paths are portable, never filesystem instructions", () => {
   expect(wikiPath("資料/日本語")).toBe("資料/日本語.md");
   expect(wikiPath("cafe\u0301.MD")).toBe("café.MD");
 });
+test("query list properties preserve independent requests and punctuation", () => {
+  const first = "図書館の『開館時間』を確認";
+  const second = "Order A, B and C #inventory";
+  const page = parseWikiNote(
+    "案内.md",
+    [
+      "---",
+      "spiegel_query:",
+      "  - " + JSON.stringify(first),
+      "  - " + JSON.stringify(second),
+      "---",
+      "# 案内",
+    ].join("\n"),
+  );
+  const expected = "- " + first + "\n- " + second;
+  expect(page.query).toBe(expected);
+  const scalar = parseWikiNote(
+    "案内.md",
+    "---\nspiegel_query: " + JSON.stringify(expected) + "\n---\n# 案内",
+  );
+  expect(scalar.query).toBe(expected);
+  expect(page.tags).toEqual([]);
+});

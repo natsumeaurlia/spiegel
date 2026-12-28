@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { ledger, owner, stranger } from "./ledger-kit";
 import { claimOf } from "../src/values";
-import { valueSupport } from "../src/recall/support";
+import { valueSupport, questions, topicStatement } from "../src/recall/support";
 import type { Principal, SpiegelDeps } from "../src";
 const config: SpiegelDeps["config"] = {
   values: { enabled: true, resolve: true },
@@ -489,4 +489,69 @@ test("a Japanese list keeps the second subject in view and filters every vector 
   );
   await ask("on", { also: ["機材の保管場所"] });
   expect(calls.at(-1)).toEqual([query, "機材の保管場所"]);
+});
+test("explicit lists preserve the caller's separate requests, including missing parts", async () => {
+  const a = "植物園の見学日程を確認",
+    b = "学芸員の連絡先を確認",
+    c = "会議室の備品を確認";
+  expect(questions("- " + a + "\n- " + b)).toEqual([a, b]);
+  expect(questions("１． " + a + "\r\n２． " + b)).toEqual([a, b]);
+  expect(questions("希望条件\n- " + a + "\n- " + b)).toEqual([]);
+  expect(questions("午前の予定\n午後の予定")).toEqual([]);
+  expect(questions("- " + a + "\n- " + a)).toEqual([]);
+  const s = await ledger(config);
+  await s.say("植物園の見学日程を確認した。毎週日曜の午前中。");
+  await s.say("学芸員の連絡先を確認した。図書館の総合窓口。");
+  await s.say("会議室の備品を確認した。丸机と椅子。");
+  const query = "・" + a + "\n・" + b + "\n・" + c;
+  const r = await s.api.reflect(owner, { query, maxSubqueries: 2 });
+  expect(r.subqueries).toEqual([query, a, b]);
+  expect(r.parts?.map((p) => p.ids)).toEqual([[1], [2], []]);
+  expect(r.missing_aspects).toEqual([c]);
+  expect(r.status).toBe("partial");
+  expect(r.synthesis).toBeNull();
+  const full = await s.api.reflect(owner, { query, maxSubqueries: 3 });
+  expect(full.status).toBe("grounded");
+  expect(full.parts?.map((p) => p.ids)).toEqual([[1], [2], [3]]);
+});
+
+test("an exact Japanese subject can recur in a small collection without making a question into a fact", async () => {
+  const subject = "夜間受付の担当者";
+  const supports = topicStatement(subject + "は誰ですか？")!;
+  for (const text of [
+    subject + "は青木さんです。",
+    subject + "：営業部の主任",
+    "user: " + subject + "は今月から総務です。\nassistant: 了解",
+  ])
+    expect(supports(text)).toBeTrue();
+  for (const text of [
+    subject + "の補佐は田中さんです。",
+    subject + "は未定です。",
+    subject + "は青木さんですか？",
+    subject + "は青木さん？",
+    subject + "は青木さんかもしれません。",
+    "assistant: " + subject + "は青木さんです。",
+  ])
+    expect(supports(text)).toBeFalse();
+  for (const q of ["担当者", "何ですか？", "二つの質問\n別の質問"])
+    expect(topicStatement(q)).toBeUndefined();
+  const s = await ledger(config);
+  for (const place of ["本館", "別館", "新館"]) {
+    await s.api.retain(owner, {
+      scope: "team",
+      kind: "fact",
+      body: subject + "は" + place + "の主任です。",
+      tags: ["desk:" + place],
+    });
+  }
+  const got = await s.api.recall(owner, {
+    query: subject,
+    scope: ["team"],
+    filter: { where: { tags: ["desk:別館"], match: "all_strict" } },
+    fill: true,
+  });
+  expect(got.memories.map((m) => m.body)).toEqual([
+    subject + "は別館の主任です。",
+  ]);
+  expect(got.context?.length ?? 0).toBe(0);
 });

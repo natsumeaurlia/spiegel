@@ -31,7 +31,7 @@
 .wiki-library input,
 .wiki-edit input,
 .wiki-edit textarea,
-.wiki-ask input {
+.wiki-ask textarea {
   width: 100%;
   min-width: 0;
   background: #0a1424;
@@ -136,9 +136,30 @@
   font-size: 14px;
   margin-bottom: 8px;
 }
-.wiki-ask input {
+.wiki-ask textarea {
   flex: 1;
-  min-width: min(190px, 100%);
+  min-width: min(240px, 100%);
+  padding: 12px 14px;
+  color: inherit;
+  border: 1px solid #31415a;
+  border-radius: 8px;
+  font: inherit;
+  line-height: 1.55;
+  resize: vertical;
+}
+.wiki-question {
+  white-space: pre-wrap;
+}
+.wiki-parts {
+  padding-inline-start: 1.5em;
+}
+.wiki-parts li {
+  margin: 10px 0;
+  overflow-wrap: anywhere;
+}
+.wiki-parts .wiki-actions {
+  margin: 4px 0;
+  font-size: 14px;
 }
 .wiki-heading {
   justify-content: space-between;
@@ -212,6 +233,7 @@
   margin-top: 0;
 }
 .wiki-h1 {
+  text-wrap: balance;
   font-size: clamp(23px, 2vw, 31px);
   letter-spacing: -0.04em;
 }

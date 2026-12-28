@@ -29,9 +29,9 @@ const root = await mkdtemp(join(tmpdir(), "spiegel-transfer-"));
 try {
   const url = (await mf.ready).origin;
   assert.equal(new URL(url).hostname, "127.0.0.1");
-  const send = async (path, key, body) => {
+  const send = async (path, key, body, method = "POST") => {
     const resp = await fetch(url + path, {
-      method: "POST",
+      method,
       headers: {
         "Content-Type": "application/json",
         ...(key ? { Authorization: "Bearer " + key } : {}),
@@ -186,6 +186,63 @@ try {
   assert.equal(missing.status, "partial");
   assert.equal(missing.missing_aspects.length, 1);
   assert.match(missing.missing_aspects[0], /交通費/);
+  // A live page saves only questions. Read with a third credential after
+  // another writer supplies the missing fact, then after revocation.
+  const checklist = await send("/api/wiki", owner, {
+    scope: "space",
+    path: "予定/訪問.md",
+    markdown: [
+      "---",
+      "spiegel_query:",
+      "  - 海浜計画の週次定例は何曜日ですか",
+      "  - 植物園の入場口を確認",
+      "---",
+      "# 訪問の引き継ぎ",
+      "",
+    ].join("\n"),
+  });
+  const readChecklist = () =>
+    mcp("get_mental_model", {
+      mental_model_id: String(checklist.page.id),
+      detail: "full",
+    });
+  const waiting = await readChecklist();
+  assert.equal(waiting.status, "partial");
+  assert.deepEqual(waiting.missing_aspects, ["植物園の入場口を確認"]);
+  assert.deepEqual(
+    waiting.reflect_response.parts.map((p) => !!p.ids.length),
+    [true, false],
+  );
+  const addition = await mcp(
+    "sync_retain",
+    {
+      content: "植物園の入場口を確認しました。北側の通用門を使います。",
+      document_id: "entrance",
+    },
+    "space",
+    a,
+  );
+  assert.equal(addition.status, "completed");
+  const updated = await readChecklist();
+  assert.deepEqual(updated.missing_aspects, []);
+  assert.ok(
+    updated.reflect_response.parts[1].ids.includes(
+      Number(addition.memory_ids[0]),
+    ),
+  );
+  assert.match(updated.content, /北側の通用門/);
+  assert.match(updated.content, /木曜日/);
+  await send(
+    "/api/memories/" + addition.memory_ids[0],
+    owner,
+    { action: "revoke" },
+    "PATCH",
+  );
+  const revoked = await readChecklist();
+  assert.equal(revoked.status, "partial");
+  assert.deepEqual(revoked.missing_aspects, ["植物園の入場口を確認"]);
+  assert.deepEqual(revoked.reflect_response.parts[1].ids, []);
+  assert.doesNotMatch(JSON.stringify(revoked), /北側の通用門/);
   if (process.env.SPIEGEL_TEST_MCP_PYTHON) {
     const wiki = await issue(["space"], ["wiki:read", "wiki:draft"]);
     await new Promise((resolve, reject) => {
@@ -255,7 +312,7 @@ try {
     "Passed: CLI preview, idempotent upload, wiki-only lint, Markdown round trip and overwrite refusal.",
   );
   console.log(
-    "Passed: hook capture, immediate transfer, task cue, correction, history, scope switch, read-only use, live page and partial answer.",
+    "Passed: hook capture, immediate transfer, task cue, correction, history, scope switch, read-only use, multi-question live page, revocation and partial answer.",
   );
 } finally {
   await mf.dispose();

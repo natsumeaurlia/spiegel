@@ -32,6 +32,7 @@ type Result = {
   summary: string | null;
   status: string;
   missing: string[];
+  parts?: { question: string; ids: number[] }[];
   history: HistoryItem[];
   timeline: TimelineItem[];
   sources: Evidence[];
@@ -58,8 +59,31 @@ function download(page: Page) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
-const pageQuery = (query: string) =>
-  "---\nspiegel_query: " + JSON.stringify(query) + "\n---\n# " + query + "\n";
+function pageQuery(query: string) {
+  const rows = query
+    .trim()
+    .split(/\r?\n/)
+    .filter((s) => s.trim());
+  const list = rows.length > 1 && rows.every((s) => /^\s*-\s+\S/u.test(s));
+  const property = list
+    ? [
+        "spiegel_query:",
+        ...rows.map(
+          (s) => "  - " + JSON.stringify(s.replace(/^\s*-\s+/u, "").trim()),
+        ),
+      ].join("\n")
+    : "spiegel_query: " + JSON.stringify(query);
+  const title =
+    rows.length > 1
+      ? rows[0].replace(/^\s*-\s+/u, "").trim() +
+        " " +
+        t(
+          "and " + (rows.length - 1) + " more",
+          "ほか" + (rows.length - 1) + "件",
+        )
+      : query;
+  return "---\n" + property + "\n---\n# " + title + "\n";
+}
 async function loadIndex(api: Client, scope: string, search?: string) {
   const params = new URLSearchParams({ scope }),
     all = new Map<number, WikiPage>();
@@ -76,11 +100,27 @@ async function loadIndex(api: Client, scope: string, search?: string) {
     params.set("cursor", r.next_cursor);
   }
 }
+const recordKinds: Record<string, string> = {
+  rule: "ルール",
+  denial: "否定",
+  decision: "決定",
+  exception: "例外",
+  observation: "観察",
+  handoff: "引き継ぎ",
+  fact: "事実",
+  preference: "好み",
+  digest: "要約",
+  card: "カード",
+};
 function Answer({ result }: { result: Result }) {
+  const unverified = new Set(
+    result.sources.filter((s) => s.authority !== "stated").map((s) => s.id),
+  );
   return (
     <div class="wiki-answer">
       <small>
-        {t("Current evidence", "現在の根拠")} · {date(result.generated_at)}
+        {t("Current evidence", "現在の根拠")} · {result.sources.length}{" "}
+        {t("records", "件")} · {date(result.generated_at)}
       </small>
       {result.status === "partial" && (
         <p class="wiki-warn">
@@ -90,9 +130,48 @@ function Answer({ result }: { result: Result }) {
           )}
         </p>
       )}
-      {result.missing?.map((s) => (
-        <p class="wiki-warn">{s}</p>
-      ))}
+      {result.parts?.length ? (
+        <ol class="wiki-parts">
+          {result.parts.map((part) => (
+            <li>
+              <span>{part.question}</span>
+              <div class="wiki-actions">
+                {part.ids.length ? (
+                  part.ids.map((id) => (
+                    <button
+                      type="button"
+                      class="wiki-link"
+                      onClick={() => {
+                        const item = document.getElementById(
+                          "wiki-source-" + id,
+                        );
+                        if (!(item instanceof HTMLDetailsElement)) return;
+                        item.open = true;
+                        item.querySelector("summary")?.focus();
+                        item.scrollIntoView({ block: "nearest" });
+                      }}
+                    >
+                      {t("Source", "根拠")} m{id}
+                      {unverified.has(id)
+                        ? t(" (unconfirmed)", "（未確認）")
+                        : ""}
+                    </button>
+                  ))
+                ) : (
+                  <span class="wiki-warn">{t("No evidence", "根拠なし")}</span>
+                )}
+              </div>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+      {result.missing
+        ?.filter(
+          (s) => !result.parts?.some((p) => !p.ids.length && p.question === s),
+        )
+        .map((s) => (
+          <p class="wiki-warn">{s}</p>
+        ))}
       {result.summary && <p class="body">{result.summary}</p>}
       {!result.sources.length && (
         <p>
@@ -121,16 +200,16 @@ function Answer({ result }: { result: Result }) {
         </div>
       ))}
       {result.sources.map((m) => (
-        <details class="wiki-evidence">
+        <details class="wiki-evidence" id={"wiki-source-" + m.id}>
           <summary>
             <span class="wiki-ref">
               m{m.id} · v{m.version}
             </span>{" "}
-            {m.title || m.body.slice(0, 96)}
+            {m.title && m.title !== "general" ? m.title : m.body.slice(0, 96)}
           </summary>
           <p>
-            {date(m.date)} · {m.kind} ·{" "}
-            {m.authority === "observed"
+            {date(m.date)} · {ja() ? (recordKinds[m.kind] ?? m.kind) : m.kind} ·{" "}
+            {unverified.has(m.id)
               ? t("Unconfirmed", "未確認")
               : t("Confirmed", "確認済み")}
             {m.source_ref ? " · " + m.source_ref : ""}
@@ -278,13 +357,18 @@ export function Wiki({
     reset("note");
     setDraft({ path, markdown });
   }
-  function ask(q: string, synthesize = false) {
+  function ask(q: string, synthesize = false, saved?: Page) {
     if (!q.trim() || !ok()) return;
     setQuery(q);
     setAnswer(undefined);
     task(async () =>
       setAnswer(
-        await api<Result>("wiki/compile", { scope, query: q, synthesize }),
+        await api<Result>("wiki/compile", {
+          scope,
+          query: q,
+          synthesize,
+          ...(saved ? { page_id: saved.id, version: saved.version } : {}),
+        }),
       ),
     );
   }
@@ -472,10 +556,22 @@ export function Wiki({
                 ask(query);
               }}
             >
-              <input
+              <textarea
                 required
+                rows={3}
                 maxLength={1024}
                 aria-label={t("Question", "質問")}
+                aria-describedby="wiki-ask-help"
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    !e.isComposing &&
+                    (e.ctrlKey || e.metaKey)
+                  ) {
+                    e.preventDefault();
+                    e.currentTarget.form?.requestSubmit();
+                  }
+                }}
                 placeholder={t(
                   "When is the next design review?",
                   "設計レビューはいつ？",
@@ -491,10 +587,10 @@ export function Wiki({
                 {t("Find evidence", "根拠を探す")}
               </button>
             </form>
-            <p>
+            <p id="wiki-ask-help">
               {t(
-                "Save a question to revisit it with the latest sources. A live page keeps no copies of the answers.",
-                "質問をページに保存すると、いつでも最新の根拠を確認できます。回答のコピーは保存しません。",
+                "For up to three separate searches, start each line with ‘- ’. Save the questions to refresh the evidence later.",
+                "複数の質問は行頭に「- 」を付けて改行すると、3件まで別々に探せます。質問を保存すれば後から根拠を更新できます。",
               )}
             </p>
             {answer && (
@@ -649,17 +745,19 @@ export function Wiki({
             <Markdown text={page.markdown} link={link} />
             {page.query && (
               <>
-                {page.query !== page.title && <p class="body">{page.query}</p>}
+                {page.query !== page.title && !answer?.parts?.length && (
+                  <p class="body wiki-question">{page.query}</p>
+                )}
                 <div class="wiki-actions">
                   <button
                     class="primary"
-                    onClick={() => ask(page.query!)}
+                    onClick={() => ask(page.query!, false, page)}
                     disabled={busy}
                   >
                     {t("Refresh evidence", "最新の根拠を確認")}
                   </button>
                   <button
-                    onClick={() => ask(page.query!, true)}
+                    onClick={() => ask(page.query!, true, page)}
                     disabled={busy}
                   >
                     {t("Summarize with AI", "AIで要約")}
@@ -777,7 +875,10 @@ export function Wiki({
             </div>
           ))}
           <h3>
-            {t("Sources", "出典")} · {page.sources.length}
+            {page.query
+              ? t("Sources in note", "ノートに記載した出典")
+              : t("Sources", "出典")}{" "}
+            · {page.sources.length}
           </h3>
           {page.sources.map((source) => (
             <p>{source}</p>

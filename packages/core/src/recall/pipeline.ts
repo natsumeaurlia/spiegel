@@ -1,5 +1,11 @@
-import { conversationEvidence, listParts, coverRequests } from "./conversation";
-import { valueSupport, questions } from "./support";
+import {
+  conversationEvidence,
+  listParts,
+  coverRequests,
+  demoteWeakReranks,
+} from "./conversation";
+import { valueSupport, questions, topicStatement } from "./support";
+import { missingPremises } from "./premises";
 import {
   balancedPool,
   clipWeight,
@@ -428,6 +434,26 @@ export async function recall(
     }
     // Independent questions require separate evidence checks in reflect.
     if (out.grounded && questions(q).length > 1) out.status = "partial";
+    if (
+      out.grounded &&
+      req.evidencePolicy === "answer" &&
+      c.values?.resolve &&
+      !req.also?.length &&
+      !req.longQuery &&
+      !options.baseline &&
+      req.abstain !== "off" &&
+      question.state === "clean"
+    ) {
+      const gaps = missingPremises(
+        q,
+        out.memories.filter((m) => !profileCard(m)),
+      );
+      if (gaps.length) {
+        out.status = "partial";
+        out.covered = (out.covered ?? []).filter((x) => x !== q);
+        out.missing = unique([...(out.missing ?? []), ...gaps]);
+      }
+    }
     out.abstained = reason;
     explain.gate.abstained = reason;
     if (options.unseen) return out;
@@ -2222,19 +2248,39 @@ export async function recall(
         if (req.frame === "exchange" && req.dedupe !== "none")
           threads.set(x.id, writerOf(x.m));
       }
-      if (sections.length) coverRequests(parts, units, (x) => writerOf(x.m));
+      if (sections.length) {
+        coverRequests(parts, units, (x) => writerOf(x.m));
+        if (rerankRan && cal?.temp && cal.shift != null)
+          demoteWeakReranks(parts, cal.shift);
+      }
     }
   }
   for (const x of candidates) if (isProfileCardRow(x.m)) x.rule = null;
-  valueCheck =
+  const checkValues =
     c.values?.resolve &&
     req.abstain !== "off" &&
     !req.also?.length &&
     !options.baseline &&
     !req.longQuery &&
-    question.state === "clean"
-      ? valueSupport(q)
+    question.state === "clean";
+  valueCheck = checkValues ? valueSupport(q) : undefined;
+  const directTopic =
+    checkValues && !valueCheck && !rerankRan && !refused && language === "ja"
+      ? topicStatement(q)
       : undefined;
+  if (directTopic)
+    for (const x of candidates) {
+      if (
+        !x.rule &&
+        x.m.lifecycle === "current" &&
+        !x.m.covered_by &&
+        !isProfileCardRow(x.m) &&
+        !drilled.has(x.id) &&
+        directTopic(x.m.body) &&
+        !view(x.m).injection_warning
+      )
+        x.rule = "R2";
+    }
   if (valueCheck)
     for (const x of candidates) {
       const fit = valueCheck(x.m.body);

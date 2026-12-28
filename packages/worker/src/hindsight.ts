@@ -11,6 +11,7 @@ import {
   type BankEndpoint,
 } from "./hindsight-tools";
 export { bankTools, bankEndpoint, type BankEndpoint } from "./hindsight-tools";
+import { writeDocument } from "./hindsight-retain";
 import { bankPage } from "./hindsight-pages";
 import {
   can,
@@ -25,14 +26,7 @@ import {
 } from "@natsumeaurlia/spiegel-core";
 import type { ToolContext } from "./mcp";
 
-import {
-  encode,
-  decode,
-  typeOf,
-  filter,
-  clip,
-  matchesLabel,
-} from "./hindsight-codecs";
+import { decode, typeOf, filter, matchesLabel } from "./hindsight-codecs";
 import { knowledgeCall } from "./hindsight-knowledge";
 
 const iso = (at: number | null) =>
@@ -59,6 +53,7 @@ function fact(m: MemoryView) {
     mentioned_at: iso(m.mentioned_at ?? m.created_at),
     document_id: m.source_ref,
     chunk_id: String(m.id),
+    authority: m.authority,
     metadata,
     version: m.version,
   };
@@ -209,113 +204,10 @@ export async function bankCall(
       tools.get_bank.parse(args);
       return bankInfo(bank);
     case "retain":
-    case "sync_retain": {
-      const a = tools.retain.parse(args);
-      const auto = await ctx.autoApprove();
-      const document = a.document_id ?? crypto.randomUUID();
-      const header = a.metadata
-        ? "metadata: " + JSON.stringify(a.metadata)
-        : undefined;
-      check(!header || header.length <= 320);
-      let body = a.content;
-      let replaces: MemoryView | undefined;
-      if (a.document_id) {
-        check(can(p, "read"), "FORBIDDEN");
-        const before = await api.list(r, {
-          scope,
-          sourceType: "hindsight",
-          sourceRef: document,
-          lifecycle: "current",
-          limit: 2,
-        });
-        check(before.items.length <= 1 && !before.next_cursor, "CONFLICT");
-        const old = before.items[0];
-        if (old) {
-          // A document name is not permission to replace a different writer's memory.
-          check(
-            old.authority === "observed" &&
-              old.proposed_by ===
-                (p.kind === "owner" && ctx.isolateOwner
-                  ? p.ref + "/mcp"
-                  : p.ref) &&
-              !old.pinned,
-            "CONFLICT",
-          );
-          if (a.update_mode === "append") body = old.body + "\n" + body;
-          replaces = old;
-        }
-      }
-      const labels =
-        a.tags?.map(encode) ??
-        (a.update_mode === "append" ? replaces?.tags : undefined);
-      const context =
-        a.context ??
-        (a.update_mode === "append" ? replaces?.title : undefined) ??
-        "general";
-      const metadata =
-        header ??
-        (a.update_mode === "append"
-          ? (replaces?.context_header ?? undefined)
-          : undefined);
-      if (
-        replaces &&
-        replaces.body === body &&
-        replaces.title === context &&
-        JSON.stringify(replaces.tags) === JSON.stringify(labels ?? []) &&
-        (!metadata
-          ? !replaces.context_header?.startsWith("metadata: ")
-          : replaces.context_header === metadata) &&
-        (a.timestamp === undefined || ms(a.timestamp) === replaces.mentioned_at)
-      )
-        return {
-          status: "completed",
-          memory_ids: [String(replaces.id)],
-          unchanged: true,
-          document_id: document,
-        };
-      const saved = await ctx.retain(
-        { ...p, scopeKeys: scope },
-        {
-          scope: bank,
-          body,
-          title: context,
-          contextHeader: metadata,
-          kind: "fact",
-          tags: labels,
-          mentionedAt: a.timestamp,
-          occurred: a.timestamp ? { start: a.timestamp } : undefined,
-          // A -> B -> A is a fresh edit. Include the replaced version in
-          // deduplication so the last A does not reuse the already hidden A.
-          source: {
-            ref: document,
-            type: "hindsight",
-            ...(replaces
-              ? { version: "after:" + replaces.id + "." + replaces.version }
-              : {}),
-          },
-          ...(replaces
-            ? { supersedes: [{ id: replaces.id, version: replaces.version }] }
-            : {}),
-          ...(!auto ? { status: "proposed" } : {}),
-        },
-        auto,
-      );
-      const pending =
-        saved.memories.some((m) => m.status !== "approved") ||
-        saved.privacy_state === "held";
-      return {
-        status: pending
-          ? "pending_review"
-          : name === "retain"
-            ? "accepted"
-            : "completed",
-        message: pending ? "Waiting for review" : "Stored synchronously",
-        memory_ids: saved.memories.map((m) => String(m.id)),
-        document_id: document,
-        commit_id: saved.commit_id,
-        privacy_state: saved.privacy_state,
-      };
-    }
+    case "sync_retain":
+    case "update_memory":
+    case "update_document":
+      return writeDocument(api, p, r, bank, name, args, ctx);
     case "recall": {
       const a = tools.recall.parse(args),
         f = filter(a);
@@ -379,12 +271,31 @@ export async function bankCall(
         history: !f,
         timeline: !f,
       });
-      const text =
-        result.synthesis ??
-        result.memories.map((m) => "[m" + m.id + "] " + m.body).join("\n");
+      const budget = a.max_tokens ?? 4096;
+      // Keep claims and citations together. A clipped synthesis can lose a
+      // qualification, a negation or its only source. Raw excerpts are atomic.
+      let text = "",
+        truncated = false;
+      if (result.answerable !== false) {
+        if (result.synthesis) {
+          if (readerTokens(result.synthesis) <= budget) text = result.synthesis;
+          else truncated = true;
+        } else {
+          for (const m of result.memories) {
+            const next =
+              text + (text ? "\n" : "") + "[m" + m.id + "] " + m.body;
+            if (readerTokens(next) <= budget) text = next;
+            else truncated = true;
+          }
+        }
+      }
       return {
-        text: clip(text, a.max_tokens ?? 4096),
-        synthesized: !!result.synthesis,
+        text,
+        synthesized: !!(result.synthesis && text),
+        ...(truncated ? { truncated: true } : {}),
+        ...(!truncated && result.answerable !== undefined
+          ? { answerable: result.answerable }
+          : {}),
         ...(a.include_based_on
           ? { based_on: { memories: result.memories.map(fact) } }
           : {}),
@@ -396,7 +307,7 @@ export async function bankCall(
               },
             }
           : {}),
-        status: result.status,
+        status: truncated ? "partial" : result.status,
         missing_aspects: result.missing_aspects,
         parts: result.parts,
         history: result.history,
@@ -467,6 +378,10 @@ export async function bankCall(
       };
     }
     case "create_page":
+    case "update_page_node":
+    case "create_mental_model":
+    case "update_mental_model":
+    case "refresh_mental_model":
     case "get_page":
     case "search_pages":
     case "get_page_tree":

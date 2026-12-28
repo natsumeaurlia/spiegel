@@ -376,3 +376,33 @@ test("distill rejects pre-suspended caller before calling model and flags inject
   ).rejects.toThrow("FORBIDDEN");
   expect(calls).toBe(1);
 });
+
+test("an allowance for a short decision cannot fund a long Japanese record", async () => {
+  let attempts = 0;
+  const { api, db } = await setup({
+    model: "test",
+    async json<T>() {
+      attempts++;
+      return { open: { answer: true, confidence: 1, evidence: "営業中" } } as T;
+    },
+  });
+  const req = {
+    state: "営業中です。".repeat(280),
+    questions: [
+      { key: "open", type: "boolean" as const, instructions: "営業中ですか" },
+    ],
+  };
+  await db.run("UPDATE sp_settings SET daily_tokens=1000");
+  expect((await api.decisions.decide(owner, req)).reason).toBe(
+    "budget_exhausted",
+  );
+  expect(attempts).toBe(0);
+  await db.run("UPDATE sp_settings SET daily_tokens=10000");
+  expect((await api.decisions.decide(owner, req)).degraded).toBeFalse();
+  expect(attempts).toBe(1);
+  const [b] = await db.all<{ calls: number; tokens: number }>(
+    "SELECT calls,tokens FROM sp_budget",
+  );
+  expect(b.calls).toBe(1);
+  expect(b.tokens).toBeGreaterThan(req.state.length + 160);
+});

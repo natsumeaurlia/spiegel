@@ -245,3 +245,34 @@ export function coverRequests<T extends Part & { words: Set<string> }>(
     if (g.parts.some((x) => x.rule)) for (const w of g.held) seen.add(w);
   }
 }
+
+/** A long, detailed request can yield many plausible near duplicates.
+ * Keep a reranker-only match as context if both its calibrated probability
+ * and its fit relative to the best admitted exchange are below one half.
+ * If the leading exchange itself lacks a confident model score, protect
+ * alternatives with fewer than 0.01 expected accidental lexical matches.
+ * Never undo independent matches, or remove a sole answer this way. */
+export function demoteWeakReranks(
+  items: {
+    score: number;
+    rule: string | null;
+    rerank_logit: number | null;
+    ln_e?: number | null;
+  }[],
+  midpoint: number,
+) {
+  const best = Math.max(0, ...items.filter((x) => x.rule).map((x) => x.score));
+  const confident = items.some(
+    (x) =>
+      x.rule && x.score === best && (x.rerank_logit ?? -Infinity) >= midpoint,
+  );
+  for (const x of items)
+    if (
+      x.rule === "R6" &&
+      x.rerank_logit !== null &&
+      x.rerank_logit < midpoint &&
+      (confident || (x.ln_e ?? Infinity) > Math.log(0.01)) &&
+      x.score < best / 2
+    )
+      x.rule = null;
+}

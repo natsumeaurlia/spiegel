@@ -39,6 +39,16 @@ type Plan = {
   follow_up_queries: unknown;
 };
 
+function proof(user: string, answer: string) {
+  const quotes = [...user.matchAll(/\[m(\d+)\] <memory>([\s\S]*?)<\/memory>/gu)]
+    .filter(([, id]) => answer.includes("[m" + id + "]"))
+    .map(([, id, text]) => ({
+      id: Number(id),
+      text: text.trim().slice(0, 90),
+    }));
+  return { quotes, answer, answerable: true };
+}
+
 /** A decider that answers the planning schema with `plan` and the synthesis schema with `answer`. */
 function fake(plan: Plan | Error, answer?: (user: string) => string) {
   const calls: Call[] = [];
@@ -48,7 +58,7 @@ function fake(plan: Plan | Error, answer?: (user: string) => string) {
       calls.push({ system, user, opts });
       const planning = opts.maxTokens === 256;
       if (planning && plan instanceof Error) throw plan;
-      return (planning ? plan : { answer: answer?.(user) ?? "" }) as T;
+      return (planning ? plan : proof(user, answer?.(user) ?? "")) as T;
     },
   };
   return {
@@ -575,7 +585,7 @@ test("P1 R1: reflect re-verifies adopted memories and consent before synthesis a
       synthCalls++;
       if (onSynth) await onSynth();
       const id = /\[m(\d+)\]/.exec(user)?.[1] ?? String(targetId);
-      return { answer: `Confirmed [m${id}].` } as T;
+      return proof(user, `Confirmed [m${id}].`) as T;
     },
   };
   const api = createSpiegel({
@@ -956,7 +966,7 @@ test("P1 R1: atomic verify+reserve prevents synth call on pre-reserve revocation
           } as T;
         }
         synthCalls++;
-        return { answer: `Friday shipment [m${m1}]` } as T;
+        return proof(_user, `Friday shipment [m${m1}]`) as T;
       },
     };
     m1 = (
@@ -1010,7 +1020,7 @@ test("P1 R1: atomic verify+reserve prevents synth call on pre-reserve revocation
           } as T;
         synthPrompt = user;
         await api.decide(owner, m1, "revoke");
-        return { answer: `Friday shipment [m${m2}]` } as T;
+        return proof(user, `Friday shipment [m${m2}]`) as T;
       },
     };
     const api = createSpiegel({
@@ -1115,4 +1125,173 @@ test("P2 R3: uppercase card:Profile and card:Timeline tags never ground recall, 
   await expect(
     api.reflect(owner, { query: "あ".repeat(1025) }),
   ).rejects.toThrow("INVALID_INPUT");
+});
+test("a synthesizer can decline a question even when it cites a related record", async () => {
+  const decider: Generator = {
+    model: "test-decider",
+    async json<T>(_system: string, user: string, opts: GenerateOptions) {
+      if (opts.maxTokens === 256)
+        return {
+          sufficient: true,
+          missing_aspects: [],
+          follow_up_queries: [],
+        } as T;
+      const id = /\[m(\d+)\]/.exec(user)![1];
+      return {
+        answerable: false,
+        answer: "Speculative fee [m" + id + "]",
+      } as T;
+    },
+  };
+  const { api, add } = await setup(decider);
+  await add({
+    scope: "space",
+    kind: "fact",
+    canonicalName: "MossHall",
+    body: "MossHall can seat 80 people.",
+  });
+  const query = "What is the rental cost of MossHall?";
+  const result = await api.reflect(owner, { query, synthesize: true });
+  expect(result.grounded).toBeTrue();
+  expect(result.answerable).toBeFalse();
+  expect(result.status).toBe("partial");
+  expect(result.synthesis).toBeNull();
+  expect(result.missing_aspects).toEqual([query]);
+  expect(result.degraded.reflect).toBeFalse();
+  expect(JSON.stringify(result)).not.toContain("Speculative fee");
+});
+
+test("synthesis verifies quotations under their own IDs and distinguishes the two calendar days", async () => {
+  let source = 0,
+    other = 0,
+    prompt = "",
+    instruction = "";
+  let quotes: unknown;
+  const { api, add } = await setup({
+    model: "test-decider",
+    async json<T>(system: string, user: string, opts: GenerateOptions) {
+      if (opts.maxTokens === 256)
+        return {
+          sufficient: true,
+          missing_aspects: [],
+          follow_up_queries: [],
+        } as T;
+      prompt = user;
+      instruction = system;
+      return {
+        quotes,
+        answer: "帰りのバスは１５時発です [m" + source + "]。",
+        answerable: true,
+      } as T;
+    },
+  });
+  source = await add({
+    scope: "space",
+    kind: "fact",
+    canonicalName: "展覧会",
+    body: "展覧会の帰りのバスは１５時発です。",
+    mentionedAt: "2025-03-01T16:30:00Z",
+  });
+  other = await add({
+    scope: "space",
+    kind: "fact",
+    canonicalName: "展覧会",
+    body: "展覧会の入場券は受付で配ります。",
+  });
+  const run = () =>
+    api.reflect(owner, {
+      query: "展覧会",
+      synthesize: true,
+      timeZone: "Asia/Tokyo",
+      referenceTime: "2025-03-04T15:10:00Z",
+    });
+  quotes = [{ id: source, text: "帰りのバスは15時発" }];
+  const good = await run();
+  expect(good.answerable).toBeTrue();
+  expect(good.synthesis).toContain("１５時発");
+  expect(prompt).toContain("As of: 2025-03-05");
+  expect(prompt).toContain("(said 2025-03-02) [m" + source + "]");
+  expect(prompt).toContain("- [m" + other + "] <memory>");
+  expect(instruction).toContain("原文");
+  for (const bad of [
+    [{ id: source, text: "入場券は受付" }],
+    [{ id: other, text: "入場券は受付" }],
+    [{ id: source, text: "バスは朝の７時発" }],
+    [{ id: source, text: " " }],
+    [],
+    undefined,
+  ]) {
+    quotes = bad;
+    const r = await run();
+    expect(r.synthesis).toBeNull();
+    expect(r.degraded.reflect).toBeTrue();
+    expect(r.answerable).toBeFalse();
+    expect(r.status).toBe("partial");
+  }
+});
+
+test("reflect reserves each Japanese prompt and its full reply before calling a model", async () => {
+  const f = fake(
+    { sufficient: true, missing_aspects: [], follow_up_queries: [] },
+    () => "開場は九時です [m1]",
+  );
+  const { api, db, add } = await setup(f.decider);
+  await add({
+    scope: "space",
+    kind: "fact",
+    canonicalName: "開場",
+    body: "催しの開場は九時です。" + "受付の説明を読みます。".repeat(75),
+  });
+  const ask = () =>
+    api.reflect(owner, { query: "開場は何時ですか", synthesize: true });
+  await db.run("UPDATE sp_settings SET search_daily_tokens=1350");
+  const tooLong = await ask();
+  expect(f.planned()).toHaveLength(1);
+  expect(f.synthesized()).toHaveLength(0);
+  expect(tooLong.synthesis).toBeNull();
+  expect(tooLong.degraded.reflect).toBeTrue();
+  await db.run("UPDATE sp_settings SET search_daily_tokens=10000");
+  const ok = await ask();
+  expect(ok.answerable).toBeTrue();
+  expect(f.synthesized()).toHaveLength(1);
+  const [b] = await db.all<{ search_tokens: number; search_calls: number }>(
+    "SELECT search_tokens,search_calls FROM sp_budget",
+  );
+  expect(b.search_calls).toBe(f.calls.length);
+  expect(b.search_tokens).toBeGreaterThan(2 * 256 + 512 + 2 * 270 + 810);
+});
+
+test("a cited answer after a second search resolves provisional planner gaps", async () => {
+  let first = 0,
+    second = 0;
+  const f = fake(
+    asks(["Cedar partner override"], ["partner-specific exception"]),
+    () =>
+      "The normal period is 30 days [m" +
+      first +
+      "]. The exception allows 90 days [m" +
+      second +
+      "].",
+  );
+  const { api, add } = await setup(f.decider);
+  first = await add({
+    scope: "space",
+    kind: "rule",
+    body: "MarbleBay standard returns period: 30 days.",
+  });
+  second = await add({
+    scope: "space",
+    kind: "exception",
+    body: "Cedar partner override: exchanges are accepted for 90 days.",
+  });
+  const result = await api.reflect(owner, {
+    query: "MarbleBay standard returns period",
+    synthesize: true,
+  });
+  expect(f.planned()[0].user).not.toContain("Cedar");
+  expect(f.synthesized()[0].user).toContain("Cedar");
+  expect(result.answerable).toBeTrue();
+  expect(result.status).toBe("grounded");
+  expect(result.missing_aspects).toEqual([]);
+  expect(result.missing).toEqual([]);
 });

@@ -1,10 +1,31 @@
 import { claimOf } from "../values";
 import type { RecalledMemory } from "../types";
 
+/** A client can provide independent lookups even without question marks.
+ * Only a list with no prose outside its items qualifies. A shared heading
+ * may carry context which a separate search would lose. */
+function listedRequests(query: string) {
+  const lines = query.split(/\r?\n/u).filter((line) => line.trim());
+  if (lines.length < 2 || lines.length > 6) return [];
+  const parts: string[] = [];
+  for (const line of lines) {
+    const item = /^\s*(?:[-*•]\s+|・\s*|[1-6１-６][.．)）]\s+)(\S.*)$/u.exec(
+      line,
+    );
+    if (!item) return [];
+    const text = item[1].trim().replace(/[?？]+$/u, "");
+    if (text.length < 3 || text.length > 512 || /[?？]/u.test(text)) return [];
+    if (!parts.includes(text)) parts.push(text);
+  }
+  return parts.length > 1 ? parts : [];
+}
+
 /** A list of questions can recover independently even when their combined
  * vocabulary is too diffuse for a single retrieval. Split only explicit asks.
  * A comma, a date range and an ordinary "and" do not introduce a new question. */
 export function questions(query: string): string[] {
+  const list = listedRequests(query);
+  if (list.length) return list;
   const parts = query
     .trim()
     .split(
@@ -131,4 +152,37 @@ export function evidenceFor(
       .filter((m) => current.get(m.id) === m.version)
       .map((m) => m.id),
   }));
+}
+
+/** A full topic at the beginning of a direct statement is informative even
+ * if every record in a new bank uses that same heading. Keep the boundary:
+ * a prefix of a longer, different subject cannot establish a match. */
+export function topicStatement(query: string) {
+  const topic = fold(query)
+    .replace(/[?？]+$/u, "")
+    .replace(
+      /(?:は|って)(?:どこ|どちら|誰|だれ|どなた)(?:ですか|だっけ)?$/u,
+      "",
+    );
+  if (
+    topic.length > 100 ||
+    !/^[\p{L}\p{N}ー・_\s-]+$/u.test(topic) ||
+    /[\r\n]|(?:どこ|どの|どれ|いくつ|いくら|だれ|何|誰|ですか|ください)/u.test(
+      topic,
+    ) ||
+    (topic.match(/[\p{Script=Han}ァ-ヶ]/gu)?.length ?? 0) < 4
+  )
+    return;
+  return (text: string) => {
+    const head = fold(text.slice(0, 512)).replace(/^user:\s*/u, "");
+    const sentence = head.split(/[。!?\n]/u, 1)[0];
+    if (!sentence.startsWith(topic) || head[sentence.length] === "?")
+      return false;
+    const rest = sentence.slice(topic.length).trim();
+    if (!/^(?:は|[:=])\s*[\p{L}\p{N}「『"]/u.test(rest) || open.test(rest))
+      return false;
+    return !/(?:でしょうか|てください|てほしい|教えて|ませんか|かも(?:しれ|知れ)|だろう|だっけ|ですか|ますか|たとえば|例えば|仮に|もしも)/u.test(
+      rest,
+    );
+  };
 }

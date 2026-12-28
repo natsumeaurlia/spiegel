@@ -16,6 +16,8 @@ import {
 } from "@natsumeaurlia/spiegel-core";
 
 import type { ToolContext } from "./mcp";
+import { tags, tagMatch } from "./hindsight-tools";
+import { filter as sourceFilter } from "./hindsight-codecs";
 const scopeKey = z.string().min(1).max(64);
 const query = z.string().trim().min(1).max(1024);
 const pageId = z.int().min(1);
@@ -41,7 +43,22 @@ const compile = z.strictObject({
   scope: scopeKey,
   query,
   synthesize: z.boolean().optional(),
+  page_id: pageId.optional(),
+  version: pageId.optional(),
 });
+
+function readingOptions(note: ReturnType<typeof parseWikiNote>) {
+  if (!note.query) return {};
+  query.parse(note.query);
+  const maxTokens = z.int().min(256).max(8192).optional().parse(note.maxTokens);
+  const labels = tags.min(1).optional().parse(note.sourceTags);
+  check(!note.sourceMatch || !!labels);
+  const match = tagMatch.optional().parse(note.sourceMatch);
+  const filter = labels
+    ? sourceFilter({ tags: labels, tags_match: match ?? "all_strict" })
+    : undefined;
+  return { maxTokens, filter };
+}
 
 function scoped(p: Principal, scope: string): Principal {
   check(can(p, "read") && keys(p).includes(scopeKey.parse(scope)), "FORBIDDEN");
@@ -127,7 +144,7 @@ export async function saveWiki(api: Spiegel, p: Principal, body: unknown) {
     r = scoped(p, scope);
   check(!!markdown.trim() && !markdown.includes("\0") && !!id === !!version);
   const note = parseWikiNote(path, markdown);
-  if (note.query) query.parse(note.query);
+  readingOptions(note);
   const tags = note.tags
     .filter((t) => t.length <= 120 && !!normTag(t))
     .map((t) => "wiki:" + t);
@@ -185,26 +202,62 @@ export async function saveWiki(api: Spiegel, p: Principal, body: unknown) {
 }
 
 /** Regenerate from visible evidence. No cached copy survives a correction or a forgotten source. */
-export async function compileWiki(api: Spiegel, p: Principal, body: unknown) {
-  const { scope, query, synthesize } = compile.parse(body),
+export function compileWiki(api: Spiegel, p: Principal, body: unknown) {
+  return renderWiki(api, p, body);
+}
+
+export function refreshWiki(
+  api: Spiegel,
+  p: Principal,
+  scope: string,
+  page: WikiPage,
+) {
+  return renderWiki(api, p, { scope, query: page.query }, page);
+}
+
+async function renderWiki(
+  api: Spiegel,
+  p: Principal,
+  body: unknown,
+  loaded?: WikiPage,
+) {
+  const { scope, query, synthesize, page_id, version } = compile.parse(body),
     r = scoped(p, scope);
+  check(!!page_id === !!version);
+  const page =
+    loaded ?? (page_id ? await readWiki(api, r, scope, page_id) : undefined);
+  if (page)
+    check(
+      page.query === query && (!version || page.version === version),
+      "CONFLICT",
+    );
+  const { filter, maxTokens } = page ? readingOptions(page) : {};
   const result = await api.reflect(r, {
     scope: [scope],
     query,
     limit: 12,
-    maxTokens: 5500,
-    history: true,
-    timeline: true,
+    maxTokens: maxTokens === undefined ? 5500 : Math.max(500, maxTokens),
+    filter,
+    history: !filter,
+    timeline: !filter,
     standing: false,
     includeProfile: false,
     synthesize: !!synthesize,
     localOnly: !synthesize,
     maxSubqueries: 3,
   });
+  if (page)
+    check(
+      (await readWiki(api, r, scope, page.id)).version === page.version,
+      "CONFLICT",
+    );
   return {
     query,
     status: result.status ?? (result.grounded ? "grounded" : "abstained"),
     summary: result.synthesis ?? null,
+    ...(result.answerable === undefined
+      ? {}
+      : { answerable: result.answerable }),
     parts: result.parts,
     missing: result.missing_aspects,
     history: result.history ?? [],
@@ -240,7 +293,7 @@ export async function draftWiki(
   check(can(p, "write"), "FORBIDDEN");
   check(!!markdown.trim() && !markdown.includes("\0") && !!id === !!version);
   const note = parseWikiNote(path, markdown);
-  if (note.query) query.parse(note.query);
+  readingOptions(note);
   const prior = await api.list(r, {
     scope: [scope],
     sourceType: "wiki",

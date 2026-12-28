@@ -135,6 +135,14 @@ test("memory tools preserve metadata, tags, budgets, document history and bank b
   expect(
     (await call("reflect", { query, include_based_on: true })).text,
   ).toContain("金曜日");
+  const tiny = await call("reflect", { query, max_tokens: 1 });
+  expect(tiny).toMatchObject({
+    text: "",
+    synthesized: false,
+    truncated: true,
+    status: "partial",
+  });
+  expect(tiny).not.toHaveProperty("answerable");
   expect(
     (await call("list_tags", { q: "team:*" })).items.map((t: any) => t.tag),
   ).toContain("team:harbor");
@@ -515,4 +523,245 @@ test("default bank reflection checks both explicit questions and identifies an a
   expect(complete.text).toContain("60万円");
   expect(complete.text).toContain("金曜日");
   expect(complete.missing_aspects).toEqual([]);
+});
+test("an unsupported premise leaves the answer blank and the related sources readable", async () => {
+  const { call, env } = await fixture();
+  env.SPIEGEL_CONTINUITY = "true";
+  await call("sync_retain", record);
+  const result = await call("reflect", {
+    query: "『夜間班』の港プロジェクトの設計レビューは何曜日？",
+    include_based_on: true,
+  });
+  expect(result.status).toBe("partial");
+  expect(result.answerable).toBeFalse();
+  expect(result.missing_aspects).toEqual(["夜間班"]);
+  expect(result.text).toBe("");
+  expect(result.based_on.memories[0].text).toContain("金曜日");
+});
+test("a bank client can pass a list of independent requests without changing the MCP schema", async () => {
+  const { call, env } = await fixture();
+  env.SPIEGEL_CONTINUITY = "true";
+  await call("sync_retain", record);
+  const a = "港プロジェクトの設計レビュー",
+    b = "観測機器の設置場所";
+  const q = "- " + a + "\n- " + b;
+  const one = await call("reflect", { query: q });
+  expect(one.parts.map((p: { question: string }) => p.question)).toEqual([
+    a,
+    b,
+  ]);
+  expect(one.status).toBe("partial");
+  expect(one.missing_aspects).toEqual([b]);
+  await call("sync_retain", {
+    document_id: "lab",
+    content: "観測機器の設置場所は資料館の屋上。",
+  });
+  const both = await call("reflect", { query: q });
+  expect(both.status).toBe("grounded");
+  expect(both.text).toContain("屋上");
+  expect(both.text).toContain("金曜日");
+});
+
+test("the exact strategy keeps a long labelled document in one record", async () => {
+  const { call, rpc } = await fixture();
+  const content =
+    "第一章\n" +
+    "測量手順を台帳に記録します。\n\n".repeat(110) +
+    "付録に測点を記載。";
+  const saved = await call("sync_retain", {
+    content,
+    document_id: "notes",
+    strategy: "exact",
+  });
+  expect(saved.memory_ids).toHaveLength(1);
+  const record = await call("get_memory", { memory_id: saved.memory_ids[0] });
+  expect(record.text).toBe(content);
+  expect(
+    (await rpc("/mcp/space/", "retain", { content, strategy: "unknown" }))
+      .isError,
+  ).toBeTrue();
+});
+
+test("the writer can correct a fact and edit its document tags without losing metadata", async () => {
+  const { call, rpc, reader, issue } = await fixture();
+  const written = await call("sync_retain", record);
+  const memory_id = written.memory_ids[0];
+  const change = {
+    memory_id,
+    text: "港プロジェクトの設計レビューは月曜日に変更しました。",
+    occurred_start: "2026-02-03T10:00:00Z",
+  };
+  const other = await issue(["space"]);
+  for (const token of [reader, other]) {
+    expect(
+      (await rpc("/mcp/space/", "update_memory", change, token)).isError,
+    ).toBeTrue();
+    expect(
+      (
+        await rpc(
+          "/mcp/space/",
+          "update_document",
+          { document_id: record.document_id, tags: [] },
+          token,
+        )
+      ).isError,
+    ).toBeTrue();
+  }
+  expect(
+    (await rpc("/mcp/library/", "update_memory", change)).isError,
+  ).toBeTrue();
+  const same = await call("update_memory", { memory_id, text: record.content });
+  expect(same.unchanged).toBeTrue();
+  const changed = await call("update_memory", change);
+  expect(changed.status).toBe("completed");
+  expect(changed.replaces).toBe(memory_id);
+  expect(changed.memory_id).not.toBe(memory_id);
+  expect(
+    (await rpc("/mcp/space/", "update_memory", change)).isError,
+  ).toBeTrue();
+  const edited = await call("update_document", {
+    document_id: record.document_id,
+    remove_tags: ["team:harbor", "設計"],
+    add_tags: ["設計", "公開", "公開"],
+  });
+  expect(edited.status).toBe("completed");
+  expect(edited.replaces).toBe(changed.memory_id);
+  const current = await call("get_memory", { memory_id: edited.memory_id });
+  expect(current).toMatchObject({
+    tags: ["設計", "公開"],
+    text: change.text,
+    context: record.context,
+    metadata: record.metadata,
+    document_id: record.document_id,
+    mentioned_at: "2026-01-01T12:00:00.000Z",
+    occurred_start: "2026-02-03T10:00:00.000Z",
+  });
+  expect((await call("list_memories")).items).toHaveLength(1);
+  expect(
+    (await call("get_document", { document_id: record.document_id }))
+      .original_text,
+  ).toBe(change.text);
+  const cleared = await call("update_document", {
+    document_id: record.document_id,
+    tags: [],
+  });
+  expect(
+    (await call("get_memory", { memory_id: cleared.memory_id })).tags,
+  ).toEqual([]);
+});
+
+test("partial updates reject ambiguous edits and cannot change a native or reviewed record", async () => {
+  const { call, rpc, send, body, owner, issue } = await fixture();
+  const written = await call("sync_retain", record);
+  const id = written.memory_ids[0];
+  for (const edit of [
+    {},
+    { fact_type: "experience" },
+    { text: " " },
+    { entities: ["港"] },
+    { occurred_start: "2026-05-01", occurred_end: "2026-02-01" },
+  ]) {
+    expect(
+      (await rpc("/mcp/space/", "update_memory", { memory_id: id, ...edit }))
+        .isError,
+    ).toBeTrue();
+  }
+  for (const edit of [
+    {},
+    { tags: ["a"], remove_tags: [] },
+    { tags: [], add_tags: [] },
+    { observation_scopes: "all" },
+  ]) {
+    expect(
+      (
+        await rpc("/mcp/space/", "update_document", {
+          document_id: record.document_id,
+          ...edit,
+        })
+      ).isError,
+    ).toBeTrue();
+  }
+  const native = await body(
+    await send("/api/retain", owner, {
+      scope: "space",
+      kind: "decision",
+      body: "設計会の日程は毎月の第3水曜日。",
+      source: { type: "document", ref: record.document_id },
+    }),
+  );
+  const nativeId = String(native.memories[0].id);
+  expect(
+    (
+      await rpc("/mcp/space/", "update_memory", {
+        memory_id: nativeId,
+        text: "書き換え",
+      })
+    ).isError,
+  ).toBeTrue();
+  const write = await issue(["space"], ["write"]);
+  const { tools } = await rpc("/mcp/space/", "", {}, write);
+  expect(tools.map((x: any) => x.name)).not.toContain("update_memory");
+  expect(tools.map((x: any) => x.name)).not.toContain("update_document");
+  expect(
+    (
+      await rpc(
+        "/mcp/space/",
+        "update_memory",
+        { memory_id: id, text: "変更" },
+        write,
+      )
+    ).isError,
+  ).toBeTrue();
+  expect((await call("get_memory", { memory_id: id })).text).toEqual(
+    record.content,
+  );
+});
+
+test("a correction waiting for approval leaves the old reading in place and a reviewed fact stays protected", async () => {
+  const { call, rpc, owner, send } = await fixture();
+  const old = await call("sync_retain", record);
+  expect(
+    (
+      await send("/api/scopes/mode", owner, {
+        scope: "space",
+        review_mode: "approve",
+        expected: "auto",
+      })
+    ).status,
+  ).toBe(200);
+  const pending = await call("update_memory", {
+    memory_id: old.memory_id,
+    text: "レビューを水曜日に変更しました。",
+  });
+  expect(pending.status).toBe("pending_review");
+  const get = () => call("get_document", { document_id: record.document_id });
+  expect((await get()).original_text).toBe(record.content);
+  expect(
+    (
+      await send(
+        "/api/memories/" + pending.memory_id,
+        owner,
+        { action: "approve" },
+        "PATCH",
+      )
+    ).status,
+  ).toBe(200);
+  expect((await get()).original_text).toContain("水曜日");
+  expect(
+    (
+      await rpc("/mcp/space/", "update_memory", {
+        memory_id: pending.memory_id,
+        text: "別の予定",
+      })
+    ).isError,
+  ).toBeTrue();
+  expect(
+    (
+      await rpc("/mcp/space/", "update_document", {
+        document_id: record.document_id,
+        tags: [],
+      })
+    ).isError,
+  ).toBeTrue();
+  expect((await get()).original_text).toContain("水曜日");
 });

@@ -4,6 +4,15 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Japanese retrieval
+
+- Verify a generated answer's sources using short quotations from the visible excerpts. Allow a reader to decline related records that do not answer the question. Supply the statement date, relative calendar dates and a separate question date.
+- Estimate the daily allowance for planning, synthesis and decisions using the escaped prompt, schema, Japanese character count and reply limit.
+- Correct the caller's own unconfirmed facts and document tags through versioned Hindsight MCP updates. Keep reviewed memories protected.
+- Keep the speaker and source in view when ranking Japanese session quotes. Long multiline requests can search for later topics and give priority to conversations that add distinct information.
+- Add optional paragraph-aware retention (`--paragraphs`) and a separate text-only BGE-M3 deployment option. Support the TEI rerank format and an adjustable request timeout. See [deployment](docs/deployment.md#optional-multilingual-text-retrieval) for index and data-sharing requirements.
+- Compare independent indexes under the same token limits, report irrelevant evidence and check retrieval against original Japanese dialogue goals. See the [protocol](benchmarks/continuity/PROTOCOL.md).
+
 ### Shared memory and Markdown wiki
 
 - Connect clients using the [Hindsight MCP tool names](docs/shared-memory.md#compatibility) on `/mcp/{bank_id}/` or `/mcp/`. Keep native tools on `/mcp` and `/mcp?tools=full`. The client templates now request the full native set explicitly.

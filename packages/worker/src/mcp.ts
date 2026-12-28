@@ -736,7 +736,7 @@ const about: Partial<Record<keyof typeof tools, string>> = {
   get_memory:
     "read one memory in full. around adds up to that many chunks before and after it from the same conversation or document, so use it when a hit starts or stops short of the answer",
   reflect:
-    "two-step recall in authorized scopes: splits the question into subqueries, merges the evidence and lists missing aspects. standing is the same as in recall (query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2)",
+    "Combine evidence in authorized scopes and list missing aspects. Use a separate '- ' line per independent request, up to maxSubqueries. Check parts and missing_aspects before answering. If answerable is false, report the gap. standing is the same as in recall (query max 1,024 UTF-16 code units, where astral characters such as '𠮷' count as 2)",
   audit_trajectory:
     "audit an agent trajectory against recalled memories for grounding, rule violations and prompt injection",
   retain:

@@ -43,7 +43,7 @@ import { flat, ungrounded } from "./grounding";
 import { clean, now, store } from "./store";
 import { reserve, reserveStatements, settings } from "./settings";
 import { detectInstructionInjection } from "./poisoning";
-import { splitSession } from "./sessions";
+import { generationTokens, splitSession } from "./sessions";
 
 const DISTILL_KINDS = [
   "rule",
@@ -226,23 +226,6 @@ export async function decide(
   const instructions = questions
     .map((q) => `- ${q.key} (${q.type}): ${q.instructions}`)
     .join("\n");
-  const estTokens = Math.ceil(
-    (scrubbed.text.length + JSON.stringify(questions).length) / 3,
-  );
-  const share = can(p, "write") ? 1 : 0.25;
-  if (
-    !(await (opts.reserve
-      ? opts.reserve(s, estTokens)
-      : reserve(d.db, s, now(d), false, estTokens, 1, share)))
-  ) {
-    return {
-      model: model.model,
-      degraded: true,
-      reason: "budget_exhausted",
-      answers: {},
-    };
-  }
-
   const properties: Record<string, object> = {};
   for (const q of req.questions) {
     const answerSchema =
@@ -273,6 +256,22 @@ export async function decide(
     "\nCheck each question using only the quoted record. Cite a short verbatim snippet (<=240 chars) from that record per question. Output schema-valid JSON.";
   const user =
     "Questions:\n" + instructions + "\n\nRecord:\n" + quote(scrubbed.text);
+  const maxTokens = Math.min(1024, 96 * req.questions.length + 64);
+  const estTokens = generationTokens(system, user, schema, maxTokens);
+  const share = can(p, "write") ? 1 : 0.25;
+  if (
+    !(await (opts.reserve
+      ? opts.reserve(s, estTokens)
+      : reserve(d.db, s, now(d), false, estTokens, 1, share)))
+  ) {
+    return {
+      model: model.model,
+      degraded: true,
+      reason: "budget_exhausted",
+      answers: {},
+    };
+  }
+
   try {
     const out = await model.json<
       Record<
@@ -281,7 +280,7 @@ export async function decide(
       >
     >(system, user, {
       schema,
-      maxTokens: Math.min(1024, 96 * req.questions.length + 64),
+      maxTokens,
       temperature: 0,
     });
     const answers: Record<string, DecisionAnswer> = {};
@@ -400,17 +399,6 @@ export async function auditTrajectory(
         `[m_${m.id}] (${m.kind}) ${m.title ? m.title + ": " : ""}${m.body}`,
     )
     .join("\n");
-  const estTokens = Math.ceil(
-    (scrubbedQuery.text.length +
-      scrubbedText.text.length +
-      memoryBlock.length) /
-      3,
-  );
-  const share = can(p, "write") ? 1 : 0.25;
-  if (!(await reserve(d.db, s, now(d), false, estTokens, 1, share))) {
-    return baseDegraded("budget_exhausted");
-  }
-
   const verdictProps: Record<string, object> = {};
   for (const m of memories) {
     verdictProps["m_" + m.id] = {
@@ -451,6 +439,13 @@ export async function auditTrajectory(
     (memoryBlock ? quote(memoryBlock) : "(none)") +
     "\n\nTrajectory:\n" +
     quote(scrubbedText.text);
+  const maxTokens = Math.min(1024, 160 + memories.length * 24);
+  const estTokens = generationTokens(system, user, schema, maxTokens);
+  const share = can(p, "write") ? 1 : 0.25;
+  if (!(await reserve(d.db, s, now(d), false, estTokens, 1, share))) {
+    return baseDegraded("budget_exhausted");
+  }
+
   try {
     const out = await model.json<{
       grounded: boolean;
@@ -460,7 +455,7 @@ export async function auditTrajectory(
       verdicts: Record<string, string>;
     }>(system, user, {
       schema,
-      maxTokens: Math.min(1024, 160 + memories.length * 24),
+      maxTokens,
       temperature: 0,
     });
     if (
@@ -627,7 +622,8 @@ export async function distill(
     const windowInjected =
       detectInstructionInjection(w.text) ||
       detectInstructionInjection(scrubbed.text);
-    const estTokens = Math.ceil(scrubbed.text.length / 3) + 128;
+    const user = quote(scrubbed.text);
+    const estTokens = generationTokens(system, user, schema, 256);
     const reserved = await d.db.batch(
       reserveStatements(
         s,
@@ -660,7 +656,7 @@ export async function distill(
       confidence: number;
     };
     try {
-      answer = await model.json(system, quote(scrubbed.text), {
+      answer = await model.json(system, user, {
         schema,
         maxTokens: 256,
         temperature: 0,
