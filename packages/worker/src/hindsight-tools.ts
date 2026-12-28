@@ -209,6 +209,7 @@ export const tools = {
     offset: paging.offset,
   }),
   get_bank: z.strictObject({}),
+  get_bank_stats: z.strictObject({}),
   list_memories: z.strictObject({
     ...paging,
     ...scoped,
@@ -312,6 +313,8 @@ const descriptions: Record<Name, string> = {
     "Combine evidence from the bank. Put each independent request on its own bullet line starting with '- '. Check parts and missing_aspects. If answerable is false, report the gap. Without a configured model, read the cited excerpts.",
   list_banks: "List the memory banks this token can read.",
   get_bank: "Read the current bank's identity.",
+  get_bank_stats:
+    "Count visible current memories, documents and accepted links in this bank.",
   list_memories: "Browse visible memories, newest update first.",
   get_memory: "Read one visible memory.",
   create_page:
@@ -359,7 +362,7 @@ export const writes = (name: string) =>
 const listed = (multi: boolean) =>
   Object.entries(tools).flatMap(([name, input]) => {
     const directory = name === "list_banks" || name === "list_knowledge_banks";
-    if (!multi && directory) return [];
+    if (!multi && (directory || name === "get_bank_stats")) return [];
     const schema =
       multi && !directory
         ? input.extend({ bank_id: validBank.optional() })

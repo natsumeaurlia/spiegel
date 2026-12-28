@@ -203,6 +203,24 @@ export async function bankCall(
     case "get_bank":
       tools.get_bank.parse(args);
       return bankInfo(bank);
+    case "get_bank_stats": {
+      check(!ep.bank, "UNSUPPORTED");
+      tools.get_bank_stats.parse(args);
+      const inventory = await api.inventory(r, bank);
+      const counts = { world: 0, observation: 0, experience: 0 };
+      for (const item of inventory.kinds) counts[typeOf(item)] += item.count;
+      return {
+        bank_id: bank,
+        total_nodes: inventory.kinds.reduce((n, k) => n + k.count, 0),
+        nodes_by_fact_type: counts,
+        total_documents: inventory.documents,
+        total_links: inventory.relations.reduce((n, k) => n + k.count, 0),
+        links_by_link_type: Object.fromEntries(
+          inventory.relations.map((k) => [k.relation, k.count]),
+        ),
+        last_memory_write_at: iso(inventory.lastWrite),
+      };
+    }
     case "retain":
     case "sync_retain":
     case "update_memory":

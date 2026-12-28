@@ -124,6 +124,16 @@ export interface Spiegel {
     p: Principal,
     req: ListRequest,
   ): Promise<{ items: MemoryView[]; next_cursor: string | null }>;
+  /** Count visible, current memories and accepted links inside a single scope. */
+  inventory(
+    p: Principal,
+    scope: string,
+  ): Promise<{
+    kinds: { kind: MemoryKind; count: number }[];
+    relations: { relation: string; count: number }[];
+    documents: number;
+    lastWrite: number | null;
+  }>;
   revisions(p: Principal, id: number): Promise<RevisionView[]>;
   tags(
     p: Principal,

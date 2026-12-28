@@ -97,8 +97,11 @@ async def main():
         combined = await call(bank, "reflect", query=query + "製図室の備品は何ですか？")
         assert len(combined["parts"]) == 2 and all(p["ids"] for p in combined["parts"])
         assert "青い定規" in combined["text"] and "木曜日" in combined["text"]
-    async with connect(origin + "/mcp/", local["memory"], 34) as (banks, names):
-        assert {"list_banks", "list_knowledge_banks"} <= names
+    async with connect(origin + "/mcp/", local["memory"], 35) as (banks, names):
+        assert {"list_banks", "list_knowledge_banks", "get_bank_stats"} <= names
+        stats = await call(banks, "get_bank_stats", bank_id="space")
+        assert stats["total_nodes"] >= 2
+        assert sum(stats["nodes_by_fact_type"].values()) == stats["total_nodes"]
         result = await call(
             banks,
             "recall",

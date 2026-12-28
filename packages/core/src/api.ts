@@ -4,6 +4,7 @@ import type {
   Principal,
   Authority,
   MemoryExchange,
+  MemoryKind,
   CellMode,
   RetainInput,
   RetainResult,
@@ -1577,6 +1578,55 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
     },
     get: s.get,
     list: (p, r) => s.list(narrowed(p, r?.audience), r),
+    async inventory(p, scope) {
+      check(can(p, "read") && keys(p).includes(scope), "FORBIDDEN");
+      const time = now(d);
+      // One read snapshot. Both ends of every counted edge must be visible
+      // in this scope and still match the versions the edge was based on.
+      const rows = await read<{
+        part: "summary" | "kind" | "relation";
+        name: string;
+        n: number;
+        last: number | null;
+      }>(
+        d.db,
+        stmt(
+          "scope.inventory",
+          sql`WITH included AS MATERIALIZED (
+            SELECT m.id,m.version,m.source_ref,m.kind,m.updated_at
+            FROM sp_memories m WHERE m.scope_key=${scope}
+              AND m.lifecycle='current'
+              AND (m.valid_from IS NULL OR m.valid_from<=${time})
+              AND (m.valid_until IS NULL OR m.valid_until>${time})
+              AND ${visible(d, p, "m", "visible", time)}
+          )
+          SELECT 'summary' part,'' name,count(DISTINCT source_ref) n,max(updated_at) last FROM included
+          UNION ALL SELECT 'kind',kind,count(*),NULL FROM included GROUP BY kind
+          UNION ALL SELECT 'relation',e.relation,count(*),NULL FROM included a
+          JOIN sp_edges e ON e.src_id=a.id AND (e.src_version IS NULL OR a.version=e.src_version)
+          JOIN included b ON b.id=e.dst_id AND (e.dst_version IS NULL OR b.version=e.dst_version)
+          WHERE e.state='accepted' GROUP BY e.relation`,
+          "visible",
+        ),
+      );
+      const summary = rows.find((r) => r.part === "summary")!;
+      return {
+        kinds: rows
+          .filter((r) => r.part === "kind")
+          .map((r) => ({
+            kind: r.name as MemoryKind,
+            count: r.n,
+          })),
+        relations: rows
+          .filter((r) => r.part === "relation")
+          .map((r) => ({
+            relation: r.name,
+            count: r.n,
+          })),
+        documents: summary.n,
+        lastWrite: summary.last,
+      };
+    },
     async forget(p, target) {
       only(target, "id sourceRef");
       const res = await s.forget(p, target);

@@ -765,3 +765,85 @@ test("a correction waiting for approval leaves the old reading in place and a re
   ).toBeTrue();
   expect((await get()).original_text).toContain("水曜日");
 });
+
+test("multi-bank statistics follow the same scope, time, status and source visibility as the reader", async () => {
+  const { raw, rpc, call, reader, both } = await fixture();
+  const stats = (bank_id = "space") =>
+    call("get_bank_stats", { bank_id }, "/mcp/", reader);
+  const initial = await stats();
+  expect(initial).toMatchObject({
+    bank_id: "space",
+    total_nodes: 0,
+    total_documents: 0,
+    total_links: 0,
+    last_memory_write_at: null,
+  });
+  expect(
+    (await rpc("/mcp/space/", "get_bank_stats", {}, both)).isError,
+  ).toBeTrue();
+  expect(
+    (await rpc("/mcp/", "get_bank_stats", { bank_id: "library" }, reader))
+      .isError,
+  ).toBeTrue();
+  const add = async (n: number, bank = "space") => {
+    const r = await call(
+      "sync_retain",
+      {
+        ...record,
+        document_id: "doc" + n,
+        content: "第" + n + "会場の設計会議は金曜に決まった。",
+      },
+      "/mcp/" + bank + "/",
+    );
+    return Number(r.memory_ids[0]);
+  };
+  const x = await add(1),
+    y = await add(2),
+    other = await add(3, "library");
+  const link = raw.prepare(
+    "INSERT INTO sp_edges(src_id,dst_id,src_version,dst_version,relation,state) VALUES(?,?,1,1,'updates','accepted')",
+  );
+  link.run(x, y);
+  link.run(x, other);
+  const bothVisible = await stats();
+  expect(bothVisible).toMatchObject({
+    total_nodes: 2,
+    total_documents: 2,
+    total_links: 1,
+    links_by_link_type: { updates: 1 },
+    nodes_by_fact_type: { world: 2 },
+  });
+  expect(Date.parse(bothVisible.last_memory_write_at)).toBeGreaterThan(0);
+  raw.prepare("UPDATE sp_edges SET dst_version=2 WHERE dst_id=?").run(y);
+  expect((await stats()).total_links).toBe(0);
+  raw.prepare("UPDATE sp_edges SET dst_version=1 WHERE dst_id=?").run(y);
+  raw
+    .prepare("UPDATE sp_memories SET valid_from=? WHERE id=?")
+    .run(Date.now() + 86400000, y);
+  expect(await stats()).toMatchObject({
+    total_nodes: 1,
+    total_documents: 1,
+    total_links: 0,
+  });
+  raw
+    .prepare(
+      "UPDATE sp_memories SET valid_from=NULL,status='proposed' WHERE id=?",
+    )
+    .run(y);
+  expect(await stats()).toMatchObject({
+    total_nodes: 1,
+    total_documents: 1,
+    total_links: 0,
+  });
+  raw.prepare("UPDATE sp_memories SET status='approved' WHERE id=?").run(y);
+  raw
+    .prepare(
+      "UPDATE sp_memory_sources SET visibility_key='library' WHERE memory_id=?",
+    )
+    .run(y);
+  expect(await stats()).toMatchObject({
+    total_nodes: 1,
+    total_documents: 1,
+    total_links: 0,
+  });
+});

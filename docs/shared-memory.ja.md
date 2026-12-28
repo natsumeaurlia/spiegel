@@ -53,7 +53,7 @@ url = "https://YOUR-WORKER.example.workers.dev/mcp/space/"
 bearer_token_env_var = "SPIEGEL_TOKEN"
 ```
 
-読み書きの両方ができるキーで、固定した記憶バンクは 26 ツール、知識バンクは 6 ツール、複数バンク用は両方と `list_banks`、`list_knowledge_banks` を合わせて 34 ツールです。権限に応じて使えるものだけを表示します。Wiki 専用キーは固定した知識バンクに接続します。`search_knowledge_bank` で本文を検索し、`get_knowledge_document` でページの全体を読めます。`ingest_knowledge_text` は人が承認するまで検索に反映されません。
+読み書きの両方ができるキーで、固定した記憶バンクは 26 ツール、知識バンクは 6 ツール、複数バンク用は両方と `list_banks`、`list_knowledge_banks`、`get_bank_stats` を合わせて 35 ツールです。権限に応じて使えるものだけを表示します。Wiki 専用キーは固定した知識バンクに接続します。`search_knowledge_bank` で本文を検索し、`get_knowledge_document` でページの全体を読めます。`ingest_knowledge_text` は人が承認するまで検索に反映されません。
 
 `list_documents` で登録済みの文書を調べられます。取得結果に `history_omitted` があれば、長さの制限で省略した変更履歴があります。たとえば `max_tokens` を 800 から 4096 に広げると、古い記録との関係を確認できる場合があります。
 
@@ -66,6 +66,8 @@ bearer_token_env_var = "SPIEGEL_TOKEN"
 3. AI B で `recall` を呼び、`{"query":"港の週次定例は何曜日ですか？","budget":"low","max_tokens":800}` を渡します。
 4. AI B で `sync_retain` に `{"content":"港の週次定例は木曜日に変更した。","document_id":"minutes-2","tags":["港"]}` を渡し、AI A から再検索します。別の記録として残すには `document_id` を変えます。
 5. `reflect` は複数の根拠を集めます。疑問符などで区切ると、既定で 2 問、`budget: "high"` なら最大 3 問まで個別に探します。`partial` なら不足している質問や食い違いを確認します。`abstained` は根拠が見つからなかった状態です。`grounded` でも内容が正しい保証はないので、重要な決定では出典を読みます。
+
+複数バンク用の `/mcp/` では、`get_bank_stats` に `{"bank_id":"space"}` を渡すと、そのキーで今読める記憶の件数、重複を除いた出典 ID の数、現行版同士の承認済みリンク数、最終更新日時を確認できます。Spiegel 独自のクライアントから保存した記憶も含みます。
 
 関連する資料を広く探すときは `recall`、答えをまとめるときは `reflect` を使います。例えば予算を聞かれたとき、「予算を担当者に確認した」という発言は検索候補になります。そこに金額がなければ、回答用の判定では根拠から外します。`recall` に `rerank: {"prune":true}` を渡すと同じ厳しさを選べます。`temporal_window` は指定期間を優先する設定です。`min_scores` の尺度は Spiegel 独自です。
 

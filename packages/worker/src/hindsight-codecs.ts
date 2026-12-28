@@ -25,7 +25,7 @@ const kinds: Record<z.infer<typeof factType>, MemoryKind[]> = {
     "preference",
   ],
 };
-export const typeOf = (m: MemoryView) =>
+export const typeOf = (m: Pick<MemoryView, "kind">) =>
   kinds.experience.includes(m.kind)
     ? "experience"
     : kinds.observation.includes(m.kind)
