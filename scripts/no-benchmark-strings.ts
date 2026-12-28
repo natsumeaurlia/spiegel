@@ -1,7 +1,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 const deny =
-  /precision[-_ ]?mem(?:ory)?[-_ ]?bench|locomo(?:[-_]?fixed)?|long[-_]?mem[-_]?eval|recall[-_]eval|funes-memory|swe-chat-(?:zh|pt)|sde[-_ ]?bench|triage[-_ ]?bench|conv-\d{2}\b/i;
+  /precision[-_ ]?mem(?:ory)?[-_ ]?bench|locomo(?:[-_]?fixed)?|long[-_]?mem[-_]?eval|jmulti[-_]?woz|jmteb|jagovfaqs|nlp_journal_title_abs|recall[-_]eval|funes-memory|swe-chat-(?:zh|pt)|sde[-_ ]?bench|triage[-_ ]?bench|conv-\d{2}\b/i;
 const files = [
   ...new Bun.Glob(
     "packages/**/*.{ts,tsx,js,mjs,css,html,sql,json,toml,md,py}",
@@ -37,6 +37,23 @@ if (home) {
 const ids = new Set(guard.ids),
   fragments = new Set(guard.fragments),
   registryFragments: string[] = [];
+// A local comparison can also check its actual inputs without shipping a
+// copy of any corpus. Never echo the matched question or its identifier.
+for (const path of Bun.argv.slice(2)) {
+  const text = readFileSync(path, "utf8").trim();
+  const rows = text.startsWith("[")
+    ? JSON.parse(text)
+    : text.split("\n").map((s) => JSON.parse(s));
+  if (!Array.isArray(rows) || !rows.length) throw Error("Empty question file");
+  for (const row of rows) {
+    const id = row.id ?? row.question_id,
+      q = row.q ?? row.question;
+    if (typeof q !== "string" || !q.trim() || typeof id !== "string" || !id)
+      throw Error("Expected a question and ID on each row");
+    ids.add(id);
+    for (let i = 0; i <= q.length - 12; i++) fragments.add(q.slice(i, i + 12));
+  }
+}
 if (existsSync("benchmarks/registry.json")) {
   const reg = JSON.parse(readFileSync("benchmarks/registry.json", "utf8")) as {
     forbidden_ids?: unknown;
@@ -84,7 +101,7 @@ console.log(
   files.length,
   "files,",
   ids.size,
-  "development IDs and",
+  "question IDs and",
   fragments.size + registryFragments.length,
   "fragments checked",
 );

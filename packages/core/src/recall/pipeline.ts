@@ -6,6 +6,7 @@ import {
 } from "./conversation";
 import { valueSupport, questions, topicStatement } from "./support";
 import { missingPremises } from "./premises";
+import { preferSummary } from "./document";
 import {
   balancedPool,
   clipWeight,
@@ -2410,6 +2411,32 @@ export async function recall(
         new Set(selected.flatMap((x) => threads.get(x.id) ?? [])),
       )
     : [];
+  if (checkValues && !rerankRan && !refused && req.dedupe !== "none") {
+    const documentKey = ({ m }: { m: Row }) => {
+      if (
+        m.origin !== "source" ||
+        m.lifecycle !== "current" ||
+        !!m.pinned ||
+        !m.source_ref ||
+        m.source_ref.startsWith("session:") ||
+        isProfileCardRow(m)
+      )
+        return;
+      const memory = view(m);
+      if (!memory.injection_warning)
+        return JSON.stringify([
+          writerOf(m),
+          m.authority,
+          m.owner_ref,
+          m.created_at,
+          m.version,
+          m.kind,
+          memory.sources[0]?.type,
+        ]);
+    };
+    preferSummary(q, selected, documentKey);
+    preferSummary(q, tail, documentKey);
+  }
   const frameWhere = and(
     shown(),
     scopeClause(req.scope),

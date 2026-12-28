@@ -1,6 +1,6 @@
 /**
- * Continuation retrieval on JMultiWOZ goal descriptions. Use dialogues.py to
- * prepare the split. Each bank has a new database. Neither the goal nor the
+ * Source retrieval on Japanese dialogues or documents. Use dialogues.py
+ * or documents.py to prepare the split. Each bank has a new database. Neither the goal nor the
  * original identifiers enter the store. No model access unless both loopback
  * ports are set. The output contains public benchmark excerpts for scoring.
  */
@@ -14,14 +14,17 @@ import {
 } from "../../packages/core/src";
 import { sqlite } from "../../packages/core/src/drivers/sqlite";
 import { sessions } from "../../packages/core/src/session-store";
+import { store } from "../../packages/core/src/store";
 import { recall } from "../../packages/core/src/recall/pipeline";
 
 type Dialogue = {
   scope: string;
   id: string;
+  at?: string;
   turns: { role: "assistant" | "user"; text: string }[];
 };
-type Goal = { scope: string; id: string; q: string };
+type Passage = { scope: string; id: string; text: string };
+type Goal = { scope: string; id: string; q: string; at?: string };
 const [prefix, block = "questions"] = process.argv.slice(2);
 if (
   !["questions", "balanced", "remaining_pairs", "remaining_singles"].includes(
@@ -29,14 +32,17 @@ if (
   )
 )
   throw Error("Unknown block");
-if (!prefix) throw Error("Supply a dialogue_dev or dialogue_test prefix");
+if (!prefix) throw Error("Supply the prefix of the prepared files");
 async function lines<T>(suffix: string) {
   return (await Bun.file(prefix + "." + suffix + ".jsonl").text())
     .trim()
     .split("\n")
     .map((x) => JSON.parse(x) as T);
 }
-const corpus = await lines<Dialogue>("corpus");
+const corpus = await lines<Dialogue | Passage>("corpus");
+const documents = "text" in corpus[0];
+if (corpus.some((row) => "text" in row !== documents))
+  throw Error("Mixed corpus");
 const questions = await lines<Goal>(block);
 const embed = Number(process.env.EMBED_PORT ?? 0),
   rank = Number(process.env.RANK_PORT ?? 0);
@@ -126,8 +132,16 @@ async function index(raw: Database, d: SpiegelDeps) {
   };
 }
 
-const at = Date.UTC(2026, 0, 1);
+const epoch = Date.UTC(2026, 0, 1);
+function instant(iso: string | undefined, fallback: number) {
+  if (!iso) return fallback;
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t) || !/(?:Z|[+-]\d\d:\d\d)$/u.test(iso))
+    throw Error("Expected an absolute timestamp");
+  return t;
+}
 for (const scope of new Set(corpus.map((x) => x.scope))) {
+  let at = epoch;
   const raw = new Database(":memory:");
   try {
     const db = sqlite(raw);
@@ -147,14 +161,34 @@ for (const scope of new Set(corpus.map((x) => x.scope))) {
         topics: { enabled: true, tokens: 600 },
       },
     };
-    const log = sessions(d);
+    const log = sessions(d),
+      archive = store(d);
     const bank = corpus.filter((x) => x.scope === scope);
     for (const doc of bank) {
+      if ("text" in doc) {
+        const saved = await archive.retain(p, {
+          scope,
+          body: doc.text,
+          chunk: process.env.PARAGRAPHS === "1" ? "paragraph" : "auto",
+          source: { ref: doc.id },
+          extractFacts: false,
+          confirmPrivacy: true,
+          mentionedAt: at - 1000,
+        });
+        if (
+          saved.privacy_state === "held" ||
+          saved.memories.some((m) => m.status !== "approved")
+        )
+          throw Error("Ineligible public fixture " + doc.id);
+        continue;
+      }
+      const written = instant(doc.at, epoch - 1000);
+      if (doc.at) at = written + doc.turns.length;
       const messages = doc.turns.map(({ role, text }, i) => ({
         id: "t" + i,
         role,
         content: text,
-        createdAt: at - 1000 + i,
+        createdAt: written + i,
       }));
       await log.append(p, {
         scope,
@@ -172,7 +206,7 @@ for (const scope of new Set(corpus.map((x) => x.scope))) {
     }
     const stored = raw
       .query<{ n: number }, []>(
-        "SELECT count(DISTINCT source_ref) n FROM sp_memories WHERE status='approved' AND source_ref LIKE 'session:%'",
+        "SELECT count(DISTINCT source_ref) n FROM sp_memories WHERE status='approved' AND source_ref IS NOT NULL",
       )
       .get()!.n;
     if (stored !== bank.length)
@@ -180,7 +214,10 @@ for (const scope of new Set(corpus.map((x) => x.scope))) {
         "Incomplete bank " + scope + " " + stored + "/" + bank.length,
       );
     if (embed) await index(raw, d);
-    for (const { id, q } of questions.filter((x) => x.scope === scope)) {
+    for (const { id, q, at: asked } of questions.filter(
+      (x) => x.scope === scope,
+    )) {
+      at = instant(asked, epoch);
       const start = performance.now();
       const r = await recall(d, p, {
         query: q,
@@ -199,7 +236,9 @@ for (const scope of new Set(corpus.map((x) => x.scope))) {
       const hits = [...r.memories, ...(r.context ?? [])]
         .slice(0, 8)
         .map((m) => ({
-          doc: m.source_ref?.replace(/^session:/, ""),
+          doc: documents
+            ? m.source_ref
+            : m.source_ref?.replace(/^session:/, ""),
           text: [
             m.exchange?.prompt,
             m.body,
