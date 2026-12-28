@@ -1,3 +1,4 @@
+import { readFields } from "./recall/fields";
 import type {
   RecalledMemory,
   SpiegelDeps,
@@ -1577,6 +1578,7 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
       return res;
     },
     get: s.get,
+    readFields: (p, req) => readFields(d, p, req),
     list: (p, r) => s.list(narrowed(p, r?.audience), r),
     async inventory(p, scope) {
       check(can(p, "read") && keys(p).includes(scope), "FORBIDDEN");

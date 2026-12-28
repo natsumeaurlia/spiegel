@@ -170,6 +170,17 @@ const normal = (v: string) =>
     .replace(/^(\d{1,2}) (?:of )?([a-z]{3})\b/, "$2 $1")
     .replace(/[\s,]+/g, " ")
     .trim();
+/** Use exactly the same subject identity on both sides of a field read. */
+export const valueSlot = (s: string) =>
+  s
+    .normalize("NFKC")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/gu, " ")
+    .replace(/^(?:our|the|my)\s+/, "")
+    .replace(/\s+(?:date|time)$/, "");
+export const fieldTerms = (s: string) => [...subjectOf(s)];
+
 /** "March 15" and "March 15, 2024" are one value: the shorter one leaves something open and contradicts nothing. */
 export const sameValue = (a: string, b: string) => {
   const x = normal(a),
@@ -263,9 +274,7 @@ export function claimOf(sentence: string): ValueClaim | null {
     return {
       is: "value",
       subject: terms,
-      slot: normal(subject ?? "")
-        .replace(/^(?:our|the|my)\s+/, "")
-        .replace(/\s+(?:date|time)$/, ""),
+      slot: valueSlot(subject ?? ""),
       type: typeOf(to.trim()),
       value: to.trim(),
       ...(from?.trim() ? { from: from.trim() } : {}),

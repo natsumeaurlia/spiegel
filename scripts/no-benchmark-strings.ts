@@ -82,16 +82,20 @@ if (existsSync("benchmarks/registry.json")) {
 }
 for (const path of files) {
   const source = readFileSync(path, "utf8");
-  // Ignore two standardized JSON property names that collide with prose. Every value remains in scope.
+  // Ignore conventional property names only where they are keys. Scan every
+  // value, including identifiers and text inside dependency declarations.
   const body = /\.jsonc?$/.test(path)
     ? source.replace(/"(?:dependencies|observability)"\s*:/g, "")
     : source;
+  const probe = path.endsWith("/package.json")
+    ? body.replace(/^  "(?:devDependencies|peerDependencies)"\s*:/gm, "")
+    : body;
   if (deny.test(body)) throw Error(path + " contains a benchmark name");
   for (const m of body.matchAll(/["'`]([^"'`\n]+)["'`]/g))
     if (ids.has(m[1])) throw Error(path + " contains a query ID at " + m.index);
   if (fragments.size)
-    for (let i = 0; i <= body.length - 12; i++)
-      if (fragments.has(body.slice(i, i + 12)))
+    for (let i = 0; i <= probe.length - 12; i++)
+      if (fragments.has(probe.slice(i, i + 12)))
         throw Error(path + " contains a query fragment at " + i);
   for (const frag of registryFragments)
     if (body.includes(frag))

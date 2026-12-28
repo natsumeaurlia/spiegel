@@ -143,6 +143,8 @@ export interface Spiegel {
     p: Principal,
     input: { ids: number[]; event: "viewed" | "used" },
   ): Promise<void>;
+  /** Exact named facts projected from the same visible statements as recall. */
+  readFields(p: Principal, req: FieldRequest): Promise<FieldResult>;
   recall(p: Principal, req: RecallRequest): Promise<RecallResult>;
   reflect(p: Principal, req: ReflectRequest): Promise<ReflectResult>;
   brief(p: Principal, req: BriefRequest): Promise<BriefResult>;
@@ -394,6 +396,51 @@ export interface RetainInput {
   status?: "proposed" | "approved";
   confirmPrivacy?: boolean;
   idempotencyKey?: string;
+}
+
+export interface FieldRequest {
+  /** One complete label per field, including the subject, in a single scope. */
+  scope: string;
+  fields: string[];
+  question?: string;
+  view?: "auto" | "current" | "history";
+  asOf?: TimeInput;
+  /** Estimated budget for returned evidence. */
+  maxTokens?: number;
+  filter?: Pick<TagFilter, "where" | "kinds">;
+}
+
+export interface FieldStatement {
+  id: number;
+  version: number;
+  text: string;
+  value: string;
+  said_at: number;
+  by?: string;
+  /** Observed statement interval, not necessarily when the event took effect. */
+  reported_from: number;
+  reported_until?: number;
+}
+
+export interface FieldReading {
+  field: string;
+  state: "current" | "changed" | "conflict" | "unknown" | "omitted";
+  /** Consecutive repetitions count as one version. */
+  versions: number;
+  statements: FieldStatement[];
+  current_id?: number;
+  direction?: "increased" | "decreased";
+  returned?: boolean;
+  truncated?: boolean;
+}
+
+export interface FieldResult {
+  scope: string;
+  as_of: number;
+  view: "current" | "history";
+  fields: FieldReading[];
+  evidence_tokens: number;
+  truncated: boolean;
 }
 
 export interface RecallRequest {
