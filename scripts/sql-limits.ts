@@ -63,6 +63,7 @@ try {
     "night.propose",
     "delete.stage",
     "leg.dense",
+    "scope.inventory",
     "knn.link",
     "knn.stale",
   ])

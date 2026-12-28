@@ -1585,6 +1585,15 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
       const time = now(d);
       // One read snapshot. Both ends of every counted edge must be visible
       // in this scope and still match the versions the edge was based on.
+      // Inline the same predicate in all arms. A materialized self-join
+      // can scan every edge and exceeds the nesting limit on some SQLite builds.
+      const included = (alias: "m" | "n") => {
+        const m = raw(alias);
+        return sql`${m}.scope_key=${scope} AND ${m}.lifecycle='current'
+          AND (${m}.valid_from IS NULL OR ${m}.valid_from<=${time})
+          AND (${m}.valid_until IS NULL OR ${m}.valid_until>${time})
+          AND ${visible(d, p, alias, "visible", time)}`;
+      };
       const rows = await read<{
         part: "summary" | "kind" | "relation";
         name: string;
@@ -1594,20 +1603,12 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
         d.db,
         stmt(
           "scope.inventory",
-          sql`WITH included AS MATERIALIZED (
-            SELECT m.id,m.version,m.source_ref,m.kind,m.updated_at
-            FROM sp_memories m WHERE m.scope_key=${scope}
-              AND m.lifecycle='current'
-              AND (m.valid_from IS NULL OR m.valid_from<=${time})
-              AND (m.valid_until IS NULL OR m.valid_until>${time})
-              AND ${visible(d, p, "m", "visible", time)}
-          )
-          SELECT 'summary' part,'' name,count(DISTINCT source_ref) n,max(updated_at) last FROM included
-          UNION ALL SELECT 'kind',kind,count(*),NULL FROM included GROUP BY kind
-          UNION ALL SELECT 'relation',e.relation,count(*),NULL FROM included a
-          JOIN sp_edges e ON e.src_id=a.id AND (e.src_version IS NULL OR a.version=e.src_version)
-          JOIN included b ON b.id=e.dst_id AND (e.dst_version IS NULL OR b.version=e.dst_version)
-          WHERE e.state='accepted' GROUP BY e.relation`,
+          sql`SELECT 'summary' part,'' name,count(DISTINCT source_ref) n,max(updated_at) last FROM sp_memories m WHERE ${included("m")}
+          UNION ALL SELECT 'kind',kind,count(*),NULL FROM sp_memories m WHERE ${included("m")} GROUP BY kind
+          UNION ALL SELECT 'relation',e.relation,count(*),NULL FROM sp_memories m
+          CROSS JOIN sp_edges e ON e.src_id=m.id AND (e.src_version IS NULL OR m.version=e.src_version)
+          CROSS JOIN sp_memories n ON n.id=e.dst_id AND (e.dst_version IS NULL OR n.version=e.dst_version)
+          WHERE e.state='accepted' AND ${included("m")} AND ${included("n")} GROUP BY e.relation`,
           "visible",
         ),
       );
