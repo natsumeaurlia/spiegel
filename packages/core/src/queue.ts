@@ -9,11 +9,19 @@ import type {
   PrivacyTerms,
 } from "./types";
 import { sql, stmt, raw, read, write, day, bounded, check } from "./driver";
-import { columns, type Row, safeTerms, scrub, view } from "./policy";
+import {
+  columns,
+  type Row,
+  safeTerms,
+  scrub,
+  view,
+  sourceTypeOf,
+} from "./policy";
 import {
   now,
   indexStatements,
   mergeSaid,
+  withReportedValues,
   storeStanding,
   storeTopics,
   storeValues,
@@ -901,13 +909,14 @@ async function sweep(
       ? [
           stmt(
             "standing.backfill.next",
-            sql`SELECT m.id,m.version,m.body,m.kind,m.origin,m.authority,m.source_ref,m.privacy_state,x.thread,x.part,x.piece FROM sp_memories m LEFT JOIN sp_memory_exchange x ON x.memory_id=m.id WHERE m.id<${at?.standing ?? Number.MAX_SAFE_INTEGER} ORDER BY m.id DESC LIMIT ${STANDING_WINDOW}`,
+            sql`SELECT m.id,m.version,m.body,m.kind,m.origin,m.authority,m.source_ref,${sourceTypeOf("m")} source_type,m.privacy_state,x.thread,x.part,x.piece FROM sp_memories m LEFT JOIN sp_memory_exchange x ON x.memory_id=m.id WHERE m.id<${at?.standing ?? Number.MAX_SAFE_INTEGER} ORDER BY m.id DESC LIMIT ${STANDING_WINDOW}`,
           ),
         ]
       : []),
   ]);
   const statsHi = (nextStats.rows[0] as { hi: number | null })?.hi ?? 0;
   const olderRows = (older?.rows ?? []) as (Row & {
+    source_type: string | null;
     thread: string | null;
     part: string | null;
     piece: number | null;
@@ -915,7 +924,11 @@ async function sweep(
   const found = olderRows.flatMap((m) => {
     if (m.privacy_state === "held" || detectInstructionInjection(m.body))
       return [];
-    const said = mergeSaid(personText(m), m.kind);
+    const said = withReportedValues(
+      mergeSaid(personText(m), m.kind),
+      m,
+      m.source_type,
+    );
     const same = sql`m.id=${m.id} AND m.version=${m.version} AND m.privacy_state<>'held'`;
     return [
       // A saved turn was read whole, which this chunk of it cannot be.

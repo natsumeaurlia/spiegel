@@ -10,7 +10,7 @@ import {
   type SpiegelDeps,
 } from "../src";
 import { sqlite } from "../src/drivers/sqlite";
-import { inLanguage } from "../src/settings";
+import { inLanguage, passageSettings } from "../src/settings";
 import { isJapanese, mostlyJapanese } from "../src/text";
 
 const owner: Principal = {
@@ -79,7 +79,7 @@ async function boot(
     });
   const ask = (query: string, more = {}) =>
     api.recall(owner, { query, scope: ["space"], explain: true, ...more });
-  return { db, ask, asked };
+  return { db, ask, asked, api };
 }
 const notes = [
   "倉庫の鍵は受付の金庫に入れてある。予備は二階の棚に置いた。",
@@ -144,6 +144,69 @@ test("a language replaces defaults and never what the owner chose", () => {
     kept = inLanguage(own, "ja", bge);
   expect(kept.fusion.a.dense).toBe(0.4);
   expect(kept.rerank.weight).toBe(0.9);
+});
+
+test("the Japanese passage calibration requires both models, a known scale and no judge", async () => {
+  const db = sqlite(new Database(":memory:"));
+  const d: SpiegelDeps = {
+    db,
+    scope: keysetPolicy(),
+    privacy: defaultPrivacy(db),
+    embedder: {
+      model: "@cf/baai/bge-m3",
+      dims: 1024,
+      async embed() {
+        return [];
+      },
+    },
+    reranker: {
+      model: "BAAI/bge-reranker-v2-m3",
+      scale: "logit",
+      async rank() {
+        return [];
+      },
+    },
+  };
+  const tuned = passageSettings(defaults, "ja", d)!;
+  expect(tuned.rerank.max).toBe(60);
+  expect(tuned.calibration["bge-reranker-v2-m3"]).toMatchObject({ temp: 1.61 });
+  expect(defaults.rerank.max).toBe(40);
+  expect(defaults.calibration["bge-reranker-v2-m3"]).toBeUndefined();
+  const custom = passageSettings(
+    {
+      ...defaults,
+      rerank: { ...defaults.rerank, tokens: 8000, max: 14, weight: 0.35 },
+      calibration: { "bge-reranker-v2-m3": { accept: 3 } },
+    },
+    "ja",
+    d,
+  )!;
+  expect(custom.rerank).toMatchObject({ tokens: 8000, max: 14, weight: 0.35 });
+  expect(custom.calibration["bge-reranker-v2-m3"]).toEqual({ accept: 3 });
+  expect(passageSettings(defaults, "en", d)).toBeUndefined();
+  expect(
+    passageSettings(
+      { ...defaults, languages: { ja: { passageRanker: null } } },
+      "ja",
+      d,
+    ),
+  ).toBeUndefined();
+  for (const other of [
+    { ...d, embedder: { ...d.embedder!, model: "other" } },
+    { ...d, reranker: { ...d.reranker!, model: "other" } },
+    { ...d, reranker: { ...d.reranker!, scale: undefined } },
+    {
+      ...d,
+      judge: {
+        model: "eval",
+        tokenCost: 1,
+        async read() {
+          return [];
+        },
+      },
+    },
+  ])
+    expect(passageSettings(defaults, "ja", other)).toBeUndefined();
 });
 
 test("in Japanese the judge lets in what the gate left out", async () => {
@@ -343,15 +406,16 @@ test("in Japanese the judge finds no answer only when it read all that may be on
     expect(s.asked.flat().join()).not.toContain("三万円");
     expect(r.memories.map((m) => m.body)).toContain(digest);
   }
-  // Nor does the judge read more than the eight best.
-  const many = Array.from(
-      { length: 11 },
+  // Nor does the judge read more than the best few.
+  const { top } = defaults.rerank.final!,
+    many = Array.from(
+      { length: top + 3 },
       (_, i) => `倉庫の床の掃除は業者${i}に頼む。洗剤と手袋の料金は別に払う。`,
     ),
     s = await boot([...notes, ...many], refuse, { logit: () => 3 }),
-    r = await s.ask(query, { limit: 20 });
-  expect(s.asked[0]).toHaveLength(8);
-  expect(r.memories.length).toBeGreaterThan(8);
+    r = await s.ask(query, { limit: 50 });
+  expect(s.asked[0]).toHaveLength(top);
+  expect(r.memories.length).toBeGreaterThan(top);
   // Those the gate admitted are read first. One that stands above them may be left over.
   const best = "料金の支払いは毎月の末日に行う。",
     { rerank } = defaults,
@@ -375,6 +439,19 @@ test("in Japanese the judge finds no answer only when it read all that may be on
     };
   expect(await above(1.7)).toBeGreaterThan(0);
   expect(await above(-9)).toBe(0);
+});
+
+test("what one call of the reranker takes does not limit what the judge reads", async () => {
+  const { rerank } = defaults,
+    many = Array.from(
+      { length: rerank.final!.top + 3 },
+      (_, i) => `倉庫の床の掃除は業者${i}に頼む。洗剤と手袋の料金は別に払う。`,
+    ),
+    s = await boot([...notes, ...many], () => 0.5, {
+      config: { rerank: { ...rerank, tokens: 200 } },
+    });
+  await s.ask("倉庫の床の掃除を頼む業者の料金はいくら？");
+  expect(s.asked[0]).toHaveLength(rerank.final!.top);
 });
 
 test("a question of nothing but a time is answered by the dates and not by the judge", async () => {
@@ -484,4 +561,27 @@ test("a part of a language's values leaves the others at their defaults", async 
     config: { languages: { ja: { judge: {} } } },
   });
   expect((await off.ask(query)).memories).toEqual([]);
+});
+test("answering keeps a refused passage out of synthesis while search can still surface it", async () => {
+  const query = "倉庫の鍵の保管場所と床の掃除を担当する会社を教えて";
+  const chance = (s: string) => (s.includes("金庫") ? 0.98 : 0.001);
+  const s = await boot(notes, chance, { logit: () => 3 });
+  const search = await s.ask(query, { limit: 10, fill: true });
+  expect(search.memories.some((m) => m.body.includes("掃除"))).toBeTrue();
+  const answer = await s.ask(query, {
+    limit: 10,
+    fill: true,
+    evidencePolicy: "answer",
+  });
+  expect(answer.memories.some((m) => m.body.includes("金庫"))).toBeTrue();
+  expect(answer.memories.some((m) => m.body.includes("掃除"))).toBeFalse();
+  expect(answer.context?.some((m) => m.body.includes("掃除"))).toBeTrue();
+  const reflected = await s.api.reflect(owner, { query, scope: ["space"] });
+  expect(reflected.memories.some((m) => m.body.includes("掃除"))).toBeFalse();
+  const uncalibrated = await boot(notes, chance, {
+    logit: () => 3,
+    judge: "different",
+  });
+  const other = await uncalibrated.ask(query, { evidencePolicy: "answer" });
+  expect(other.memories.some((m) => m.body.includes("掃除"))).toBeTrue();
 });

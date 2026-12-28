@@ -10,7 +10,7 @@ beforeAll(() => void (process.env.SPIEGEL_PRIVACY = "strict"));
 afterAll(() => void delete process.env.SPIEGEL_PRIVACY);
 
 test("retain sends identifier source references as written and replaces an address", async () => {
-  const sent: { source?: { ref: string } }[] = [];
+  const sent: { source?: { ref: string }; chunk: string }[] = [];
   using server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -33,9 +33,11 @@ test("retain sends identifier source references as written and replaces an addre
       "space",
       "--source-ref",
       ref,
+      ...(ref === uuid ? ["--paragraphs"] : []),
       "--json",
       file,
     ]);
+  expect(sent.map((x) => x.chunk)).toEqual(["paragraph", "auto", "auto"]);
   expect(sent.map((x) => x.source?.ref)).toEqual([
     uuid,
     "issue:1234567",
@@ -148,4 +150,28 @@ test("sessions append sends tool calls and outputs, cleaned, and splits a long f
     true,
     { excludeSessionId: "task-1" },
   ]);
+});
+
+test("BGE-M3 gets its own text index on either deployment tier", async () => {
+  for (const tier of [[], ["free"]]) {
+    let shown: unknown;
+    await deploy(
+      "my-spiegel",
+      tier,
+      true,
+      (v) => {
+        shown = v;
+      },
+      "bge-m3",
+    );
+    expect(shown).toMatchObject({
+      features: ["vectorize"],
+      plan: expect.arrayContaining([
+        "use my-spiegel-memories-m3 with SPIEGEL_EMBEDDING_DIMS=1024",
+      ]),
+    });
+  }
+  await expect(
+    deploy("my-spiegel", [], true, () => {}, "misspelling"),
+  ).rejects.toThrow("Unknown embedding");
 });

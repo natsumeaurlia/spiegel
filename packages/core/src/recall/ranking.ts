@@ -94,7 +94,13 @@ export function fuse(legs: Legs, c: SpiegelConfig) {
 /** Keep the first `limit` items in order, but never drop the top `perLeg` hits of an active leg. */
 export function interleaveTop<
   T extends { id: number; legs: { leg: string; rank: number }[] },
->(ranked: T[], activeLegs: string[], perLeg: number, limit: number): T[] {
+>(
+  ranked: T[],
+  activeLegs: string[],
+  perLeg: number,
+  limit: number,
+  densePlaces = 0,
+): T[] {
   const keep = new Set<T>();
   const lists = activeLegs.map((leg) => {
     const rank = (x: T) => x.legs.find((l) => l.leg === leg)?.rank ?? Infinity;
@@ -105,6 +111,13 @@ export function interleaveTop<
   for (let r = 0; r < perLeg; r++)
     for (const list of lists)
       if (list[r] && keep.size < limit) keep.add(list[r]);
+  // Fill the reserved part in vector order. The head of each active leg
+  // still has priority. Keep the original order for the SQL visibility check.
+  if (densePlaces) {
+    const dense = lists[activeLegs.indexOf("dense")] ?? [];
+    for (const x of dense.slice(0, densePlaces))
+      if (keep.size < limit) keep.add(x);
+  }
   for (const x of ranked) if (keep.size < limit) keep.add(x);
   return ranked.filter((x) => keep.has(x));
 }
@@ -275,7 +288,13 @@ export const idf = (n: number, df: number) =>
   Math.log((n + 1) / (Math.min(n, df) + 0.5));
 export function mmr<
   T extends { score: number; words: Set<string>; rule: string | null },
->(ranked: T[], lambda: number, limit: number) {
+>(
+  ranked: T[],
+  lambda: number,
+  limit: number,
+  group?: (item: T) => string | undefined,
+  seen = new Set<string>(),
+) {
   const chosen: T[] = [],
     pool = [...ranked],
     penalty = new Map<T, number>();
@@ -283,7 +302,10 @@ export function mmr<
     let pos = 0,
       best = -Infinity;
     for (const [i, item] of pool.entries()) {
-      const v = lambda * item.score - (1 - lambda) * (penalty.get(item) ?? 0);
+      const key = group?.(item);
+      const v =
+        lambda * item.score * (key && seen.has(key) ? 0.8 : 1) -
+        (1 - lambda) * (penalty.get(item) ?? 0);
       if (v > best) {
         best = v;
         pos = i;
@@ -292,6 +314,8 @@ export function mmr<
     }
     const item = pool.splice(pos, 1)[0];
     chosen.push(item);
+    const key = group?.(item);
+    if (key) seen.add(key);
     for (const other of pool) {
       let overlap = 0;
       for (const w of item.words) if (other.words.has(w)) overlap++;

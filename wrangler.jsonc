@@ -8,7 +8,7 @@
     "binding": "ASSETS",
     "directory": "packages/dashboard/dist",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/mcp"],
+    "run_worker_first": ["/api/*", "/mcp", "/mcp/*"],
   },
   "d1_databases": [
     {
@@ -20,6 +20,7 @@
   "ai": { "binding": "AI" },
   "triggers": { "crons": ["*/5 * * * *", "0 18 * * *"] },
   "vars": {
+    "SPIEGEL_CONTINUITY": "true",
     "SPIEGEL_PRIVACY": "personal",
     "SPIEGEL_GENERATION_MODEL": "@cf/google/gemma-4-26b-a4b-it",
     "SPIEGEL_DECISION_MODEL": "@cf/google/gemma-4-26b-a4b-it",

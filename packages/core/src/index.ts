@@ -39,7 +39,7 @@ export {
   logit,
 } from "./settings";
 export { parseTimeIntent } from "./time";
-export { redactText, redactSourceRef } from "./redact";
+export { redactText, redactMarkdown, redactSourceRef } from "./redact";
 export { fuzzyMatch, fuzzyExplain } from "./tags";
 export {
   normTag,
@@ -100,7 +100,9 @@ export { detectInstructionInjection } from "./poisoning";
 export { salienceScore } from "./decisions";
 export {
   splitSession,
+  readerTokens,
   balancedPool,
   frameTurn,
   extractContextHeader,
 } from "./sessions";
+export * from "./wiki";

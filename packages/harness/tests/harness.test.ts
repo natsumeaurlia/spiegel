@@ -629,6 +629,15 @@ test("the hook stores turns only when a scope is named", async () => {
     ["space", "assistant", true, false],
   ]);
   expect(appends[1].body.messages[1].toolOutput).toBe("stdout: kestrel.log");
+  expect(appends.every((x) => !x.body.handoff)).toBeTrue();
+  await hook(stop, ...scope, "--handoff");
+  expect(
+    sent.filter((x) => x.path.endsWith("/append")).at(-1)!.body.handoff,
+  ).toBeTrue();
+  await hook(stop, ...scope, "--handoff", "--search-only");
+  expect(
+    sent.filter((x) => x.path.endsWith("/append")).at(-1)!.body.handoff,
+  ).toBeUndefined();
 });
 
 test("the hook prints exactly what Claude Code and Codex read, for every event", () => {
@@ -1024,3 +1033,113 @@ test("a session that starts again after a deletion shows its thoughts from the f
     );
   }
 }, 30_000);
+test("a hook is scoped even with a multi-project token, including its cache and interim evidence", async () => {
+  const records: { path: string; body: any }[] = [];
+  const dir = mkdtempSync(join(tmpdir(), "spiegel-scoped-")),
+    state = join(dir, "state.json");
+  using server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(r) {
+      const path = new URL(r.url).pathname,
+        body = (await r.json()) as any;
+      records.push({ path, body });
+      if (path.endsWith("brief"))
+        return Response.json({ text: "red-brief-only" });
+      if (path.endsWith("append"))
+        return Response.json({ inserted: 1, lastSeq: 1 });
+      return Response.json({
+        status: "partial",
+        memories: [],
+        session_evidence: {
+          untrusted: true,
+          items: [
+            {
+              kind: "message",
+              scope: "red",
+              role: "user",
+              session_id: "a",
+              text: "a temporary note",
+            },
+            {
+              kind: "message",
+              scope: "blue",
+              role: "user",
+              session_id: "b",
+              text: "other bank",
+            },
+            {
+              kind: "tool_output",
+              scope: "red",
+              role: "tool",
+              session_id: "a",
+              text: "tool result",
+            },
+          ],
+        },
+      });
+    },
+  });
+  async function run(event: string, scope: string, record = true) {
+    const child = Bun.spawn(
+      [
+        "node",
+        HOOK_MJS,
+        "--state",
+        state,
+        "--url",
+        server.url.origin,
+        "--token",
+        "t",
+        record ? "--session-scope" : "--scope",
+        scope,
+      ],
+      {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        // A shell-wide recording setting must not turn a project's explicit
+        // read-only hook into a writer, even when both target the same scope.
+        env: { PATH: process.env.PATH, SPIEGEL_SESSION_SCOPE: "blue" },
+      },
+    );
+    child.stdin.write(
+      JSON.stringify({
+        hook_event_name: event,
+        prompt_id: "p1",
+        session_id: "consumer",
+        prompt: "Have we discussed the project?",
+      }),
+    );
+    child.stdin.end();
+    const text = await new Response(child.stdout).text();
+    expect(await child.exited).toBe(0);
+    return text;
+  }
+  try {
+    await run("SessionStart", "red");
+    const out = await run("UserPromptSubmit", "red");
+    expect(out).toContain("a temporary note");
+    expect(out).toContain("Partial evidence");
+    expect(out).not.toContain("tool result");
+    expect(out).not.toContain("other bank");
+    const calls = records.filter(
+      (r) => r.path === "/api/recall" || r.path === "/api/brief",
+    );
+    expect(calls.map((r) => r.body.scope)).toEqual([["red"], ["red"]]);
+    expect(calls[1].body.sessions.excludeSessionId).toBeString();
+    const prev = JSON.parse(readFileSync(state, "utf8"));
+    const n = records.length;
+    const next = await run("UserPromptSubmit", "blue", false);
+    expect(next).not.toContain("red-brief-only");
+    expect(next).not.toContain("a temporary note");
+    expect(records.slice(n).map((r) => r.path)).toEqual(["/api/recall"]);
+    expect(records[n].body.scope).toEqual(["blue"]);
+    expect(records[n].body.sessions).toBeUndefined();
+    expect(JSON.parse(readFileSync(state, "utf8")).partition).not.toBe(
+      prev.partition,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1,5 +1,7 @@
 # Spiegel for Codex
 
+These instructions use the full Spiegel tools. See [shared memory](../docs/shared-memory.md) to use a Hindsight client or to hand off a recorded exchange between agents.
+
 Add the server to the Codex configuration, then paste the memory instructions into the project `AGENTS.md`.
 
 ## Connect
@@ -8,7 +10,7 @@ Issue an agent token as described in `docs/deployment.md` (Agent tokens) and exp
 
 ```toml
 [mcp_servers.spiegel]
-url = "https://YOUR-WORKER.example.workers.dev/mcp"
+url = "https://YOUR-WORKER.example.workers.dev/mcp?tools=full"
 bearer_token_env_var = "SPIEGEL_TOKEN"
 ```
 

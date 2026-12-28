@@ -29,12 +29,25 @@ try {
   run([
     "bun",
     "test",
+    // SQL collection instruments the entire suite, including long-document fixtures.
+    "--timeout",
+    "90000",
     "packages/core/tests",
     "packages/tasklog-plugin/tests",
     "packages/worker/tests/api.test.ts",
     "packages/worker/tests/media.test.ts",
     "packages/worker/tests/sessions.test.ts",
     "benchmarks/jp",
+  ]);
+  // The process-level registry is bounded. Capture the bank and wiki
+  // paths separately so the earlier suites cannot crowd out their shapes.
+  run([
+    "bun",
+    "test",
+    "--timeout",
+    "90000",
+    "packages/worker/tests/hindsight.test.ts",
+    "packages/worker/tests/wiki.test.ts",
   ]);
   for (const line of readFileSync(capture, "utf8").trim().split("\n"))
     for (const [sql, info] of JSON.parse(line)) records.set(sql, info);
@@ -50,6 +63,9 @@ try {
     "night.propose",
     "delete.stage",
     "leg.dense",
+    "scope.inventory",
+    "knn.link",
+    "knn.stale",
   ])
     if (!names.has(n)) throw Error("Missing statement " + n);
   const ddl = [

@@ -1,3 +1,4 @@
+import { WIKI_LIMIT } from "./wiki";
 import type {
   SpiegelDeps,
   Principal,
@@ -68,6 +69,7 @@ import {
 import { detectInstructionInjection } from "./poisoning";
 import {
   splitAsBefore,
+  splitSections,
   splitSession,
   splitExchanges,
   transcriptTurns,
@@ -226,6 +228,42 @@ export const mergeSaid = (texts: string[], kind: string): Said => {
     topics: each.flatMap((x) => x.topics),
   };
 };
+/** Index plain agent reports and Hindsight documents as values only. Their words
+ * cannot create standing instructions or a user's timeline. Use the same rule
+ * on insert, edit and background re-indexing, including a pending review. */
+export function withReportedValues(
+  said: Said,
+  m: { origin: string; kind: string; body: string; source_ref?: string | null },
+  type?: string | null,
+): Said {
+  return (m.origin === "agent" || m.origin === "source") &&
+    ((!m.source_ref && m.origin === "agent") || type === "hindsight") &&
+    ["decision", "fact", "observation"].includes(m.kind)
+    ? { ...said, values: readSaid(m.body).values }
+    : said;
+}
+/** Check the logical page key inside the write transaction. Two proposals can
+ * both be valid when drafted. Only one may publish against a given page. */
+function otherPage(
+  scope: string,
+  path: string,
+  time: number,
+  exclude: number[] = [],
+): SqlFragment {
+  return sql`EXISTS(SELECT 1 FROM sp_memory_sources s JOIN sp_memories w ON w.id=s.memory_id WHERE s.source_type='wiki' AND s.source_ref=${path} AND w.scope_key=${scope} AND w.source_ref=s.source_ref AND w.status='approved' AND w.authority='stated' AND w.lifecycle IN ('current','open_question') AND w.privacy_state<>'held' AND (w.expires_at IS NULL OR w.expires_at>${time}) AND (w.valid_until IS NULL OR w.valid_until>${time}) ${exclude.length ? sql`AND w.id NOT IN ${ids(exclude)}` : raw("")})`;
+}
+/** A named bank document has one current record per scope. Check when
+ * writing, including approval of a draft submitted before a competing write.
+ * Older automatic versions can still be 'current' underneath a later edit. */
+function otherBankDocument(
+  d: SpiegelDeps,
+  scope: string,
+  ref: string,
+  time: number,
+  exclude: number[],
+): SqlFragment {
+  return sql`EXISTS(SELECT 1 FROM sp_memory_sources src JOIN sp_memories doc ON doc.id=src.memory_id WHERE src.source_type='hindsight' AND src.source_ref=${ref} AND doc.scope_key=${scope} AND doc.source_ref=src.source_ref AND doc.origin NOT IN ('digest','dream','ai') AND doc.status='approved' AND doc.lifecycle='current' AND doc.privacy_state<>'held' AND (doc.expires_at IS NULL OR doc.expires_at>${time}) AND (doc.valid_until IS NULL OR doc.valid_until>${time}) ${exclude.length ? sql`AND doc.id NOT IN ${ids(exclude)}` : raw("")} AND NOT ${covered(d, "doc", time)})`;
+}
 const MARK = /^\[m\d+ v\d+\] /gm;
 export const audit = (actor: string, action: string, target: unknown = "") =>
   put(
@@ -235,7 +273,10 @@ export const audit = (actor: string, action: string, target: unknown = "") =>
 function prepare(
   d: SpiegelDeps,
   t: PrivacyTerms | null,
-  i: (RetainInput | RevisePatch) & { stored?: string[] },
+  i: (RetainInput | RevisePatch) & {
+    stored?: string[];
+    preserveMarkdown?: boolean;
+  },
   generated = false,
   /** Imported documents may say they are out of date; a new note about a change is not itself out of date. */
   imported = false,
@@ -248,13 +289,22 @@ function prepare(
     ...(i.tags ?? []),
   ];
   check(
-    parts.every((x) => typeof x === "string" && x.length <= 20000) &&
+    parts.every(
+      (x, k) =>
+        typeof x === "string" &&
+        x.length <= (k === 1 && i.preserveMarkdown ? WIKI_LIMIT : 20000),
+    ) &&
       !!i.body?.trim() &&
       (i.tags?.length ?? 0) <= 64 &&
       (i.aliases?.length ?? 0) <= 32,
   );
   const values = parts.map((s, k) => {
-    const r = scrub(d.privacy, t, s);
+    const r = scrub(
+      d.privacy,
+      t,
+      s,
+      k === 1 && i.preserveMarkdown ? "markdown" : undefined,
+    );
     // Digest and card lines start with a member reference, which is not a personal number.
     if (k !== 1 || !generated || r.state !== "held") return r;
     const bare = scrub(d.privacy, t, s.replace(MARK, ""));
@@ -275,7 +325,10 @@ function prepare(
       : values.some((x) => x.state === "redacted")
         ? "redacted"
         : "clean";
-  const [title, body, name] = values.map((r) => r.text.trim());
+  // Indentation and trailing spaces are significant in Markdown.
+  const [title, body, name] = values.map((r, k) =>
+    k === 1 && i.preserveMarkdown ? r.text : r.text.trim(),
+  );
   const aliases = values
     .slice(3, 3 + (i.aliases?.length ?? 0))
     .filter((r) => r.state === "clean" && r.text.length <= 110)
@@ -754,12 +807,21 @@ export function store(d: SpiegelDeps) {
           typeof i.contextHeader === "string") &&
         (!i.source || (typeof i.source.ref === "string" && !!i.source.ref)),
     );
-    if (i.chunk === "auto" && weigh(i.body) > 1200) {
+    const paragraphs = i.chunk === "paragraph";
+    if (
+      (paragraphs && i.body.length > 800) ||
+      (i.chunk === "auto" && weigh(i.body) > 1200)
+    ) {
       const turns = transcriptTurns(i.body);
       let units = turns && splitExchanges(turns, { join: "" }),
-        chunks = units ? units.map((u) => u.text) : splitSession(i.body);
-      const older = splitAsBefore(i.body);
+        chunks = units
+          ? units.map((u) => u.text)
+          : paragraphs
+            ? splitSections(i.body)
+            : splitSession(i.body);
+      const older = paragraphs ? undefined : splitAsBefore(i.body);
       if (
+        older &&
         (older.length !== chunks.length ||
           older.some((x, k) => x !== chunks[k])) &&
         (await storedBefore(p, i, derived))
@@ -848,7 +910,11 @@ export function store(d: SpiegelDeps) {
     const prepared = prepare(
       d,
       terms,
-      { ...i, contextHeader: rawHeader || undefined },
+      {
+        ...i,
+        contextHeader: rawHeader || undefined,
+        preserveMarkdown: source?.type === "wiki",
+      },
       derived?.origin === "digest" || derived?.origin === "dream",
       p.kind !== "agent" && !!i.source && i.source.type !== "session",
     );
@@ -1012,9 +1078,15 @@ export function store(d: SpiegelDeps) {
           status === "approved" && !observed ? "manage" : "visible",
         )
       : null;
+    const pageGuard =
+      source?.type === "wiki" && status === "approved" && !observed
+        ? sql` AND NOT ${otherPage(key, source.ref, time)}`
+        : source?.type === "hindsight" && !isDerived && status === "approved"
+          ? sql` AND NOT ${otherBankDocument(d, key, source.ref, time, replaceIds)}`
+          : raw("");
     const insert = sql`INSERT OR IGNORE INTO sp_memories(sync_error,scope_key,is_internal,owner_ref,origin,authority,status,content_hash,source_fingerprint,source_ref,source_seq,proposed_by,approved_by,approved_at,created_at,updated_at,${raw(fields.join(","))})
  SELECT ${marker},${key},${+isInternal},coalesce((SELECT owner_ref FROM sp_scopes WHERE scope_key=${key}),${owner}),${origin},${status === "proposed" ? "candidate" : observed ? "observed" : "stated"},${status},${content},${fp},${source?.ref ?? null},${source?.seq ?? null},${author ?? p.ref},${status === "approved" ? p.ref : null},${status === "approved" ? time : null},${time},${time},${raw(fields.map(() => "?").join(","), ...values)}
- WHERE ${pinned}${scopeGuard}${extraGuard}${autoApproveGuard}${stale ? sql` AND NOT ${stale}` : raw("")} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref IN (${p.ref},${author ?? p.ref}) AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
+ WHERE ${pinned}${scopeGuard}${extraGuard}${autoApproveGuard}${pageGuard}${stale ? sql` AND NOT ${stale}` : raw("")} AND NOT EXISTS(SELECT 1 FROM sp_principals WHERE ref IN (${p.ref},${author ?? p.ref}) AND state='suspended') AND NOT EXISTS(SELECT 1 FROM sp_dismissed WHERE fingerprint=${fp}) AND NOT EXISTS(SELECT 1 FROM sp_memories WHERE source_fingerprint=${fp}) RETURNING id,version,status,scope_key scope`;
     const fresh = and(where, sql`m.sync_error=${marker}`);
     const ss = [
       put(
@@ -1063,7 +1135,9 @@ export function store(d: SpiegelDeps) {
         ? null
         : (derived?.said ??
           (derived && !derived.exchange?.thread
-            ? null
+            ? isDerived
+              ? null
+              : mergeSaid([], f.kind)
             : mergeSaid(
                 personText({
                   ...f,
@@ -1074,7 +1148,17 @@ export function store(d: SpiegelDeps) {
                 }),
                 f.kind,
               )));
-    if (said) ss.push(...storeSaid(d, fresh, f.body, said));
+    if (said) {
+      const record =
+        isDerived || derived?.exchange
+          ? said
+          : withReportedValues(
+              said,
+              { ...f, origin, source_ref: source?.ref },
+              source?.type,
+            );
+      ss.push(...storeSaid(d, fresh, f.body, record));
+    }
     if (derived?.extraStatements) ss.push(...derived.extraStatements(fresh));
     if (observed)
       ss.push(
@@ -1178,7 +1262,12 @@ export function store(d: SpiegelDeps) {
         ).length,
         "CONFLICT",
       );
-    check(memories.length, "FORBIDDEN");
+    check(
+      memories.length,
+      source?.type === "wiki" || source?.type === "hindsight"
+        ? "CONFLICT"
+        : "FORBIDDEN",
+    );
     if (derived?.onAfterResults)
       derived.onAfterResults(results.slice(receiptIdx + 1));
     const linked = (k: number) =>
@@ -1256,6 +1345,7 @@ export function store(d: SpiegelDeps) {
     } = prepare(d, t, {
       stored: refs.map((r) => r.source_ref),
       ...patch,
+      preserveMarkdown: o.sources.some((s) => s.type === "wiki"),
       contextHeader: rawHeader ?? undefined,
       title: nextTitle,
       body: nextBody,
@@ -1299,18 +1389,40 @@ export function store(d: SpiegelDeps) {
     const guard = and(
       sql`m.id=${id} AND m.version=${old.version}`,
       visible(d, p, "m", "manage"),
+      ...(status === "approved" &&
+      old.source_ref &&
+      view(old).sources.some(
+        (s) => s.type === "wiki" && s.ref === old.source_ref,
+      ) &&
+      ["current", "open_question"].includes(f.lifecycle)
+        ? [sql`NOT ${otherPage(old.scope_key, old.source_ref, time, [id])}`]
+        : []),
+      ...(status === "approved" &&
+      old.source_ref &&
+      f.lifecycle === "current" &&
+      view(old).sources.some(
+        (s) => s.type === "hindsight" && s.ref === old.source_ref,
+      )
+        ? [
+            sql`NOT ${otherBankDocument(d, old.scope_key, old.source_ref, time, [id])}`,
+          ]
+        : []),
     );
     const said =
       hasInj || state === "held"
         ? { quotes: [], open: false, values: [], topics: [] }
-        : mergeSaid(
-            personText({
-              ...old,
-              ...f,
-              authority: "stated",
-              ...(placeRes.rows[0] as object | undefined),
-            }),
-            f.kind,
+        : withReportedValues(
+            mergeSaid(
+              personText({
+                ...old,
+                ...f,
+                authority: "stated",
+                ...(placeRes.rows[0] as object | undefined),
+              }),
+              f.kind,
+            ),
+            { ...old, ...f },
+            view(old).sources.find((s) => s.ref === old.source_ref)?.type,
           );
     const result = await db.batch([
       put(
@@ -1426,6 +1538,27 @@ export function store(d: SpiegelDeps) {
       const staleTargets = sql` AND NOT ${outdated(d, p, m.scope_key, replaced, "manage")}`;
       supersedeGuard = sql`${edgeDrift}${staleTargets}`;
     }
+    if (
+      status === "approved" &&
+      m.source_ref &&
+      v.sources.some((s) => s.type === "wiki" && s.ref === m.source_ref)
+    ) {
+      check(replaceIds.length <= 1, "CONFLICT");
+      // A page may only replace the page at its own path and in its own bank.
+      const prior = replaceIds.length
+        ? sql` AND EXISTS(SELECT 1 FROM sp_memories w WHERE w.id=${replaceIds[0]} AND w.source_ref=${m.source_ref} AND w.scope_key=${m.scope_key} AND ${sourceTypeOf("w")}='wiki' AND w.status='approved' AND w.authority='stated' AND w.lifecycle IN ('current','open_question'))`
+        : raw("");
+      supersedeGuard = sql`${supersedeGuard}${prior} AND NOT ${otherPage(m.scope_key, m.source_ref, time, [id, ...replaceIds])}`;
+    }
+    if (
+      status === "approved" &&
+      m.source_ref &&
+      m.lifecycle === "current" &&
+      !["digest", "dream", "ai"].includes(m.origin) &&
+      v.sources.some((s) => s.type === "hindsight" && s.ref === m.source_ref)
+    ) {
+      supersedeGuard = sql`${supersedeGuard} AND NOT ${otherBankDocument(d, m.scope_key, m.source_ref, time, [id, ...replaceIds])}`;
+    }
     // Something has replaced it since, so approving it now would only close what people read instead.
     check(status !== "approved" || !m.superseded_by, "CONFLICT");
     // Bringing back a write that was taken back must not hide a newer one of the same chain.
@@ -1499,6 +1632,28 @@ export function store(d: SpiegelDeps) {
     const limit = bounded(req.limit, 50, 200),
       mode = req.status === "proposed" ? "review" : listing(p);
     const clauses = [visible(d, p, "m", mode), scopeClause(req.scope)];
+    if (req.sourceType !== undefined) {
+      check(typeof req.sourceType === "string" && !!req.sourceType);
+      clauses.push(
+        sql`m.id IN (SELECT memory_id FROM sp_memory_sources s WHERE s.source_type=${req.sourceType} ${req.sourceRef ? sql`AND s.source_ref=${req.sourceRef}` : raw("")}) AND ${sourceTypeOf("m")}=${req.sourceType}`,
+      );
+    }
+    if (req.sourceRef !== undefined) {
+      check(typeof req.sourceRef === "string" && !!req.sourceRef);
+      clauses.push(sql`m.source_ref=${req.sourceRef}`);
+    }
+    if (req.currentOnly) {
+      const time = now(d);
+      clauses.push(
+        sql`m.lifecycle IN ('current','open_question') AND (m.valid_from IS NULL OR m.valid_from<=${time}) AND (m.valid_until IS NULL OR m.valid_until>${time})`,
+      );
+    }
+    if (req.contains !== undefined) {
+      check(typeof req.contains === "string" && req.contains.length <= 1024);
+      clauses.push(
+        sql`(instr(lower(m.title),lower(${req.contains})) OR instr(lower(m.body),lower(${req.contains})) ${req.sourceType === "hindsight" ? sql`OR instr(lower(m.source_ref),lower(${req.contains}))` : raw("")})`,
+      );
+    }
     if (req.kind) clauses.push(sql`m.kind=${req.kind}`);
     if (req.status) clauses.push(sql`m.status=${req.status}`);
     if (req.lifecycle) clauses.push(sql`m.lifecycle=${req.lifecycle}`);

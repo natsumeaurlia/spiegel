@@ -43,6 +43,11 @@ export interface Env {
     }>;
   };
   SETUP_TOKEN: string;
+  SPIEGEL_DEFAULT_BANK?: string;
+  /** Set to hindsight to serve bare /mcp as the multi-bank dialect. */
+  SPIEGEL_MCP_DIALECT?: string;
+  /** Local, quote-backed histories and timelines. No extra AI calls. */
+  SPIEGEL_CONTINUITY?: string;
   SPIEGEL_EMBEDDING_MODEL?: string;
   /** `logit` or `probability`: what the reranker returns. Unset leaves the calibrated gates off. */
   SPIEGEL_RERANK_SCALE?: string;
@@ -54,13 +59,17 @@ export interface Env {
   /** Optional external reranker endpoint (HTTPS, or HTTP for loopback). Unset uses Workers AI. */
   SPIEGEL_RERANK_URL?: string;
   SPIEGEL_RERANK_TOKEN?: string;
+  /** Total external request time, including the response body. Defaults to 800 ms. */
+  SPIEGEL_RERANK_TIMEOUT_MS?: string;
+  /** Set to "tei" to send a Text Embeddings Inference /rerank request. */
+  SPIEGEL_RERANK_FORMAT?: string;
   /** A Clef model that reads the leading candidates of a reranked recall last. Unset leaves the reranker's order. */
   SPIEGEL_JUDGE_MODEL?: string;
-  /** `free` fits the Workers Free plan: smaller cron batches, shared Vectorize namespaces and 256 dimensions. */
+  /** `free` selects smaller cron batches, shared namespaces and 256 dimensions for Gemma. */
   SPIEGEL_TIER?: "paid" | "free";
   /** `personal`: only the owner reads this store, so names, contacts and dates stay. Anything else removes them. */
   SPIEGEL_PRIVACY?: string;
-  /** 128, 256, 512 or 768: the leading dimensions an embedding keeps. Must match the Vectorize index. */
+  /** Match the Vectorize index. Gemma supports 128, 256, 512 or 768 dimensions. BGE-M3 requires 1024. */
   SPIEGEL_EMBEDDING_DIMS?: string;
   /** `true` or `1` defaults clean MCP and agent writes to auto-approval unless overridden in Settings. */
   SPIEGEL_AUTO_APPROVE_AGENT_WRITES?: string;
@@ -392,8 +401,14 @@ export function service(
   ctx?: { waitUntil(promise: Promise<unknown>): void },
 ) {
   const free = e.SPIEGEL_TIER === "free",
-    dims = Number(e.SPIEGEL_EMBEDDING_DIMS ?? (free ? 256 : 768));
-  check([128, 256, 512, 768].includes(dims), "SPIEGEL_EMBEDDING_DIMS");
+    emb = e.SPIEGEL_EMBEDDING_MODEL ?? "@cf/google/embeddinggemma-2",
+    m3 = emb === "@cf/baai/bge-m3",
+    dims = Number(e.SPIEGEL_EMBEDDING_DIMS ?? (m3 ? 1024 : free ? 256 : 768));
+  // BGE-M3 has no Matryoshka prefixes. Mixing it with a Gemma index also changes the vector space.
+  check(
+    m3 ? dims === 1024 : [128, 256, 512, 768].includes(dims),
+    "SPIEGEL_EMBEDDING_DIMS",
+  );
   // Unset means on. Only an explicit "false" or "0" makes every scope wait for a person.
   const waits = ["false", "0"].includes(
     e.SPIEGEL_AUTO_APPROVE_AGENT_WRITES ?? "",
@@ -404,10 +419,15 @@ export function service(
     "SPIEGEL_CELL_MODE",
   );
   const db = d1(e.DB),
-    baseConfig = withPreset(
-      e.SPIEGEL_TIER,
-      waits ? { autoApproveAgentWrites: false } : undefined,
-    ),
+    baseConfig = withPreset(e.SPIEGEL_TIER, {
+      ...(waits ? { autoApproveAgentWrites: false } : {}),
+      ...(e.SPIEGEL_CONTINUITY === "true"
+        ? {
+            values: { enabled: true, resolve: true, tokens: 400 },
+            topics: { enabled: true, tokens: 600 },
+          }
+        : {}),
+    }),
     config =
       cellMode !== "off"
         ? {
@@ -439,54 +459,84 @@ export function service(
     v = e.VECTORIZE,
     b = e.R2,
     a = e.AGENT_MEMORY;
-  const emb = e.SPIEGEL_EMBEDDING_MODEL ?? "@cf/google/embeddinggemma-2";
   const gen = e.SPIEGEL_GENERATION_MODEL ?? "@cf/google/gemma-4-26b-a4b-it";
   const dec = e.SPIEGEL_DECISION_MODEL ?? "@cf/google/gemma-4-26b-a4b-it";
   const vis = e.SPIEGEL_VISION_MODEL ?? "@cf/google/gemma-4-26b-a4b-it";
   if (ai) {
-    d.embedder = {
-      model: emb,
-      dims,
-      async embed(texts, role, opts) {
-        const input = texts.map((text, i) =>
-          role === "query"
-            ? "task: search result | query: " + text
-            : "title: " + (opts?.titles?.[i] || "none") + " | text: " + text,
-        );
-        return vectors(
-          await timed(ai.run(emb, { input }), 8000),
-          texts.length,
-          dims,
-        );
-      },
-      async embedMultimodal(items) {
-        const messages = items.map((it) => [
-          {
-            role: "user",
-            content: [
-              ...(it.text
-                ? [
-                    {
-                      type: "text",
-                      text:
-                        (it.title ? "title: " + it.title + " | text: " : "") +
-                        it.text,
-                    },
-                  ]
-                : []),
-              ...(it.imageDataUri
-                ? [{ type: "image_url", image_url: { url: it.imageDataUri } }]
-                : []),
-            ],
-          },
-        ]);
-        return vectors(
-          await timed(ai.run(emb, { messages }), 15000),
-          items.length,
-          dims,
-        );
-      },
-    };
+    if (m3) {
+      d.embedder = {
+        model: emb,
+        dims,
+        async embed(texts, role, opts) {
+          const text = texts.map((body, i) => {
+            const title = role === "document" && opts?.titles?.[i];
+            return title &&
+              body !== title &&
+              !body.startsWith(title + "\n") &&
+              !body.startsWith(title + " | ")
+              ? title + "\n\n" + body
+              : body;
+          });
+          // The text binding returns rows in request order, without OpenAI-style indices.
+          const result = (await timed(ai.run(emb, { text }), 8000)) as {
+            data?: unknown[];
+          } | null;
+          const data = result?.data;
+          check(Array.isArray(data) && data.length === texts.length);
+          return data.map((row) => {
+            check(
+              Array.isArray(row) &&
+                row.length === dims &&
+                row.every(Number.isFinite),
+            );
+            return mrlSlice(row, dims);
+          });
+        },
+      };
+    } else
+      d.embedder = {
+        model: emb,
+        dims,
+        async embed(texts, role, opts) {
+          const input = texts.map((text, i) =>
+            role === "query"
+              ? "task: search result | query: " + text
+              : "title: " + (opts?.titles?.[i] || "none") + " | text: " + text,
+          );
+          return vectors(
+            await timed(ai.run(emb, { input }), 8000),
+            texts.length,
+            dims,
+          );
+        },
+        async embedMultimodal(items) {
+          const messages = items.map((it) => [
+            {
+              role: "user",
+              content: [
+                ...(it.text
+                  ? [
+                      {
+                        type: "text",
+                        text:
+                          (it.title ? "title: " + it.title + " | text: " : "") +
+                          it.text,
+                      },
+                    ]
+                  : []),
+                ...(it.imageDataUri
+                  ? [{ type: "image_url", image_url: { url: it.imageDataUri } }]
+                  : []),
+              ],
+            },
+          ]);
+          return vectors(
+            await timed(ai.run(emb, { messages }), 15000),
+            items.length,
+            dims,
+          );
+        },
+      };
     d.generator = makeJsonGenerator(ai, gen, 25000);
     d.decider = makeJsonGenerator(ai, dec, 12000);
     d.vision = {
@@ -566,7 +616,14 @@ export function service(
           ? e.SPIEGEL_RERANK_MODEL
           : undefined;
       const extScale = explicitExtModel ? parsedScale : undefined;
+      const format = e.SPIEGEL_RERANK_FORMAT ?? "cohere";
+      check(format === "cohere" || format === "tei", "SPIEGEL_RERANK_FORMAT");
       const token = e.SPIEGEL_RERANK_TOKEN;
+      const timeout = Number(e.SPIEGEL_RERANK_TIMEOUT_MS ?? 800);
+      check(
+        Number.isInteger(timeout) && timeout >= 1 && timeout <= 30000,
+        "SPIEGEL_RERANK_TIMEOUT_MS",
+      );
       d.reranker = {
         model: explicitExtModel ?? "external",
         scale: extScale,
@@ -576,18 +633,28 @@ export function service(
               const res = await fetch(endpoint, {
                 method: "POST",
                 redirect: "manual",
-                signal: AbortSignal.timeout(800),
+                signal: AbortSignal.timeout(timeout),
                 headers: {
                   "Content-Type": "application/json",
                   ...(token ? { Authorization: "Bearer " + token } : {}),
                 },
-                body: JSON.stringify({
-                  ...(explicitExtModel ? { model: explicitExtModel } : {}),
-                  query,
-                  documents: texts,
-                  top_n: texts.length,
-                  return_documents: false,
-                }),
+                body: JSON.stringify(
+                  format === "tei"
+                    ? {
+                        query,
+                        texts,
+                        raw_scores: extScale === "logit",
+                      }
+                    : {
+                        ...(explicitExtModel
+                          ? { model: explicitExtModel }
+                          : {}),
+                        query,
+                        documents: texts,
+                        top_n: texts.length,
+                        return_documents: false,
+                      },
+                ),
               });
               check(res.ok);
               return parseRerankScores(
@@ -595,7 +662,7 @@ export function service(
                 texts.length,
               );
             })(),
-            800,
+            timeout,
           );
         },
       };

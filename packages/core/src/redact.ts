@@ -5,6 +5,7 @@
  * the rules cannot settle, or an error while checking, holds the text back until reviewed.
  */
 
+import { WIKI_LIMIT } from "./wiki";
 export type PrivacyState = "clean" | "redacted" | "held";
 
 export interface PrivacyTerms {
@@ -637,14 +638,16 @@ function asWritten(input: string, folded: string, out: string) {
     : out;
 }
 
-function apply(text: string, terms: PrivacyTerms | undefined): PrivacyResult {
+function apply(
+  text: string,
+  terms: PrivacyTerms | undefined,
+  limit = PRIVACY_MAX_INPUT,
+): PrivacyResult {
   const found: Record<string, number> = {};
   if (terms?.personal && text.length > PERSONAL_MAX_INPUT)
     throw Error("PRIVACY_HOLD");
   const input =
-    !terms?.personal && text.length > PRIVACY_MAX_INPUT
-      ? text.slice(0, PRIVACY_MAX_INPUT)
-      : text;
+    !terms?.personal && text.length > limit ? text.slice(0, limit) : text;
   const homes = new Set<string>();
   const folded = fold(input);
   if (terms?.personal) {
@@ -712,6 +715,19 @@ const failed = (err: unknown): PrivacyResult => ({
 export function redactText(text: string, terms?: PrivacyTerms): PrivacyResult {
   try {
     return apply(text, terms);
+  } catch (err) {
+    return failed(err);
+  }
+}
+
+/** Check the entire page in one pass. A credential can span two lines or an arbitrary split point. */
+export function redactMarkdown(
+  text: string,
+  terms?: PrivacyTerms,
+): PrivacyResult {
+  try {
+    if (text.length > WIKI_LIMIT) throw Error("TOO_LARGE");
+    return apply(text, terms, WIKI_LIMIT);
   } catch (err) {
     return failed(err);
   }

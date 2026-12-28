@@ -1,65 +1,9 @@
-import { Database } from "bun:sqlite";
-import { test, expect, mock } from "bun:test";
-import type { SqlValue } from "@natsumeaurlia/spiegel-core";
-import { sqlite } from "../../core/src/drivers/sqlite";
+import { test, expect } from "bun:test";
 import { createTasklogRemote } from "../../tasklog-plugin/src/index";
-import type { Env } from "../src/ports";
-
-mock.module("cloudflare:workers", () => ({ WorkerEntrypoint: class {} }));
-const { default: worker } = await import("../src/index");
-
-/** The plugin talks to a deployed Worker over HTTPS; here its fetch reaches the same app in process. */
+import { workerFixture } from "./fixture";
 async function setup() {
-  const raw = new Database(":memory:"),
-    db = sqlite(raw);
-  const meta = (changes = 0, last_row_id = 0) => ({ changes, last_row_id });
-  const prepare = (sql: string, binds: SqlValue[] = []) => ({
-    sql,
-    binds,
-    bind: (...v: SqlValue[]) => prepare(sql, v),
-    all: async () => ({ results: await db.all(sql, binds), meta: meta() }),
-    run: async () => {
-      const r = await db.run(sql, binds);
-      return { results: [], meta: meta(r.changes, r.lastRowId) };
-    },
-  });
-  const env = {
-    DB: {
-      prepare,
-      async batch(list: ReturnType<typeof prepare>[]) {
-        return (await db.batch(list.map((x) => ({ name: "", ...x })))).map(
-          (r) => ({ results: r.rows, meta: meta(r.changes, r.lastRowId) }),
-        );
-      },
-    } as unknown as Env["DB"],
-    ASSETS: { fetch: async () => new Response("asset") },
-    SETUP_TOKEN: "s".repeat(32),
-  } as Env;
-  const url = "https://spiegel.example.invalid";
-  const send = async (path: string, token = "", json?: unknown, method = "") =>
-    worker.fetch(
-      new Request(url + path, {
-        method: method || (json === undefined ? "GET" : "POST"),
-        headers: {
-          Authorization: "Bearer " + token,
-          ...(json === undefined ? {} : { "Content-Type": "application/json" }),
-        },
-        body: json === undefined ? undefined : JSON.stringify(json),
-      }),
-      env,
-    );
-  const body = async (r: Response) => (await r.json()) as any;
-  const owner = (
-    await body(await send("/api/setup", "", { setup_token: env.SETUP_TOKEN }))
-  ).token as string;
-  const agent = (
-    await body(
-      await send("/api/tokens", owner, {
-        grants: ["read", "write"],
-        scopeKeys: ["space"],
-      }),
-    )
-  ).token as string;
+  const { raw, owner, agent, env, worker, url, send, body } =
+    await workerFixture();
   const answers: string[] = [];
   const real = globalThis.fetch;
   globalThis.fetch = (async (input: any, init: any) => {
@@ -191,7 +135,14 @@ test("tool names and fields of /mcp stay as published", async () => {
       ]),
     );
     // Phase 0.5 adds undo and supersedes; Phase 3 adds observe. The rest stays as published.
-    const { undo, observe, ...rest } = fields as Record<string, string[]>;
+    const { undo, observe, list_pages, get_page, draft_page, ...rest } =
+      fields as Record<string, string[]>;
+    expect(list_pages).toEqual(["scope,cursor,query", "scope"]);
+    expect(get_page).toEqual(["scope,id", "scope,id"]);
+    expect(draft_page).toEqual([
+      "scope,path,markdown,id,version",
+      "scope,path,markdown",
+    ]);
     expect(undo).toEqual(["commit,memory,run", ""]);
     expect(observe[0]).toContain("undo");
     expect(observe[0]).toContain("externalTexts");

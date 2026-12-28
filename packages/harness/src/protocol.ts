@@ -161,6 +161,8 @@ export interface PendingWrite {
 
 export interface HarnessState {
   version: 1;
+  /** Separates cached text and delivery receipts when the connection or selected scope changes. */
+  partition?: string;
   deliveredRecallIds: string[];
   seenReadIdents: string[];
   externalTexts: string[];

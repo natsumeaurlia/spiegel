@@ -1,6 +1,7 @@
 import { render, type ComponentChildren, type FunctionComponent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { network } from "./network";
+import { Wiki, discard } from "./wiki";
 import type {
   GraphView,
   MemoryView,
@@ -24,7 +25,11 @@ import type {
 } from "@natsumeaurlia/spiegel-core";
 type Vertex = GraphView["nodes"][number];
 type Auth = { mode: "setup" | "login" | "recover"; token?: string };
-type Props = { scope: string; reload: () => void };
+type Props = {
+  scope: string;
+  reload: () => void;
+  markDirty?: (value: boolean) => void;
+};
 const logo = "/spiegel-mirror.svg";
 const fmt = (n?: number | null) =>
   n == null ? "Open" : new Date(n).toLocaleString();
@@ -313,6 +318,12 @@ function Login(
 }
 const pages: Record<string, [string, FunctionComponent<Props>]> = {
   Mirror: ["Knowledge network", Mirror],
+  Wiki: [
+    navigator.language.startsWith("ja") ? "ノートと出典" : "Notes & sources",
+    (props) => (
+      <Wiki scope={props.scope} markDirty={props.markDirty} api={api} />
+    ),
+  ],
   Recall: ["Live recall", Recall],
   Sessions: ["Agent sessions", Sessions],
   Learned: ["Learned automatically", Learned],
@@ -332,12 +343,21 @@ function Workspace(props: {
   // Every visit or change loads the page afresh, as a new component.
   const reload = () => setTicket((t) => t + 1);
   const [head, View] = pages[page];
+  const dirty = useRef(false);
+  const leave = () => !dirty.current || discard();
+  const active =
+    page === "Wiki" && !scope
+      ? (props.scopes.find((s) => s.key === "space")?.key ??
+        props.scopes[0]?.key ??
+        "space")
+      : scope;
   return (
     <Shell
       nav={Object.keys(pages).map((p) => (
         <button
           aria-current={p === page ? "page" : "false"}
           onClick={() => {
+            if (!leave()) return;
             setPage(p);
             reload();
           }}
@@ -350,6 +370,7 @@ function Workspace(props: {
           title="End this session"
           onClick={() =>
             run(async () => {
+              if (!leave()) return;
               await api("session", undefined, "DELETE");
               props.signOut();
             })
@@ -368,13 +389,17 @@ function Workspace(props: {
           <label class="scope">
             Scope{" "}
             <select
-              value={scope}
+              value={active}
               onChange={(e) => {
+                if (!leave()) {
+                  e.currentTarget.value = active;
+                  return;
+                }
                 setScope(e.currentTarget.value);
                 reload();
               }}
             >
-              <option value="">All scopes</option>
+              {page !== "Wiki" && <option value="">All scopes</option>}
               {props.scopes.map((s) => (
                 <option value={s.key}>{s.label}</option>
               ))}
@@ -383,7 +408,14 @@ function Workspace(props: {
         )}
       </div>
       <section id="content">
-        <View key={ticket} scope={scope} reload={reload} />
+        <View
+          key={ticket}
+          scope={active}
+          reload={reload}
+          markDirty={(value) => {
+            dirty.current = value;
+          }}
+        />
       </section>
     </Shell>
   );

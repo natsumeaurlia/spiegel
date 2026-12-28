@@ -10,6 +10,7 @@ export async function deploy(
   options: string[],
   dryRun: boolean,
   show: (v: unknown) => void,
+  embedding?: string,
 ) {
   // Only this command builds from a checkout with Bun; the others run on Node.
   if (typeof Bun === "undefined")
@@ -21,29 +22,42 @@ export async function deploy(
     )
   )
     throw Error("Invalid deployment name or binding");
-  // The Free plan gets a 256-dimension index of its own and the free preset; R2 only when asked for.
+  if (embedding !== undefined && embedding !== "bge-m3")
+    throw Error(
+      "Unknown embedding option. Use --embedding bge-m3 or omit it for the default.",
+    );
+  const root = resolve(import.meta.dir, "../../..");
+  const read = (file: string) =>
+    parseConfig(readFileSync(join(root, file), "utf8"));
+  const config = read("wrangler.jsonc");
   const free = options.includes("free"),
-    dims = free ? 256 : 768;
+    m3 =
+      embedding === "bge-m3" ||
+      config.vars?.SPIEGEL_EMBEDDING_MODEL === "@cf/baai/bge-m3",
+    dims = m3 ? 1024 : free ? 256 : 768,
+    index = name + (m3 ? "-memories-m3" : free ? "-memories-256" : "-memories");
   const features = [
     ...new Set([
       ...options.filter((x) => x !== "free"),
-      ...(free ? ["vectorize"] : []),
+      ...(free || m3 ? ["vectorize"] : []),
     ]),
   ];
   const plan = [
     "wrangler whoami",
     "d1 create or reuse " + name,
     ...features.map((k) => "provision " + k),
-    ...(free ? ["set SPIEGEL_TIER=free SPIEGEL_EMBEDDING_DIMS=256"] : []),
+    ...(free ? ["set SPIEGEL_TIER=free"] : []),
+    ...(m3
+      ? ["set SPIEGEL_EMBEDDING_MODEL=@cf/baai/bge-m3 (text only, no backfill)"]
+      : []),
+    ...(features.includes("vectorize")
+      ? ["use " + index + " with SPIEGEL_EMBEDDING_DIMS=" + dims]
+      : []),
     "d1 migrations apply DB --remote",
     "secret put SETUP_TOKEN",
     "deploy",
     "check /api/status",
   ];
-  const root = resolve(import.meta.dir, "../../..");
-  const read = (file: string) =>
-    parseConfig(readFileSync(join(root, file), "utf8"));
-  const config = read("wrangler.jsonc");
   const optionals = new Map(
     features.map((f) => [f, read("deploy/cloudflare/optional/" + f + ".json")]),
   );
@@ -61,6 +75,10 @@ export async function deploy(
   if (!process.stdin.isTTY)
     throw Error("Deployment requires an interactive terminal");
   console.log(identity);
+  if (m3)
+    console.log(
+      "BGE-M3 needs a separate text index. Existing memories and images will not be re-embedded.",
+    );
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const answer = await rl
     .question(
@@ -90,7 +108,6 @@ export async function deploy(
   for (const f of features) {
     const binding = optionals.get(f)!;
     if (f === "vectorize") {
-      const index = name + (free ? "-memories-256" : "-memories");
       binding.vectorize[0].index_name = index;
       if (
         !JSON.parse(wrangler(["vectorize", "list", "--json"])).some(
@@ -122,14 +139,14 @@ export async function deploy(
     }
     Object.assign(config, binding);
   }
-  if (free) {
-    config.triggers = { crons: ["*/5 * * * *"] };
+  if (free) config.triggers = { crons: ["*/5 * * * *"] };
+  if (m3 || free)
     config.vars = {
       ...config.vars,
-      SPIEGEL_TIER: "free",
+      ...(free ? { SPIEGEL_TIER: "free" } : {}),
+      ...(m3 ? { SPIEGEL_EMBEDDING_MODEL: "@cf/baai/bge-m3" } : {}),
       SPIEGEL_EMBEDDING_DIMS: String(dims),
     };
-  }
   const dir = mkdtempSync(join(root, ".wrangler-config-"));
   try {
     const file = join(dir, "wrangler.json");

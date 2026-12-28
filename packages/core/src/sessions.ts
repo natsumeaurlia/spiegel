@@ -10,6 +10,22 @@ export const weigh = (s: string) =>
 export const readerCost = (s: string) =>
   (s.length + ((weigh(s) - s.length) / 0.72) * 3) / 4;
 export const readerTokens = (s: string) => Math.ceil(readerCost(s));
+/**
+ * Preflight a JSON generation against its daily allowance. Count the exact
+ * prompt after escaping, the requested schema and a full reply. Reserve one
+ * token per dense character and one per three other UTF-16 units. Providers
+ * have different tokenizers and may add their own template or grammar.
+ */
+export function generationTokens(
+  system: string,
+  user: string,
+  schema: object,
+  maxTokens: number,
+) {
+  const text = [system, user, JSON.stringify(schema)].join("\n");
+  const dense = text.match(DENSE)?.length ?? 0;
+  return Math.ceil((text.length + 2 * dense) / 3) + maxTokens;
+}
 /** The longest prefix that weighs at most `max`, ending after a line or a sentence when one ends in its second half. */
 function prefix(s: string, max: number) {
   if (weigh(s) <= max) return s.length;
@@ -304,6 +320,38 @@ export function splitAsBefore(text: string, chars = 1200) {
   if (pending) parts.push(pending);
   return parts;
 }
+/** Prefer a section or paragraph, then a sentence or a word. Keep every
+ * character exactly once, including line endings and surrogate pairs. */
+export function splitSections(text: string) {
+  const chunks: string[] = [],
+    cap = 800;
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(text.length, start + cap);
+    if (end < text.length) {
+      const part = text.slice(start, end);
+      for (const boundary of [
+        /\r?\n(?=#{1,6}\s)|\r?\n\r?\n/g,
+        /[。！？]\s*|[.!?]\s+|\r?\n/g,
+        /\s/g,
+      ]) {
+        const last = [...part.matchAll(boundary)].at(-1);
+        if (last && last.index + last[0].length >= cap * 0.55) {
+          end = start + last.index + last[0].length;
+          break;
+        }
+      }
+      if (
+        /[\uD800-\uDBFF]/.test(text[end - 1]) ||
+        (text[end - 1] === "\r" && text[end] === "\n")
+      )
+        end--;
+    }
+    chunks.push(text.slice(start, end));
+    start = end;
+  }
+  return chunks;
+}
+
 export function balancedPool<T>(
   items: T[],
   kind: (value: T) => string,

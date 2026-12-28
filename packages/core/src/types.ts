@@ -124,6 +124,16 @@ export interface Spiegel {
     p: Principal,
     req: ListRequest,
   ): Promise<{ items: MemoryView[]; next_cursor: string | null }>;
+  /** Count visible, current memories and accepted links inside a single scope. */
+  inventory(
+    p: Principal,
+    scope: string,
+  ): Promise<{
+    kinds: { kind: MemoryKind; count: number }[];
+    relations: { relation: string; count: number }[];
+    documents: number;
+    lastWrite: number | null;
+  }>;
   revisions(p: Principal, id: number): Promise<RevisionView[]>;
   tags(
     p: Principal,
@@ -133,6 +143,8 @@ export interface Spiegel {
     p: Principal,
     input: { ids: number[]; event: "viewed" | "used" },
   ): Promise<void>;
+  /** Exact named facts projected from the same visible statements as recall. */
+  readFields(p: Principal, req: FieldRequest): Promise<FieldResult>;
   recall(p: Principal, req: RecallRequest): Promise<RecallResult>;
   reflect(p: Principal, req: ReflectRequest): Promise<ReflectResult>;
   brief(p: Principal, req: BriefRequest): Promise<BriefResult>;
@@ -203,7 +215,7 @@ export interface WriteDecision {
 export interface PrivacyPolicy {
   terms(): Promise<PrivacyTerms>;
 
-  redact(text: string, terms: PrivacyTerms): RedactResult;
+  redact(text: string, terms: PrivacyTerms, format?: "markdown"): RedactResult;
 
   outbound(
     memory: MemoryRow,
@@ -377,11 +389,58 @@ export interface RetainInput {
     version?: string;
     visibilityKey?: string | null;
   };
-  chunk?: "auto" | "none";
+  /** "paragraph" keeps headings and prose together in short, verbatim passages.
+   * Use the same mode when retaining the document again. */
+  chunk?: "auto" | "paragraph" | "none";
   labels?: ExtractionLabel[];
   status?: "proposed" | "approved";
   confirmPrivacy?: boolean;
   idempotencyKey?: string;
+}
+
+export interface FieldRequest {
+  /** One complete label per field, including the subject, in a single scope. */
+  scope: string;
+  fields: string[];
+  question?: string;
+  view?: "auto" | "current" | "history";
+  asOf?: TimeInput;
+  /** Estimated budget for returned evidence. */
+  maxTokens?: number;
+  filter?: Pick<TagFilter, "where" | "kinds">;
+}
+
+export interface FieldStatement {
+  id: number;
+  version: number;
+  text: string;
+  value: string;
+  said_at: number;
+  by?: string;
+  /** Observed statement interval, not necessarily when the event took effect. */
+  reported_from: number;
+  reported_until?: number;
+}
+
+export interface FieldReading {
+  field: string;
+  state: "current" | "changed" | "conflict" | "unknown" | "omitted";
+  /** Consecutive repetitions count as one version. */
+  versions: number;
+  statements: FieldStatement[];
+  current_id?: number;
+  direction?: "increased" | "decreased";
+  returned?: boolean;
+  truncated?: boolean;
+}
+
+export interface FieldResult {
+  scope: string;
+  as_of: number;
+  view: "current" | "history";
+  fields: FieldReading[];
+  evidence_tokens: number;
+  truncated: boolean;
 }
 
 export interface RecallRequest {
@@ -399,8 +458,18 @@ export interface RecallRequest {
   limit?: number;
   rerank?: "off" | "auto" | "on";
   abstain?: "calibrated" | "off";
+  /** Answering can keep individually refused passages as context. Search preserves broad recall. */
+  evidencePolicy?: "search" | "answer";
+  /** Inclusive soft time preference for the temporal arm. */
+  temporalWindow?: { start: TimeInput; end: TimeInput };
+  /** Search thresholds. Keyword is reciprocal rank within each visible lexical arm. */
+  minScores?: { keyword?: number; semantic?: number; reranker?: number };
   include?: { historical?: boolean; superseded?: boolean };
   asOf?: TimeInput;
+  /**
+   * `"source"` returns one memory for each document or conversation, `"none"` all that match. Unset returns one, and
+   * another only where the judge finds that it helps (`rerank.final.again`).
+   */
   dedupe?: "source" | "none";
   /** Include non-admitted candidates in a separate `context` tier (up to `limit` or this count). */
   fill?: boolean | number;
@@ -497,6 +566,8 @@ export interface SessionEvidence {
 }
 export interface ReflectRequest {
   query: string;
+  /** Use only the backing database. Live page reads can run without any model calls. */
+  localOnly?: boolean;
   scope?: string[];
   referenceTime?: TimeInput;
   timeZone?: string;
@@ -526,8 +597,12 @@ export interface ReflectResult {
   timeline_omitted?: number;
   context?: RecalledMemory[];
   subqueries: string[];
+  /** Exact, scoped evidence kept for each independent part of a multi-question request. */
+  parts?: { question: string; ids: number[] }[];
   missing_aspects: string[];
   synthesis?: string | null;
+  /** False when a premise check or the synthesizer explicitly found a gap. */
+  answerable?: boolean;
   grounded: boolean;
   abstained: RecallResult["abstained"];
   match_confidence: RecallResult["match_confidence"];
@@ -717,6 +792,8 @@ export interface StandingItem {
 /** What people said a value was, one after the other, or what somebody said they did and never did. */
 export interface HistoryItem {
   scope: string;
+  /** Only for an explicit, unambiguous correction. The record is a source, not a new instruction. */
+  current_id?: number;
   /**
    * `changed`: the later statements say that something changed, or something not done before was done later. `conflict`:
    * two statements do not fit together and none of them says that anything changed.
@@ -746,6 +823,8 @@ export interface TimelineItem {
   /** For a question about a whole: how the assistant's reply began, and the memory that holds it. */
   reply?: string;
   reply_id?: number;
+  /** Version of the quoted reply, rechecked when composing an answer. */
+  reply_version?: number;
 }
 
 /** One text to read. `passages` repeats what `memories` and `context` hold, so a model needs only one of them. */
@@ -783,6 +862,10 @@ export interface RecallResult {
   standing?: StandingItem[];
   /** How many more hold but did not fit the field's budget. */
   standing_omitted?: number;
+  /** The search excluded an obsolete value even if the history did not fit. */
+  current_value_filter?: boolean;
+  /** At least one unresolved change, even if the history did not fit. */
+  conflicting_values?: boolean;
   /** Values the question is about that were stated differently over time. Only while `values.enabled` is on. */
   history?: HistoryItem[];
   history_omitted?: number;
@@ -1012,6 +1095,13 @@ export interface TagView {
 }
 export interface ListRequest {
   scope?: string[];
+  /** Exact source constraints, applied before pagination. */
+  sourceType?: string;
+  sourceRef?: string;
+  /** Only live records and open questions, before applying the page cursor. */
+  currentOnly?: boolean;
+  /** Literal in title or body, also in the ID for named Hindsight documents. */
+  contains?: string;
   /** Same as `RecallRequest.audience`. */
   audience?: string[];
   status?: MemoryStatus;
@@ -1610,6 +1700,12 @@ export interface SpiegelConfig {
       extra: number;
       /** Count only passages towards `extra` that are not among the leading candidates already. */
       beside?: boolean;
+      /**
+       * The probability from which a passage is shown although its document or conversation has a place already. Above 1
+       * every one keeps to a single place. A memory shorter than 300 characters never gets one this way, because the
+       * judge reads it between its neighbours. A recall that asks for `dedupe` itself gets what it asks for.
+       */
+      again?: number;
       /** Share of the order taken from its probability; the rest is the score of the passage's document. */
       weight: number;
       /** Characters of the document's opening shown beside a passage. */
@@ -1633,6 +1729,8 @@ export interface SpiegelConfig {
   /** Old and new values of what a question is about, with contradictions marked. Off by default. */
   values?: {
     enabled?: boolean;
+    /** Exclude superseded single-claim records on present-day searches, preserving the original evidence. */
+    resolve?: boolean;
     /** Most tokens it may take of one recall, and never more than 10% of `maxTokens`. */
     tokens?: number;
   };
@@ -1708,6 +1806,19 @@ export interface LanguageConfig {
   dense?: number;
   /** `rerank.weight` by the last part of the reranker's name. */
   rerankWeight?: Record<string, number>;
+  /** An embedding and cross-encoder measured as a pair, without a final judge.
+   * Use null to keep the general search settings for that pair. */
+  passageRanker?: {
+    embedding: string;
+    model: string;
+    calibration: {
+      accept: number;
+      near: number;
+      floor: number;
+      shift: number;
+      temp: number;
+    };
+  } | null;
   /**
    * By the last part of the judge's name: a passage it gives at least `admit` joins the answer although the gate left it
    * out, and when it read all that may be the answer and gives every passage less than `refuse` there is none.
@@ -1859,7 +1970,19 @@ export interface TasklogRemote {
   forgetSource(sourceRef: string): Promise<{ removed: number }>;
 }
 
+/** Literal tags in a revision. A non-strict match also includes untagged records. */
+export type TagExpression =
+  | {
+      tags: string[];
+      match?: "any" | "all" | "any_strict" | "all_strict" | "exact";
+    }
+  | { and: TagExpression[] }
+  | { or: TagExpression[] }
+  | { not: TagExpression };
+
 export interface TagFilter {
+  where?: TagExpression;
+  kinds?: MemoryKind[];
   all?: string[];
   any?: string[][];
   none?: string[];

@@ -1,10 +1,12 @@
 # Spiegel for ChatGPT
 
+These instructions use the full Spiegel tools. See [shared memory](../docs/shared-memory.md) to use a Hindsight client or to hand off a recorded exchange between agents.
+
 Use these instructions with a ChatGPT workspace that can add a custom remote MCP connector.
 
 ## Connect
 
-Spiegel authenticates every MCP request with a bearer token and does not implement OAuth. A connector can reach it only if it can send an `Authorization: Bearer <token>` header to `https://YOUR-WORKER.example.workers.dev/mcp`. If your plan offers only OAuth or unauthenticated connectors, keep using the instructions below with another MCP client, or place an authenticating proxy that you operate in front of the Worker.
+Spiegel authenticates every MCP request with a bearer token and does not implement OAuth. A connector can reach it only if it can send an `Authorization: Bearer <token>` header to `https://YOUR-WORKER.example.workers.dev/mcp?tools=full`. If your plan offers only OAuth or unauthenticated connectors, keep using the instructions below with another MCP client, or place an authenticating proxy that you operate in front of the Worker.
 
 Issue a dedicated agent token for this connector as described in `docs/deployment.md` (Agent tokens), limit it to the scopes the assistant needs, and revoke it when you stop using the connector.
 

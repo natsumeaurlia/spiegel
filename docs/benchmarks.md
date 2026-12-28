@@ -47,6 +47,183 @@ benchmarks/amb/calibrate.py TAG
 
 It fits the reranker's probability scale (`shift`, `temp`), `accept` and `floor` on the memory benchmarks and writes `benchmarks/calibration/bge-reranker-base.json`, named by the calibration key (the model name after its last `/`). Copy the printed values into `defaults.calibration` in `packages/core/src/settings.ts`. `margin`, `band` and `near` are chosen on the development split, not fitted.
 
+## Shared memory audits
+
+The [shared-memory design](memory-design.md) calls for three checks. Can another agent use a correction on an ordinary task? Which supporting records does a search admit? How often does it return something when the bank has no answer? These checks do not grade an AI's final prose or measure a production deployment.
+
+### Local handoff and load
+
+```sh
+bun install --frozen-lockfile
+bun run build
+node benchmarks/continuity/handoff.mjs
+bun benchmarks/continuity/scale.ts 100000 30
+```
+
+The first check starts the built Worker on loopback with temporary local D1, strict privacy, separate credentials and no AI provider. It sends Claude Code and Codex hook events through the built Node executable. The user asks for a meeting invitation without mentioning memory. The next subject is a correction in Japanese. The script checks the current evidence, the older claim in history, bank isolation, a read-only consumer, a live page and a question whose second part is unanswered. These are simulated host events. There is no agent generating or judging an invitation. The same check runs the Node CLI on two linked Japanese Markdown files. It previews them offline, imports twice without duplicates, checks links and exports with a wiki-only key, compares the text and verifies refusal to overwrite an existing directory.
+
+To run the optional interoperability check, set the following environment variable to a Python interpreter with the [MCP SDK](https://github.com/modelcontextprotocol/python-sdk) installed. We tested `mcp==1.30.0`. The script launches that interpreter against the same disposable Worker and passes only locally generated test keys on standard input. It checks tool discovery on all three bank routes, storing and reading through different clients, a refreshed live page and a wiki-only key that may submit drafts.
+
+```sh
+SPIEGEL_TEST_MCP_PYTHON=/path/to/venv/bin/python node benchmarks/continuity/handoff.mjs
+```
+
+The client smoke test also used Codex CLI 0.179.0 and Claude Code 2.1.357 with isolated settings and two different test keys. Codex's app server discovered the tools, wrote a corrected date and recalled it. Claude Code read that date and called the knowledge bank with its own key. The Claude Messages endpoint was a local fixture that selected the calls. This checks MCP interoperability. It says nothing about a hosted model's choice of tool or a production installation.
+
+The second check inserts five ordinary memories through the API, then bulk loads 99,995 synthetic distractors. It asks the same four questions 30 times each after warm-up. All 120 reads returned the expected top record or abstention. None returned the forbidden example or the outdated meeting as current evidence. With concurrent offline jobs, local p95 was 368 ms for the changed meeting, 286 ms for the other note, 93 ms for an identifier and 93 ms for the unknown fee. This measures repeated SQLite reads on one machine. It gives no production latency or write-throughput guarantee.
+
+### Japanese conversations
+
+[LongMemEval-JA](https://huggingface.co/datasets/hisashi-ito/longmemeval-ja) adapts [LongMemEval](https://github.com/xiaowu0162/LongMemEval). These 500 questions share ancestry with earlier evaluations. They are regression checks. The old measurements at `31deea1` used a shared new index with the optional ledgers off for the control. The comparison below starts at `92b8f93` and builds each version's own index. The two runs share settings and have no model providers.
+
+| Exact leading prefix, 2,000 cl100k_base tokens               | 92b8f93 | Round 12 |
+| ------------------------------------------------------------ | ------: | -------: |
+| All sessions admitted on multi-session questions             | 106/300 |  140/300 |
+| Single session admitted                                      | 131/170 |  143/170 |
+| All required sessions admitted                               | 237/470 |  283/470 |
+| All complete labelled turns in evidence                      | 186/470 |  217/470 |
+| All required sessions and no unrelated hits in evidence      | 207/470 |  241/470 |
+| Relevant evidence hits / all evidence hits                   | 693/758 |  760/835 |
+| Total evidence tokens on answerable questions                | 451,828 |  495,774 |
+| All required sessions in the first eight, including context  | 304/470 |  343/470 |
+| All required sessions admitted under the answer policy       | 238/470 |  279/470 |
+| No evidence returned for absent questions, before truncation |   14/30 |    12/30 |
+
+The paired change for multi-session evidence is +11.33 percentage points (95% cluster bootstrap interval +7.69 to +15.23, 297 groups). The admission budget grew 9.7%. Give the control **all eight candidates**, cut at the new evidence spend for each question, and it recovers 112/300 versus 140/300 (+9.33 points, interval +6.02 to +12.96). Whole hits leave some budget unused. Hit precision fell from 91.42% to 91.02%. The broader candidate list also improves at 2,000 tokens, from 151 to 188 complete multi-session cases.
+
+With no token cap, complete session evidence went from 260 to 293 of 470 and all eight candidates from 397 to 407. A complete turn requires its full NFC-normalized text, ignoring whitespace, in the correct session's returned body or exchange. A source can be correct while a passage is wrong. All 30 absent questions have related source labels. A nonempty retrieval is not itself a false statement.
+
+Each question builds a new in-memory database using local ordinal IDs and Japan time, for a total of 23,867 sessions and 260,639 turns across questions. Both versions use the personal privacy mode on public fixtures, continuity on, exchange frames, an eight-hit limit and no AI. The comparison also checks for an A/A difference and for an old-reader difference when reading the new index. Both were zero across all 500 rows. Time measurements taken under different concurrent loads should not be used to compare latency.
+
+```sh
+work=$(mktemp -d)
+mkdir -p "$work/control/benchmarks/continuity" "$work/tokenizer"
+git archive 92b8f93 packages/core/src | tar -x -C "$work/control"
+cp benchmarks/continuity/japanese.ts "$work/control/benchmarks/continuity/"
+rev=7b659d3780ef04c3c9fbe1a1f6278a290bca8435
+curl --fail --location --output "$work/ja.json" \
+  "https://huggingface.co/datasets/hisashi-ito/longmemeval-ja/resolve/$rev/longmemeval_ja_s.json"
+echo "7d8343df37fa31a4e2bd409a02ee04d043bb025ad42fdbfc27d4da1968f3d6e5  $work/ja.json" | shasum -a 256 -c -
+(cd "$work/tokenizer" && printf '{}\n' > package.json && bun add --ignore-scripts js-tiktoken@1.0.21)
+export CL100K_MODULE="$work/tokenizer/node_modules/js-tiktoken/dist/index.js"
+bun "$work/control/benchmarks/continuity/japanese.ts" "$work/ja.json" "$work/control" > "$work/aa.jsonl"
+bun benchmarks/continuity/japanese.ts "$work/ja.json" "$work/control" > "$work/rows.jsonl"
+bun benchmarks/continuity/paired.ts "$work/aa.jsonl" "$work/rows.jsonl"
+```
+
+Use `SHARD=0/4` through `SHARD=3/4` for disjoint jobs, concatenate the outputs for each version, then run `paired.ts`. The scorer rejects missing, duplicate or mismatched rows. `LEGACY_CONTROL=1` reproduces the old no-ledger control setup for historical diagnostics only.
+
+### Matched model development checks
+
+A local BGE-M3 and bge-reranker-v2-m3 pair is now supported for text deployments. Keep [deployment settings](deployment.md#optional-multilingual-text-retrieval) separate from the Worker defaults. The embeddings were exact local cosine vectors. The reranker used its own name and raw logits on both Spiegel versions. The earlier proxy that remapped scores onto bge-reranker-base is excluded. A logistic fit on 15,815 scored development passages, 357 labelled positive, yielded a shift of 3.90 and temperature of 1.61. Gate thresholds are development choices. This is a retrieval calibration, not a probability of a correct answer.
+
+| Known development queries, first eight hits | 92b8f93 | Round 12 experiment | Hindsight 1.4.1 |
+| ------------------------------------------- | ------: | ------------------: | --------------: |
+| Translated conversations, 2,000 tokens      | 183/232 |             196/232 |         195/232 |
+| Translated conversations, 5,300 tokens      | 218/232 |             226/232 |         226/232 |
+| Technical documents, 2,000 tokens           |   32/55 |               44/55 |           47/55 |
+| Technical documents, 5,300 tokens           |   39/55 |               47/55 |           48/55 |
+
+The conversation experiment tested the candidate ranking settings on the same stored texts. Technical documents used separate indexes with the new optional paragraph mode. The Hindsight column reuses earlier local 800-character chunk runs. These sets informed configuration and are unsuitable as independent evidence. The new Japanese trial below uses fresh, per-system ingestion.
+
+### Japanese dialogue goals
+
+See the [fixed comparison protocol](../benchmarks/continuity/PROTOCOL.md) and the [original JMultiWOZ study](https://arxiv.org/abs/2403.17319). Download the linked archive to a local scratch directory. Returned excerpts are part of the corpus and should not be checked into this repository.
+
+We fixed the retrieval code, protocol and scoring before opening the test questions. The retrieval snapshot is preserved at `f172ad4`. The archive has 300 test dialogues. Each of six independent banks holds 50. A participant's task description is the query and the conversation is the source. The second task joins two descriptions from the same bank. These are not follow-up questions from the participants. In every column we stop at the first complete hit that would put the prefix over budget.
+
+| Offline, no models, 2,000 tokens                         | 92b8f93 | f172ad4 |
+| -------------------------------------------------------- | ------: | ------: |
+| Both requested sources in first eight, including context |  87/150 | 115/150 |
+| Both admitted as evidence                                |  35/150 |  77/150 |
+| Both admitted and no unrelated evidence                  |  17/150 |  65/150 |
+| Mean candidate tokens per pair                           |   1,766 |   1,766 |
+| Mean evidence tokens per pair                            |     670 |     761 |
+| Precision of evidence hits on pairs                      |   70.9% |   89.2% |
+| Single source in first eight, including context          | 297/300 | 298/300 |
+| Single source admitted as evidence                       | 277/300 | 279/300 |
+| Single source admitted and no unrelated evidence         | 174/300 | 221/300 |
+
+On pairs the difference in candidate coverage was +18.67 percentage points (95% paired bank bootstrap interval +12.00 to +26.67). With 5,300 tokens, paired coverage rose from 108 to 127 of 150 and both systems found all 300 single sources. Six banks limit the precision of these intervals. The dialogue goals test source retrieval, not answer correctness or a general ranking of memory systems.
+
+```sh
+python3 benchmarks/continuity/dialogues.py "$work/JMultiWOZ_1.0.zip" test "$work"
+prefix="$work/dialogue_test"
+cp benchmarks/continuity/dialogues.ts "$work/control/benchmarks/continuity/"
+bun "$work/control/benchmarks/continuity/dialogues.ts" "$prefix" > "$work/previous.jsonl"
+bun benchmarks/continuity/dialogues.ts "$prefix" > "$work/current.jsonl"
+python3 benchmarks/continuity/score_dialogues.py "$prefix.corpus.jsonl" "$prefix.questions.jsonl" "$work/previous.jsonl" "$work/current.jsonl"
+```
+
+The scorer requires `tiktoken` (measured with 0.12.0). For a model run, set `EMBED_PORT` and `RANK_PORT` to the loopback TEI ports, use separate output paths, and pass a block name after the prefix. Score `balanced` against `$prefix.balanced.jsonl`. To evaluate the entire split, append `remaining_pairs` and `remaining_singles` to each result file and use `$prefix.questions.jsonl`. Each bank is independent. No online fallback is enabled.
+
+To collect the Hindsight column, use `python3 benchmarks/continuity/run_hindsight.py "$prefix" "$port" balanced > "$work/reference.jsonl"` with a fresh **disposable localhost** instance configured as in the [protocol](../benchmarks/continuity/PROTOCOL.md). Start a new instance for each block. Pass the reference file first to `score_dialogues.py` for paired comparisons with Hindsight, or the previous Spiegel file first for a comparison across versions. Check the provider logs and database counts as well as the client results.
+
+#### Matched local models
+
+All three blocks completed for both Spiegel snapshots and both Hindsight settings. Each run used its own ingestion of 300 Japanese dialogues. Hindsight stored 367 chunks, all with 1,024-dimensional embeddings. Ingestion was synchronous. There were no unfinished ingestion operations or generation calls. One background poll timed out around a host suspension. An isolated replay of the affected search reproduced its full hit list. Latencies from these concurrent jobs are unsuitable for a speed comparison.
+
+The same BGE-M3 encoder and cross-encoder weights were used throughout. The old Spiegel release could use this cross-encoder for ordering but had no score calibration for it. Hindsight used PGroonga, pgvector and 800-character chunks without observation generation. Spiegel used SQLite, exact local cosine and exchange framing. The reader got at most eight complete hits, including context.
+
+| All requested sources present                | `92b8f93` | `f172ad4` | Hindsight 1.4.1 | Hindsight with longer input |
+| -------------------------------------------- | --------: | --------: | --------------: | --------------------------: |
+| Two goals, one search, 2,000 tokens          |    64/150 |   125/150 |          15/150 |                      12/150 |
+| Single goal, 2,000 tokens                    |   300/300 |   291/300 |         273/300 |                     273/300 |
+| Two goals, one search, 5,300 tokens          |    80/150 |   135/150 |          38/150 |                      36/150 |
+| Single goal, 5,300 tokens                    |   300/300 |   294/300 |         296/300 |                     296/300 |
+| Two separate searches, 2,000 tokens combined |   145/150 |   140/150 |         111/150 |                     111/150 |
+| Two separate searches, 5,300 tokens combined |   150/150 |   141/150 |         133/150 |                     133/150 |
+
+- **Primary comparison**. At 2,000 tokens for a pair, `f172ad4` gained 40.7 percentage points over the previous version (95% bank bootstrap interval +36.7 to +44.7) and 73.3 over the default reference (+64.0 to +80.0). Mean candidate text cost was 1,767 tokens for each Spiegel version and 1,742 for the default reference. Admitted evidence alone rose from 35 to 83 pairs and from 17 to 70 without an unrelated hit. Mean admitted tokens rose from 670 to 804.
+- **Regression**. The frozen version lost 9 of 300 single goals at 2,000 tokens compared with the old version (−3.0 points, interval −4.7 to −1.3). It led the reference by 6.0 points (+4.0 to +7.7). At 5,300 tokens the single-goal difference from the reference was −0.7 points (−2.3 to +1.0). Some source IDs are right even when a specific answer is absent from the passage.
+- **Sensitivity to the caller**. Hindsight's default 500-token query limit caused 82 truncation warnings. Raising it to 4,096 eliminated the warnings. The two-call diagnostic uses the two original, uncut goals separately and interleaves the result lists in rank order. This substantially narrows the difference between systems. At 2,000 combined tokens the candidate gained 19.3 points over Hindsight (+12.7 to +23.3) and lost 3.3 to the old Spiegel (−6.7 to 0). These are extra measurements for a caller that already knows how to separate the requests.
+- **After the freeze**. A review of independent development dialogues found that weak additional reranker hits could occupy most of the reader's allowance. Demoting those hits to context, while protecting distinctive passages when the leader itself is uncertain, gave 295/300 singles and 125/150 pairs in a replay of the opened test set. Admitted single-goal evidence stayed at 291/300. Cases with no unrelated evidence rose from 16 to 153, hit precision from 32.3% to 59.3%, and mean evidence tokens fell from 1,537 to 790. The equivalent two-call coverage was 142/150. Treat these as diagnostics separate from the frozen comparison.
+
+Run `python3 benchmarks/continuity/separate_goals.py "$prefix.questions.jsonl" "$result"` on each complete single-and-pair file. Save each output separately and score it with the same corpus and questions. The interleaving code has no access to the source labels during selection.
+
+### Development replay
+
+See [Round 11](../benchmarks/TUNING.md#round-11) for the separate replay of five development indexes. Reproduction requires local copies of the development corpus, indexes and the exact optional model caches. Given `DEV_ROOT/dev/*_dev.{questions,corpus}.jsonl`, matching `DEV_ROOT/db/*_dev.sqlite` for local retrieval or `DEV_ROOT/dbp/*_dev.sqlite` for cached retrieval, run the following with the control checkout above.
+
+```sh
+bun benchmarks/continuity/dev.ts "$DEV_ROOT" "$work/control"
+bun benchmarks/continuity/dev.ts "$DEV_ROOT" "$work/control" "$CACHE_A" "$CACHE_B"
+ANSWER_POLICY=1 bun benchmarks/continuity/dev.ts "$DEV_ROOT" "$work/control" "$CACHE_A" "$CACHE_B"
+```
+
+The driver rejects questions outside the development split. It rebuilds the optional ledgers on temporary copies. Model replay reads previously saved provider results without an online fallback. Check the per-model miss counters and the set names before comparing runs.
+
+## Round 10 held-out results: questions in Japanese
+
+Freeze in `benchmarks/FREEZE.md` (core SHA-256 `0c2a71fea5bc`), `@cf/google/embeddinggemma-2` and `@cf/cloudflare/clef-flash` on Workers AI, a local copy of `bge-reranker-base` (`scale: "logit"`), no model call when storing, unlimited search budget, `limit: 8, fill: 8`, the reply cut at 5,300 tokens. The baseline is the engine of round 9 (`3253e2b`). Each system ran once. The questions of `jqara`, `xor` and `k8s` had never been opened. `locomo_ja` is a new translation of eight LoCoMo conversations: the English originals of three of them belong to the development split of rounds 1 to 5 and those of the other five ran as held-out questions of v2. Brackets hold 95% bootstrap intervals of the paired difference; the mean gives every set the same weight.
+
+| found@8                                |   n | Round 9 |  Round 10 | Difference              | Up / down | Round 10 with the English wording |
+| -------------------------------------- | --: | ------: | --------: | ----------------------- | --------- | --------------------------------: |
+| `jqara`, Japanese passages             | 200 |   0.890 |     0.935 | +0.045 [+0.015, +0.080] | 10 / 1    |                             0.930 |
+| `xor`, English paragraphs              | 200 |   0.975 |     0.975 | 0.000                   | 0 / 0     |                             0.975 |
+| `k8s`, documentation in both languages |  57 |   0.737 |     0.807 | +0.070 [+0.000, +0.158] | 5 / 1     |                             0.895 |
+| `locomo_ja`, conversations in Japanese | 400 |   0.895 |     0.938 | +0.043 [+0.018, +0.068] | 22 / 5    |                             0.935 |
+| **Mean**                               |     |   0.874 | **0.914** | +0.039 [+0.018, +0.064] |           |                             0.934 |
+
+- By the rule set before the run round 10 is better than round 9. The gain on the development questions was +0.044. Without `locomo_ja` the mean goes from 0.867 to 0.906 (+0.038 [+0.011, +0.070]). On `locomo_ja` the conversations of the English development split gain as much (0.907 to 0.947, 150 questions) as the others (0.888 to 0.932, 250 questions).
+- The numbers belong to commit `3dfc11f`. A later fix, which keeps a document that mentions a deprecation findable, was measured on development questions only.
+- The answer is among `memories`, without `context`, in 0.720 instead of 0.673 of the questions (+0.047 [+0.018, +0.079]). MRR: 0.765 to 0.795 (+0.030 [+0.009, +0.054]). On `xor` it falls by 0.010 [-0.020, -0.003].
+- Of the 113 questions without an answer 53 stay silent, as many as before. Of the 857 with an answer 151 stay silent instead of 167.
+- **English wording in `also`.** The answer is among `memories` in 0.786 instead of 0.720 (+0.066 [+0.033, +0.101]): on `xor` 0.830 instead of 0.660, on `k8s` 0.754 instead of 0.667, on the Japanese sets level. found@8 of the mean: +0.020 [-0.003, +0.044]. By the rule set before the run the description of the MCP tool keeps asking for it. A small model wrote the wordings here; the model that calls the tool was not measured.
+- No set holds memories stored as sessions.
+
+Hindsight 1.4.1 in its strongest setup of the development runs (`bge-m3`, `bge-reranker-v2-m3`, chunks of 800 characters, all local) on the same questions:
+
+|                                     |   n | Hindsight | Round 10 | Hindsight against round 10 |
+| ----------------------------------- | --: | --------: | -------: | -------------------------- |
+| `k8s`, found@8                      |  57 | **0.965** |    0.807 | +0.158 [+0.070, +0.263]    |
+| `locomo_ja`, found@8                | 400 |     0.955 |    0.938 | +0.018 [-0.010, +0.045]    |
+| `locomo_ja`, the answer comes first | 400 |     0.723 |    0.770 | -0.048 [-0.092, -0.003]    |
+| `locomo_ja`, right answers          | 400 |     0.725 |    0.718 | -                          |
+
+- On long technical documentation Hindsight is ahead. Against the arm with the English wording (0.895) its lead is +0.070 [-0.018, +0.175] and not established. On conversations the two are level. Its reranker is not in the catalogue of Workers AI.
+- Right answers: `gpt-oss-120b` answered from the results of each system and `deepseek-v4.1-flash` compared the answer with the reference. Round 9 has 0.695; round 10 is ahead of it by +0.022 [-0.010, +0.052] and behind Hindsight by 0.007 [-0.030, +0.048], so neither difference is established. The results of Hindsight held 5,182 tokens a question, those of round 10 4,627.
+
 ## Round 6 held-out results: the judge on documents
 
 Freeze in `benchmarks/FREEZE.md` (core SHA-256 `ab60fb89aacd` at the run), `@cf/google/embeddinggemma-2` and `@cf/cloudflare/clef-flash` on Workers AI, a local copy of `bge-reranker-base` (`scale: "logit"`), no model call when storing, unlimited search budget. The questions are 300 of LegalBench-RAG about contracts that neither LegalBench-RAG mini nor any development question uses, over the full bank of 714 documents. They ran once with the judge (`docs/architecture.md`) and once without it, scored by the scorer of the benchmark with the reply cut at 4,096 tokens.

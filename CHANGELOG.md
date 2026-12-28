@@ -4,6 +4,33 @@ All notable changes are recorded here. The format follows Keep a Changelog and t
 
 ## [Unreleased]
 
+### Japanese retrieval
+
+- Verify a generated answer's sources using short quotations from the visible excerpts. Allow a reader to decline related records that do not answer the question. Supply the statement date, relative calendar dates and a separate question date.
+- Estimate the daily allowance for planning, synthesis and decisions using the escaped prompt, schema, Japanese character count and reply limit.
+- Correct the caller's own unconfirmed facts and document tags through versioned Hindsight MCP updates. Keep reviewed memories protected.
+- Keep the speaker and source in view when ranking Japanese session quotes. Long multiline requests can search for later topics and give priority to conversations that add distinct information.
+- Add optional paragraph-aware retention (`--paragraphs`) and a separate text-only BGE-M3 deployment option. Support the TEI rerank format and an adjustable request timeout. See [deployment](docs/deployment.md#optional-multilingual-text-retrieval) for index and data-sharing requirements.
+- Compare independent indexes under the same token limits, report irrelevant evidence and check retrieval against original Japanese dialogue goals. See the [protocol](benchmarks/continuity/PROTOCOL.md).
+
+### Shared memory and Markdown wiki
+
+- Connect clients using the [Hindsight MCP tool names](docs/shared-memory.md#compatibility) on `/mcp/{bank_id}/` or `/mcp/`. Keep native tools on `/mcp` and `/mcp?tools=full`. The client templates now request the full native set explicitly.
+- Connect a client to approved pages on `/mcp/kb/{bank_id}/`. The dashboard generates Codex and Claude Code settings, issues scoped keys and revokes recent keys. A `wiki:read` key can optionally submit drafts with `wiki:draft`.
+- Track supported Japanese and English corrections across agents, keep history and conflicts, and recheck evidence versions before returning a reflection. Multi-part questions expose the source IDs for each part and any unanswered parts.
+- Bind harness reads to a scope, look up named subjects of short work requests and opt into immediate handoff on a completed, recorded exchange. The Worker templates enable the value and topic indexes. Existing installations can opt in with `SPIEGEL_CONTINUITY=true`.
+- Review Markdown pages, links, revisions and agent drafts in the wiki. Keep questions as live pages refreshed from visible sources. Inspect an existing vault locally, select specific pages in the browser and export Markdown with the CLI. [English guide](docs/shared-memory.md) · [日本語](docs/shared-memory.ja.md)
+
+### The judge reads more and says more
+
+- The judge reads the 24 best candidates instead of 8 (`rerank.final.top`). On five Japanese development sets the answer is among the first eight results in 0.903 instead of 0.873 of the questions. A judged recall takes 1.9 to 2.6 times as much of the daily search budget, so a day holds about half as many of them; `docs/deployment.md` has the numbers. `rerank.final.top: 8` goes back. An installation that still has `search_daily_tokens` 500,000 should raise it, because half of that no longer holds one reading of a long document.
+- A recall that does not set `dedupe` used to return one memory for each document or conversation, so a second passage was lost even when the judge liked it. It now returns one that the judge gives at least 0.3 (`rerank.final.again`; 0.903 to 0.917), unless it is shorter than 300 characters. `dedupe: "source"` still returns one for each.
+- The description of the MCP tool `recall` now asks for the English wording of a question in `also` unless the records are known to be in its language. Over English records the right memory was among those returned for 0.79 to 0.85 instead of 0.64 to 0.73 of the Japanese questions.
+
+### A document that mentions a deprecation is found again
+
+- An imported text of less than 800 characters that contained "deprecated", "replaced by" or 「廃止した」 anywhere was stored as a historical record, and recall left it out unless asked for history. Now only a text that says this of itself is one, for example "Status: superseded" or 「この決定は廃止された」. Memories stored before keep their mark; revise those that are wrong with `lifecycle: "current"`.
+
 ### A personal memory keeps what it is told
 
 - `SPIEGEL_PRIVACY=personal`, now set in `wrangler.jsonc`, keeps names, contacts, addresses, dates and numbers. 「田中さん」 used to be stored as 「[人名]さん」, and a note on health or income was held and never found. Credentials and payment card numbers are still removed; paths, pod names, session IDs, image digests and `Token: false` are no longer taken for one. `spiegel index-git` and the CLI follow the same rules. A deployment that others read should delete the variable.

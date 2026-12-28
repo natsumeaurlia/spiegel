@@ -1,9 +1,11 @@
+import { readFields } from "./recall/fields";
 import type {
   RecalledMemory,
   SpiegelDeps,
   Principal,
   Authority,
   MemoryExchange,
+  MemoryKind,
   CellMode,
   RetainInput,
   RetainResult,
@@ -1576,7 +1578,58 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
       return res;
     },
     get: s.get,
+    readFields: (p, req) => readFields(d, p, req),
     list: (p, r) => s.list(narrowed(p, r?.audience), r),
+    async inventory(p, scope) {
+      check(can(p, "read") && keys(p).includes(scope), "FORBIDDEN");
+      const time = now(d);
+      // One read snapshot. Both ends of every counted edge must be visible
+      // in this scope and still match the versions the edge was based on.
+      // Inline the same predicate in all arms. A materialized self-join
+      // can scan every edge and exceeds the nesting limit on some SQLite builds.
+      const included = (alias: "m" | "n") => {
+        const m = raw(alias);
+        return sql`${m}.scope_key=${scope} AND ${m}.lifecycle='current'
+          AND (${m}.valid_from IS NULL OR ${m}.valid_from<=${time})
+          AND (${m}.valid_until IS NULL OR ${m}.valid_until>${time})
+          AND ${visible(d, p, alias, "visible", time)}`;
+      };
+      const rows = await read<{
+        part: "summary" | "kind" | "relation";
+        name: string;
+        n: number;
+        last: number | null;
+      }>(
+        d.db,
+        stmt(
+          "scope.inventory",
+          sql`SELECT 'summary' part,'' name,count(DISTINCT source_ref) n,max(updated_at) last FROM sp_memories m WHERE ${included("m")}
+          UNION ALL SELECT 'kind',kind,count(*),NULL FROM sp_memories m WHERE ${included("m")} GROUP BY kind
+          UNION ALL SELECT 'relation',e.relation,count(*),NULL FROM sp_memories m
+          CROSS JOIN sp_edges e ON e.src_id=m.id AND (e.src_version IS NULL OR m.version=e.src_version)
+          CROSS JOIN sp_memories n ON n.id=e.dst_id AND (e.dst_version IS NULL OR n.version=e.dst_version)
+          WHERE e.state='accepted' AND ${included("m")} AND ${included("n")} GROUP BY e.relation`,
+          "visible",
+        ),
+      );
+      const summary = rows.find((r) => r.part === "summary")!;
+      return {
+        kinds: rows
+          .filter((r) => r.part === "kind")
+          .map((r) => ({
+            kind: r.name as MemoryKind,
+            count: r.n,
+          })),
+        relations: rows
+          .filter((r) => r.part === "relation")
+          .map((r) => ({
+            relation: r.name,
+            count: r.n,
+          })),
+        documents: summary.n,
+        lastWrite: summary.last,
+      };
+    },
     async forget(p, target) {
       only(target, "id sourceRef");
       const res = await s.forget(p, target);
@@ -1679,8 +1732,10 @@ export function createSpiegel(d: SpiegelDeps): Spiegel {
             if (res.timeline)
               res.timeline = res.timeline
                 .filter((x) => keep(x.id))
-                .map(({ reply, reply_id, ...x }) =>
-                  reply_id && keep(reply_id) ? { ...x, reply, reply_id } : x,
+                .map(({ reply, reply_id, reply_version, ...x }) =>
+                  reply_id && keep(reply_id)
+                    ? { ...x, reply, reply_id, reply_version }
+                    : x,
                 );
             // A history with a statement missing would say something else.
             if (res.history)

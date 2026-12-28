@@ -1,3 +1,13 @@
+import {
+  answerSchema,
+  answerPrompt,
+  calendarHints,
+  citedAnswer,
+  recordExcerpt,
+} from "./synthesis";
+import { dayIn } from "../dating";
+import { questions, evidenceFor } from "./support";
+import { missingPremises } from "./premises";
 import type {
   SpiegelDeps,
   Principal,
@@ -7,13 +17,13 @@ import type {
   RecallResult,
   RecalledMemory,
 } from "../types";
-import { and, bounded, check, read, sql, stmt } from "../driver";
+import { and, bounded, check, ms, read, sql, stmt } from "../driver";
 import { boundary, keys, quote, safeTerms, scrub, visible } from "../policy";
 import { clean, now, scopeClause } from "../store";
 import { detectInstructionInjection } from "../poisoning";
 import { languageTokens, reserveStatements, settings } from "../settings";
-import { readerTokens } from "../sessions";
-import { queryTerms } from "../text";
+import { generationTokens, readerTokens } from "../sessions";
+import { isJapanese, queryTerms } from "../text";
 import { isProfileOrTimeline, recall } from "./pipeline";
 import { historyCost } from "./history";
 import { standingCost } from "./standing";
@@ -140,8 +150,6 @@ export function selectBridgeTerm(
   return null;
 }
 
-const clip = (s: string, n: number) =>
-  s.length <= n ? s : s.slice(0, /[\uD800-\uDBFF]/.test(s[n - 1]) ? n - 1 : n);
 const isProfileCard = (m: RecalledMemory) =>
   isProfileOrTimeline(m) || m.match_legs.includes("profile");
 
@@ -154,12 +162,6 @@ const PLAN = {
     follow_up_queries: strings,
   },
   required: ["sufficient", "missing_aspects", "follow_up_queries"],
-  additionalProperties: false,
-};
-const ANSWER = {
-  type: "object",
-  properties: { answer: { type: "string" } },
-  required: ["answer"],
   additionalProperties: false,
 };
 const texts = (x: unknown) =>
@@ -178,20 +180,34 @@ export async function reflect(
       (req.maxTokens === undefined || req.maxTokens >= 500) &&
       (req.synthesize === undefined || typeof req.synthesize === "boolean"),
   );
+  if (req.localOnly)
+    d = {
+      ...d,
+      embedder: undefined,
+      vectors: undefined,
+      reranker: undefined,
+      judge: undefined,
+      decider: undefined,
+      generator: undefined,
+      agentMemory: undefined,
+    };
   const maxSubqueries = bounded(req.maxSubqueries, 2, 3),
     maxTokens = bounded(req.maxTokens, 8000, 32000),
     limit = bounded(req.limit, 20, 50);
   // Every pass reuses these options with only the query swapped, so a follow-up can never widen access.
+  const reference = ms(req.referenceTime) ?? now(d);
+  const zone = req.timeZone ?? d.config?.time?.timeZone ?? "UTC";
   const base: RecallRequest = {
     query: req.query,
     scope: req.scope,
-    referenceTime: req.referenceTime,
+    referenceTime: reference,
     timeZone: req.timeZone,
     filter: req.filter,
     limit,
     maxTokens,
     includeProfile: req.includeProfile ?? true,
     drilldown: true,
+    evidencePolicy: "answer",
     fill: true,
     dedupe: "none",
     explain: req.explain,
@@ -256,18 +272,46 @@ export async function reflect(
     !!question.text.trim() &&
     !injected &&
     keys(p).some((k) => !req.scope || req.scope.includes(k));
+  // Use the conversation date even on an import made years later.
+  function day(at: number | null) {
+    return d.config?.time?.notes !== false &&
+      at != null &&
+      Math.abs(at) <= 8.64e15
+      ? dayIn(at, zone)
+      : undefined;
+  }
   function records(list: RecalledMemory[], chars: number) {
+    const asOf = day(reference);
     const sent = new Set<number>(),
-      lines: string[] = [];
+      lines: string[] = [],
+      excerpts = new Map<number, string>();
     for (const m of list) {
       const r = scrub(d.privacy, t, m.title + "\n" + m.body);
       if (r.state === "held" || m.injection_warning) continue;
       sent.add(m.id);
-      lines.push(`- [m${m.id}] ${quote(r.text.slice(0, chars))}`);
+      const excerpt = recordExcerpt(
+        r.text,
+        question.text,
+        chars,
+        !!m.source_ref?.startsWith("session:"),
+      );
+      excerpts.set(m.id, excerpt);
+      const date = day(m.mentioned_at) ?? day(m.occurred_start);
+      const timing = date
+        ? `(${m.mentioned_at == null ? "event" : "said"} ${date}) `
+        : "";
+      const hints =
+        asOf && date && m.mentioned_at != null
+          ? calendarHints(excerpt, date, asOf, d.config?.time?.weekStart)
+          : "";
+      lines.push(
+        `- ${hints ? "[" + hints + "] " : ""}${timing}[m${m.id}] ${quote(excerpt)}`,
+      );
     }
     return {
       sent,
-      user: `Question: ${question.text}\n\nRecords:\n${lines.join("\n") || "(none)"}`,
+      excerpts,
+      user: `Question: ${question.text}${asOf ? "\nAs of: " + asOf : ""}\n\nRecords:\n${lines.join("\n") || "(none)"}`,
     };
   }
   const dedupeById = (list: RecalledMemory[]) => {
@@ -281,7 +325,8 @@ export async function reflect(
     }
     return out;
   };
-  const keyOf = (m: RecalledMemory) => `${m.id}:${m.version}:${m.lifecycle}`;
+  type Source = Pick<RecalledMemory, "id" | "version" | "lifecycle">;
+  const keyOf = (m: Source) => `${m.id}:${m.version}:${m.lifecycle}`;
   async function verifyAndReserve(
     sentList: RecalledMemory[],
     estTokens: number,
@@ -326,7 +371,7 @@ export async function reflect(
     memList: RecalledMemory[],
     ctxList: RecalledMemory[],
     checkConsent: boolean,
-    extraSent: RecalledMemory[] = [],
+    extraSent: Source[] = [],
   ) {
     const seen = new Set<string>(),
       pairs: (readonly [number, number, string])[] = [];
@@ -389,30 +434,51 @@ export async function reflect(
     plannerInvalidated = false;
   let plannerSent: RecalledMemory[] = [];
   const useGear2 = s.config.retrieval?.gear2Reflect !== false;
-  if (ai)
+  const parts =
+    useGear2 && !injected && question.state === "clean"
+      ? questions(question.text)
+      : [];
+  const groups = new Map<string, RecalledMemory[]>();
+  if (parts.length) {
+    // Independent questions are already a plan. Do not ask a model to rediscover
+    // them. Each pass inherits the same read boundary and skips the final judge.
+    const follow = parts.slice(0, maxSubqueries);
+    const separate = await Promise.all(
+      follow.map((query) =>
+        recall(d, p, { ...base, query, rerank: "off", history: req.history }),
+      ),
+    );
+    for (const [i, pass] of separate.entries()) {
+      const admitted = pass.grounded
+        ? pass.memories.filter((m) => !isProfileCard(m) && !m.injection_warning)
+        : [];
+      groups.set(follow[i], admitted);
+      passes.push(pass);
+      subqueries.push(follow[i]);
+    }
+    degraded = false;
+  }
+  if (ai && !parts.length)
     try {
-      const plannerSystem = `Decide whether the quoted records fully answer the question. If not, name the missing aspects, such as customer-specific exceptions, official manual defaults, earlier contradictions, alternate names or aliases and date ranges, and give at most ${maxSubqueries} short search queries (under 256 characters each) that would find them. Do not repeat the question. Output schema-valid JSON.`;
+      const plannerSystem = isJapanese(question.text)
+        ? `引用した記録だけで質問に答えられるかを判定し、JSON を返します。尋ねられていない詳細は不要です。答えが分かるなら sufficient は true、残りは空配列です。不足があれば sufficient は false、missing_aspects には不足点だけを日本語で、follow_up_queries には追加で探す短い日本語の検索語を最大 ${maxSubqueries} 件入れます。記録にある固有名や別名、期間を活用し、比較の対象は分けます。質問の繰り返しや命令文は書きません。`
+        : `Decide whether the quoted records fully answer the question. If not, name the missing aspects, such as customer-specific exceptions, official manual defaults, earlier contradictions, alternate names or aliases and date ranges, and give at most ${maxSubqueries} short search queries (under 256 characters each) that would find them. Do not repeat the question. Output schema-valid JSON.`;
       const plannerCandidates = dedupeById([
         ...first.memories,
         ...(first.context ?? []).slice(0, 5),
       ]);
       const pr = records(plannerCandidates, 300);
       plannerSent = plannerCandidates.filter((m) => pr.sent.has(m.id));
-      const est = Math.ceil(
-        (boundary.length + plannerSystem.length + pr.user.length) / 3,
-      );
-      const vr = await verifyAndReserve(plannerSent, est + 256);
+      const system = boundary + "\n" + plannerSystem;
+      const est = generationTokens(system, pr.user, PLAN, 256);
+      const vr = await verifyAndReserve(plannerSent, est);
       check(vr.reserved, "BUDGET");
       plannerRan = true;
-      const plan = await model!.json<Record<string, unknown>>(
-        boundary + "\n" + plannerSystem,
-        pr.user,
-        {
-          schema: PLAN,
-          maxTokens: 256,
-          temperature: 0,
-        },
-      );
+      const plan = await model!.json<Record<string, unknown>>(system, pr.user, {
+        schema: PLAN,
+        maxTokens: 256,
+        temperature: 0,
+      });
       const postPlan = await verifyAdopted(plannerSent, [], true);
       if (
         !postPlan.consentOk ||
@@ -466,7 +532,7 @@ export async function reflect(
     // Gear-2 deterministic multi-hop: follow bridge terms from evidence without requiring an LLM.
     let currentEvidence = [...first.memories];
     const seenEvidenceIds = new Set(currentEvidence.map((m) => m.id));
-    for (let hop = 0; hop < 2; hop++) {
+    for (let hop = 0; hop < Math.min(2, maxSubqueries); hop++) {
       const hole = first.missing?.[hop] ?? first.missing?.[0] ?? "";
       if (!hole) break;
       const cands = scoreBridgeTerms(
@@ -511,9 +577,18 @@ export async function reflect(
     return [...top.values()].sort((a, b) => b.score - a.score);
   }
   const ranked = best(
-    passes.map((x) => x.memories),
+    parts.length ? [...groups.values()] : passes.map((x) => x.memories),
     new Set(),
   );
+  if (parts.length) {
+    // Reserve a place for a witness to each part before filling by global score.
+    const leaders = new Set(
+      [...groups.values()].flatMap((ms) => (ms.length ? [ms[0].id] : [])),
+    );
+    ranked.sort(
+      (l, r) => Number(leaders.has(r.id)) - Number(leaders.has(l.id)),
+    );
+  }
   let budget =
     maxTokens -
     standingCost(first.standing) -
@@ -533,7 +608,9 @@ export async function reflect(
   });
   let cCount = 0;
   let context = best(
-    passes.map((x) => x.context ?? []),
+    // A compound query can mention superseded facts. Only offer context
+    // collected under the same per-question filters as the supporting rows.
+    (parts.length ? passes.slice(1) : passes).map((x) => x.context ?? []),
     new Set(ranked.map((m) => m.id)),
   ).filter((m) => {
     if (cCount >= limit || !fits(m)) return false;
@@ -563,24 +640,70 @@ export async function reflect(
     synthRan = false;
   let synthSent: RecalledMemory[] = [];
   // Without AI `degraded` is already set; an ungrounded answer is never synthesized.
-  if (req.synthesize && grounded && ai) {
+  const unresolved =
+    memories.some((m) => m.conflicts.length > 0) ||
+    passes.some(
+      (pass) =>
+        pass.conflicting_values ||
+        pass.history?.some((h) => h.state === "conflict"),
+    );
+  const checkPremises =
+    s.config.values?.resolve && !injected && question.state === "clean";
+  function assess(list: RecalledMemory[]) {
+    const rows = list.filter((m) => !isProfileCard(m));
+    const evidence = evidenceFor(parts, groups, rows);
+    if (checkPremises)
+      for (const item of evidence)
+        if (
+          missingPremises(
+            item.question,
+            rows.filter((m) => item.ids.includes(m.id)),
+          ).length
+        )
+          item.ids = [];
+    const gaps =
+      checkPremises && !parts.length
+        ? missingPremises(question.text, rows)
+        : [];
+    return {
+      evidence,
+      gaps,
+      incomplete: !!gaps.length || evidence.some((item) => !item.ids.length),
+    };
+  }
+  let declined = false;
+  if (
+    req.synthesize &&
+    grounded &&
+    ai &&
+    !unresolved &&
+    !assess(memories).incomplete
+  ) {
     try {
-      const synthSystem =
-        "Answer the question in a few sentences using only the quoted records. Cite every record you rely on as [m<id>]. Output schema-valid JSON.";
+      const synthSystem = boundary + "\n" + answerPrompt(question.text);
       const prepareSynth = () => {
         const r = records(memories, 1200);
         const sent = dedupeById(memories.filter((m) => r.sent.has(m.id)));
-        const est = Math.ceil(
-          (boundary.length + synthSystem.length + r.user.length) / 3,
-        );
-        return { r, sent, est };
+        const est = generationTokens(synthSystem, r.user, answerSchema, 512);
+        // Evaluate the exact excerpts. A name beyond the clipping point,
+        // in a hidden row or in a different part cannot support this answer.
+        const shown = sent.map((m) => ({
+          ...m,
+          title: "",
+          body: r.excerpts.get(m.id)!,
+          aliases: [],
+          canonical_name: null,
+        }));
+        return { r, sent, est, shown, assessed: assess(shown) };
       };
       let prep = prepareSynth();
       check(
         prep.sent.some((m) => !isProfileCard(m)),
         "PRIVACY_HOLD",
       );
-      let vr = await verifyAndReserve(prep.sent, prep.est + 512);
+      let vr = prep.assessed.incomplete
+        ? { reserved: false, validIds: prep.r.sent }
+        : await verifyAndReserve(prep.sent, prep.est);
       if (!vr.reserved && vr.validIds.size < prep.sent.length) {
         memories = memories.filter(
           (m) => !prep.r.sent.has(m.id) || vr.validIds.has(m.id),
@@ -588,55 +711,104 @@ export async function reflect(
         grounded = reconcile();
         if (grounded) {
           prep = prepareSynth();
-          if (prep.sent.some((m) => !isProfileCard(m)))
-            vr = await verifyAndReserve(prep.sent, prep.est + 512);
+          if (
+            !prep.assessed.incomplete &&
+            prep.sent.some((m) => !isProfileCard(m))
+          )
+            vr = await verifyAndReserve(prep.sent, prep.est);
         }
       }
       if (!grounded) {
         degraded = true;
+      } else if (prep.assessed.incomplete) {
+        declined = true;
       } else {
         check(vr.reserved, "BUDGET");
         synthSent = prep.sent;
         synthRan = true;
-        const out = await model!.json<{ answer?: unknown }>(
-          boundary + "\n" + synthSystem,
-          prep.r.user,
-          {
-            schema: ANSWER,
-            maxTokens: 512,
-            temperature: 0,
-          },
-        );
-        const rawAnswer =
-          typeof out?.answer === "string" ? out.answer.trim() : "";
-        const answer = clip(rawAnswer, 4000);
-        const cited = [...answer.matchAll(/\[m(\d+)\]/g)].map((x) => +x[1]);
-        const rawCited = [...rawAnswer.matchAll(/\[m(\d+)\]/g)].map(
-          (x) => +x[1],
-        );
-        check(
-          cited.length &&
-            cited.every((id) => prep.r.sent.has(id)) &&
-            rawCited.every((id) => prep.r.sent.has(id)),
-          "INVALID_OUTPUT",
-        );
-        synthesis = answer;
+        const out = await model!.json<{
+          quotes?: unknown;
+          answerable?: unknown;
+          answer?: unknown;
+        }>(synthSystem, prep.r.user, {
+          schema: answerSchema,
+          maxTokens: 512,
+          temperature: 0,
+        });
+        check(typeof out?.answerable === "boolean", "INVALID_OUTPUT");
+        if (!out.answerable) {
+          // Never echo even a cited claim after a negative sufficiency check.
+          declined = true;
+        } else {
+          declined = true;
+          const answer = citedAnswer(out.answer, out.quotes, prep.r.excerpts);
+          check(answer, "INVALID_OUTPUT");
+          const cited = prep.shown.filter((m) => answer.ids.includes(m.id));
+          check(
+            cited.some((m) => !isProfileCard(m)) && !assess(cited).incomplete,
+            "INVALID_OUTPUT",
+          );
+          synthesis = answer.text;
+          declined = false;
+        }
       }
     } catch {
       degraded = true;
     }
   }
   if (!verifiedAll || plannerRan || synthRan) {
+    // Side cards also quote records. A correction, deletion or access change
+    // can occur while the planner, a second search or the generator is running.
+    const cards: Source[] = [
+      ...(first.standing ?? []),
+      ...(first.history ?? []).flatMap((h) => h.statements),
+      ...(first.timeline ?? []).flatMap((x) =>
+        x.reply_id && x.reply_version
+          ? [x, { id: x.reply_id, version: x.reply_version }]
+          : [x],
+      ),
+    ].map(({ id, version }) => ({
+      id,
+      version,
+      lifecycle: "current" as const,
+    }));
     const post = await verifyAdopted(
       memories,
       context,
       plannerRan || synthRan,
-      [...plannerSent, ...synthSent],
+      [...plannerSent, ...synthSent, ...cards],
     );
+    const survives = (x: Pick<Source, "id" | "version">) =>
+      post.validKeys.has(keyOf({ ...x, lifecycle: "current" }));
+    if (cards.some((x) => !survives(x))) {
+      degraded = true;
+      first.standing = first.standing?.filter(survives);
+      // Losing a single statement can change which value was current.
+      first.history = first.history?.filter((h) =>
+        h.statements.every(survives),
+      );
+      first.timeline = first.timeline
+        ?.filter(survives)
+        .map(({ reply, reply_id, reply_version, ...x }) =>
+          reply_id &&
+          reply_version &&
+          survives({ id: reply_id, version: reply_version })
+            ? { ...x, reply, reply_id, reply_version }
+            : x,
+        );
+    }
     memories = post.memories;
     context = post.context;
     grounded = reconcile();
     verifiedAll = true;
+    if (
+      synthRan &&
+      declined &&
+      (!post.consentOk || synthSent.some((m) => !post.validKeys.has(keyOf(m))))
+    ) {
+      declined = false;
+      degraded = true;
+    }
     if (synthRan && synthesis !== null) {
       const liveIds = new Set(memories.map((m) => m.id));
       const cited = [...synthesis.matchAll(/\[m(\d+)\]/g)].map((x) => +x[1]);
@@ -670,17 +842,39 @@ export async function reflect(
   );
   // Bounded freshness & refutation check metadata for Gear-2 verification.
   const hasConflicts = memories.some((m) => m.conflicts.length > 0);
-  const coveredOut = first.covered ?? [];
-  const missingOut = missing.length
-    ? missing
-    : hasGroundedPass
+  const { evidence, gaps } = assess(memories);
+  if (parts.length) {
+    missing = evidence.filter((p) => !p.ids.length).map((p) => p.question);
+    if (missing.length) synthesis = null;
+  }
+  if (gaps.length || declined) {
+    synthesis = null;
+    missing = [...new Set([...missing, ...gaps])];
+    if (!missing.length) missing = [question.text];
+  }
+  // The planner describes the first pass. Only the final, verified answer can
+  // resolve those tentative gaps. Retain them on failed or skipped synthesis.
+  if (synthesis && grounded && !unresolved && !hasConflicts) missing = [];
+  const coveredOut =
+    declined || gaps.length
       ? []
-      : (first.missing ?? []);
-  const statusOut: ReflectResult["status"] = !grounded
-    ? "abstained"
-    : missingOut.length > 0 || hasConflicts
-      ? "partial"
-      : "grounded";
+      : parts.length
+        ? evidence.filter((p) => p.ids.length).map((p) => p.question)
+        : (first.covered ?? []);
+  const missingOut = parts.length
+    ? missing
+    : missing.length
+      ? missing
+      : hasGroundedPass
+        ? []
+        : (first.missing ?? []);
+  const statusOut: ReflectResult["status"] = unresolved
+    ? "partial"
+    : !grounded
+      ? "abstained"
+      : missingOut.length > 0 || hasConflicts
+        ? "partial"
+        : "grounded";
   return {
     memories,
     ...(first.standing ? { standing: first.standing } : {}),
@@ -697,8 +891,14 @@ export async function reflect(
       : {}),
     context,
     subqueries,
+    ...(evidence.length ? { parts: evidence } : {}),
     missing_aspects: missing,
     synthesis,
+    ...(declined || gaps.length
+      ? { answerable: false }
+      : synthesis
+        ? { answerable: true }
+        : {}),
     grounded,
     abstained: grounded ? null : (first.abstained ?? "gate"),
     match_confidence: !grounded

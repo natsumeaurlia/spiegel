@@ -167,6 +167,8 @@ export async function sessionEvidence(
   if (
     room < MIN_TOKENS ||
     res.degraded.privacy_hold ||
+    f?.where ||
+    f?.kinds?.length ||
     f?.all?.length ||
     f?.any?.length ||
     f?.narrow?.length ||

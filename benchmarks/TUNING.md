@@ -989,3 +989,98 @@ On `locomo_ja` the engine orders far better (MRR 0.667 against 0.543), so the ve
 `embeddinggemma-2` cut to 512 dimensions and `bge-m3` (1,024) joined in one vector of 1,536, the most Vectorize stores. Vectors alone, the answer was among the first 30 more often (0.938 to 0.965, +0.027 [+0.006, +0.051]). In the engine without the judge found@8 did not move (0.827 to 0.827), because `locomo_ja` gained (+0.022) what `xor` and `k8s` lost, and the order on `xor` got worse (MRR -0.035 [-0.051, -0.019]).
 
 `@cf/baai/bge-reranker-base-v2` is in the catalogue of Workers AI but still answered "No such model" on 2026-12-25.
+
+## Round 10
+
+Round 10 asked where the answers that are still missing get lost. Development questions only: 759 with an answer and 113 without, in Japanese, over the five sets of round 9. The databases were built again with `SPIEGEL_PRIVACY=personal`, as the deployed Worker stores memories, so the numbers cannot be compared with those of round 9. Vectors of `embeddinggemma-2` compared exactly, the local copy of `bge-reranker-base`, `clef-flash` on Workers AI, `limit: 8, fill: 8`, cut to 5,300 tokens. Intervals are 95% bootstrap intervals of the paired difference; the mean gives every set the same weight.
+
+A change was kept when the interval of the mean lay above zero, no set lost more than three questions and no more answerable questions stayed silent. The values were chosen on the same questions the gains are measured on, so the gains are likely to be somewhat too high; on the held-out questions found@8 rose from 0.874 to 0.914 (`docs/benchmarks.md`). All variants tried are listed.
+
+### Kept: the judge reads 24 candidates, and may give a document a second place
+
+| Set         |   n | Round 9 | `top` 24 | and `again` 0.3 | Difference from round 9     |
+| ----------- | --: | ------: | -------: | --------------: | --------------------------- |
+| `jqara`     | 200 |   0.905 |    0.955 |           0.955 | +0.050 [+0.020, +0.085]     |
+| `xor`       | 200 |   0.990 |    0.990 |           0.990 | 0.000                       |
+| `k8s`       |  55 |   0.727 |    0.745 |           0.800 | +0.073 [+0.000, +0.164]     |
+| `locomo_ja` | 232 |   0.922 |    0.948 |           0.966 | +0.043 [+0.017, +0.073]     |
+| `funes_ja`  |  72 |   0.819 |    0.875 |           0.875 | +0.056 [+0.014, +0.111]     |
+| **Mean**    |     |   0.873 |    0.903 |       **0.917** | **+0.044 [+0.023, +0.067]** |
+
+- The last column was judged as the Worker sends it: six requests, so up to 7 passages in one when more than 24 are read (33 of the 70 `k8s` questions, 27 of 232 on `locomo_ja`). In every other run of this round a request held 4. The same engine with 4 has 0.916.
+- Memories without `context` hold the answer in 0.727 instead of 0.664 of the questions (+0.064 [+0.041, +0.089]), and 106 instead of 122 of the 759 stay silent.
+- `rerank.final.top` 8 to 24: +0.030 [+0.013, +0.048]. With 16 the gain was about half. Another weight of the judge (0.5, 0.85, 1.0) was worse by 0.007 to 0.010, so 0.7 stays. Both were measured on the databases of round 9. On `xor` four more of 50 questions without an answer get one (38 to 34 silent) and the MRR falls by 0.008 [-0.018, -0.001].
+- `rerank.final.again` 0.3: +0.013 [+0.003, +0.028] on top. In 8 of the 46 questions still missed the judge had put the answer second or third, 6 times behind another passage of the same document, and the rule of one memory for each source dropped it. All of the gain is on `k8s` and `locomo_ja`. 0.5 gave the same within one question. No rule at all (`dedupe: "none"`) gave +0.008 [-0.010, +0.026].
+- A memory shorter than 300 characters never gets a second place this way: the judge reads it between its neighbours, so it would be rewarded for their answer. That and the excerpt a passage leaves where the limit is reached came out of a review and changed no number of this table.
+- On `locomo_en`, in English, found@8 went from 0.935 to 0.944 (+0.009 [-0.026, +0.043]).
+- MRR of the mean: 0.759 to 0.787 (+0.028 [+0.008, +0.048]).
+
+### Kept as an exception: the English wording of the question
+
+A small model (`gemma-4-26b-a4b-it`) wrote the English wording of every question, in place of the model that calls the tool, and it went into `also`. "Right" is the share of questions with the answer among `memories`, without `context`.
+
+| Set         | Records           | Right          | Memories returned | First          | Silent without an answer | Silent with an answer | found@8        |
+| ----------- | ----------------- | -------------- | ----------------- | -------------- | ------------------------ | --------------------- | -------------- |
+| `xor`       | English           | 0.725 to 0.850 | 1.5 to 1.4        | 0.875 to 0.920 | 34 to 40 of 50           | 40 to 24 of 200       | 0.990 to 0.990 |
+| `funes_ja`  | English work logs | 0.639 to 0.792 | 1.7 to 3.5        | 0.639 to 0.750 |                          | 14 to 3 of 72         | 0.875 to 0.903 |
+| `k8s`       | both languages    | 0.727 to 0.745 | 4.0 to 5.3        | 0.527 to 0.509 | 13 to 13 of 15           | 1 to 0 of 55          | 0.800 to 0.836 |
+| `locomo_ja` | Japanese          | 0.711 to 0.716 | 1.5 to 1.6        | 0.750 to 0.746 |                          | 49 to 49 of 232       | 0.966 to 0.953 |
+| `jqara`     | Japanese          | 0.835 to 0.815 | 5.4 to 5.1        | 0.765 to 0.740 | 5 to 6 of 48             | 2 to 7 of 200         | 0.955 to 0.945 |
+
+This does not meet the rule above: found@8 moved by +0.008 [-0.020, +0.036], and five more answerable questions of `jqara` stay silent. It is kept because the share of right memories rises from 0.727 to 0.784 (+0.056 [+0.022, +0.089]) and 83 instead of 106 answerable questions stay silent in all. All of that comes from the two sets whose records are in English; where they are in Japanese it costs a little. So the tool asks for it unless the caller knows that the records are in the language of the question. Only the description of the tool changes, not the engine, which still makes no model call for it. A second wording in other terms was run on `k8s` and `funes_ja` only and gave +0.022 [-0.023, +0.073].
+
+### Rejected
+
+- **A deeper candidate list** (100 vector hits, 120 candidates, 120 passages for the reranker): -0.010 [-0.025, +0.006]. `bge-reranker-base` gives a few of the additional passages high scores they do not deserve. With the 24 chosen by the sum of the places in the vector, reranker and fused lists instead of by score: -0.001 [-0.019, +0.017], better on `k8s` and worse on `jqara` and `xor`.
+- **A second reading by the judge** when the first finds nothing sure: 24 more passages would bring in 3 to 4 of the 759 answers where 25% to 34% of the recalls read on, 5 at 41% and 12 at 92%. Not built.
+- **Less weight on variety** (`mmr.lambda` 0.85 and 1): -0.004 and -0.005.
+- **More candidates of one document** (`select.perSource` 16 instead of 8): -0.006 [-0.016, +0.000]. The limit does drop the best vector hit of three questions, but what comes in with a higher one costs more.
+- **Fewer places for the best vector hits** (`retrieval.vectorPlaces` 0, 1, 2): -0.008, -0.006, -0.006. Three stay.
+- **Letting the judge admit any passage** instead of those it gives at least 0.02: no question changed on any metric.
+- **Taking out what the judge finds nothing in**, where it had found an answer elsewhere (`refuse` 0.04 to 0.3): found@8 +0.000 to +0.002. On `jqara` 4.4 instead of 5.4 memories came back. The review found that it took places from better passages of the same document, left such memories in `lanes` and could turn `status` to `abstained` beside an answer, so it was removed.
+
+### After the held-out run: a passage that mentions a deprecation was hidden
+
+The best vector hit of one `k8s` question never became a candidate. An imported text of less than 800 characters was marked as a historical record, and left out of every recall that does not ask for history, when it contained "deprecated", "replaced by", 「廃止された」 or 「廃止した」 anywhere. 65 passages of `jqara`, `xor` and `k8s` were hidden that way, and with them the answers to 4 of the 455 questions. 「未定義」 (undefined) also counted as 「未定」 (undecided). Now the text has to say it of itself: a status line, a paragraph that begins with "Superseded by", "Historical record only", 「この決定は…に置き換えられた」. The six historical records of PrecisionMemBench all say "Historical record only" and stay marked; the benchmark itself did not run again.
+
+With the rule applied to the stored development sets found@8 of the three goes from 0.915 to 0.921 (+0.006 [-0.005, +0.022]; three questions gained, two lost on `jqara`, where passages that are visible again took the places). It is a fix, not a tuning step. Two ideas for `k8s` were tried afterwards and rejected:
+
+- **Two embedding models in one vector** (round 9) with the judge of this round: `k8s`, `xor` and `locomo_ja` -0.000 [-0.025, +0.024]. The vectors alone had the answer of `k8s` among the first 30 in 0.909 instead of 0.818 of the questions, but what came in was not what the reranker put on top.
+- **Smaller passages** (600 or 800 units instead of 1,200) on `k8s`: 0.764 instead of 0.818 (-0.055 [-0.127, +0.018] and [-0.127, +0.000]).
+
+### What is still missing
+
+On `k8s` the answer to 8 of the 55 questions never becomes a candidate: for seven of them the vectors rank it 26th to 202nd, one is the hidden passage above. On `funes_ja` it is 7 of 72. The sets are small, so differences of a few questions on one of them say little.
+
+## Round 11
+
+### Shared memory, corrections and the cost of abstaining
+
+This round separates finding a related source from admitting it as evidence. It adds a [reproducible handoff between two agents](../docs/benchmarks.md#local-handoff-and-load), a published wiki and bank-scoped clients. The control is `31deea1`, including the ingestion fix at the end of round 10. No development corpus name or question text is used to choose production behaviour.
+
+The [development replay](../docs/benchmarks.md#development-replay) uses five indexes, 759 answerable questions and 113 questions without an answer. For both engines the request uses exchange framing and `limit: 8, fill: 8`. The scorer uses source IDs. It counts at least one required source in `memories` and separately in the first eight of `memories` followed by `context`. Silence means no admitted memories. The last column requires every marked source on questions with several source IDs.
+
+| Development run                            | Admitted | Including context | Silent when absent | All sources on multi |
+| ------------------------------------------ | -------: | ----------------: | -----------------: | -------------------: |
+| Local only, control and ordinary search    |  241/759 |           486/759 |             69/113 |                 0/42 |
+| Cached models, control and ordinary search |  575/759 |           731/759 |             52/113 |                12/42 |
+| Cached models, answer policy               |  572/759 |           733/759 |             62/113 |                12/42 |
+
+The local and cached runs use their respective existing indexes. The cached run replays saved embedding, reranking and judge responses with no cache misses. The new value and topic indexes were rebuilt on temporary copies. The answer policy only changes evidence admission here. There was no synthesis or grading of an answer. This diagnostic does not use round 10's final token cut or held-out split.
+
+| Development set | Answerable | Admitted in search | Admitted for answers | Absent | Silent in search | Silent for answers |
+| --------------- | ---------: | -----------------: | -------------------: | -----: | ---------------: | -----------------: |
+| `funes_ja`      |         72 |                 50 |                   49 |      0 |                — |                  — |
+| `jqara`         |        200 |                167 |                  166 |     48 |                5 |                  7 |
+| `k8s`           |         55 |                 43 |                   43 |     15 |               13 |                 13 |
+| `locomo_ja`     |        232 |                170 |                  170 |      0 |                — |                  — |
+| `xor`           |        200 |                145 |                  144 |     50 |               34 |                 42 |
+
+The stricter policy helped on ten absent questions and lost three answerable ones. Eight of the ten improvements came from one set. We therefore keep related evidence available in ordinary search. The stricter checks are used for answering, and callers can request them explicitly.
+
+### Independent checks and outstanding work
+
+- On [500 Japanese LongMemEval questions](../docs/benchmarks.md#japanese-conversations), ordinary local search matched the control. Both admitted all required sessions on 260 of 470 answerable questions, including 128 of 300 multi-session questions. The stricter policy lowered those counts to 257 and 126. Both were silent on 14 of 30 absent questions. After an initial run we separated search and answer policies, so this is now a regression set.
+- The existing Japanese lexical suite kept its results across the control and candidate. It consists of small fixtures where a correct match is often explicit.
+- Local cross-client and scale checks exercise correction, history, incomplete evidence, scope boundaries and visible wiki content. The load test uses four repeated questions. It does not estimate accuracy on a large organic archive.
+- Further work needs new multi-session questions, tests that score the final action and a prospective deployment. Neither the replay nor these checks establish Hindsight parity or an improvement in general Japanese answer quality.

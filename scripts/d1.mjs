@@ -261,6 +261,7 @@ try {
       "budget.expire": "SEARCH sp_auth_failures",
       expire: "SEARCH sp_pair_reads USING INDEX idx_sp_pair_reads_target",
       "scope.stats": "SEARCH sp_scope_stats USING PRIMARY KEY",
+      "scope.inventory": "SEARCH e USING INDEX idx_sp_edges_src",
       "stats.clear": "SEARCH sp_memory_stats USING INTEGER PRIMARY KEY",
       "stats.store": "SEARCH m USING",
       "stats.backfill": "SEARCH m USING INTEGER PRIMARY KEY",

@@ -1,0 +1,83 @@
+# How Spiegel hands knowledge from one agent to another
+
+[Setup and compatibility](shared-memory.md) · [日本語ガイド](shared-memory.ja.md) · [Measurements](benchmarks.md)
+
+## Walkthrough
+
+An engineer records “The weekly operations meeting is on Tuesday.” A second agent later records “The weekly operations meeting moved to Thursday.” Someone asks “When is the meeting? How much is the venue budget?”
+
+1. Keep the two dated records. A configured hook can index the just-completed exchange immediately. Preserve the roles in a session so an assistant's guess cannot become a standing request from the user.
+2. Read the scope, source policy, tags, privacy state, versions and dates that apply to this question. Under a review policy, wait for approval. A separate project's meeting stays outside the search.
+3. Look for a change to the same subject and kind of value. A clear correction can put Thursday first and exclude the outdated Tuesday assertion from the current evidence. If the records merely disagree, show the conflict and leave the current value undecided.
+4. Search for the budget separately. Keep a place for evidence for each part of the question. An unsupported amount stays missing. The answer can show a meeting source without inventing a price.
+5. The wiki can hold this question as a live page. Reading it again uses the viewer's current access. A person can instead write an independent note, link the minutes and revise it. Agent-authored page changes go through review.
+
+The original evidence, the interpretation of the current state and an intentionally published page have different lifetimes. Keeping those distinctions visible is the central design decision.
+
+## Research and implementation choices
+
+The following are design influences. Each row identifies what can be inspected or exercised in this repository. A paper's own performance figures do not transfer to Spiegel.
+
+| Question                                                       | Reference                                                                                                                                                                                                                        | Decision in Spiegel                                                                                                                                                                                                                                                    |
+| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Where should an agent look when a summary discarded something? | Hatchery on [encoding experience](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory) and [test-time retrieval](https://hatchery.build/blog/generating-retrieval-algorithms-at-test-time)                            | Keep searchable session evidence when requested. Let the query drive a bounded selection of subquestions, follow-up searches, named records and local evidence. The agent cannot submit arbitrary SQL or executable retrieval code.                                    |
+| What happens when no extraction model is available?            | [LongMemOS](https://arxiv.org/abs/2612.04831)                                                                                                                                                                                    | Deterministic text retention, links and the original exchanges remain usable without generation. Run a separate comparison with model providers absent.                                                                                                                |
+| How should a later task use old evidence?                      | [LongMemEval-V2](https://arxiv.org/abs/2605.12493)                                                                                                                                                                               | Keep the corrected version, origin and time available. Exercise transfer between different clients on an ordinary request. Test identifying the source separately from generating a useful answer.                                                                     |
+| How does one conversation become reusable memory?              | [EverMemOS](https://arxiv.org/abs/2601.02163), [SimpleMem](https://github.com/aiming-lab/SimpleMem) and [Hindsight](https://arxiv.org/abs/2512.12818)                                                                            | Build on existing session boundaries, quoted passages, fact extraction and nightly consolidation. Add a turn-end handoff and a separate read interface for combining evidence. Keep source IDs on the way back to the exchange.                                        |
+| Can an agent consult the original exchange?                    | [Agent-controlled chat search](https://arxiv.org/abs/2608.12888)                                                                                                                                                                 | Let a reader search recorded sessions and inspect nearby turns. Keep provenance and permissions on each read. Measure goal retrieval before interpreting the passage.                                                                                                  |
+| Which statement still holds?                                   | [Memory of Memory](https://arxiv.org/abs/2609.25054), [Zep](https://arxiv.org/abs/2501.13956) and [Graphiti](https://github.com/getzep/graphiti)                                                                                 | Maintain sentence offsets against a specific memory version. Apply the date and authority checks at read time. Explicit versioned supersession and inferred corrections remain distinct. The inferred decision is reversible when the later source is removed.         |
+| What can pass between two agents?                              | [CoMemBench](https://arxiv.org/abs/2609.32192), [GateMem](https://arxiv.org/abs/2606.18829) and [DyadMem](https://arxiv.org/abs/2610.03020)                                                                                      | A bank binds one scope before any tool runs. Scope checks precede direct lookups as well as search. The harness separates cached material by server, credential and reading scope. A user's instruction, an agent report and a reviewed page have different authority. |
+| Which sources support each part of an answer?                  | [LongMemEval](https://arxiv.org/abs/2410.10813), [Hindsight MCP](https://hindsight.ai/oss/developer/mcp-server) and [OpenViking](https://github.com/volcengine/OpenViking)                                                       | Return compact page metadata first, details on demand, and the remaining questions when evidence is missing. Context has a separate budget and cannot establish coverage. Recheck submitted versions after model work.                                                 |
+| Is the evidence sufficient for this particular question?       | [Sufficient Context](https://arxiv.org/abs/2411.06037) and [task-conditioned memory utility](https://arxiv.org/abs/2611.03930)                                                                                                   | Separate retrieval from admissible evidence and generated answers. Check requested values and explicit premises. Require short quotes from each cited record and verify them against what the reader actually saw. Report false claims as well as missed answers.      |
+| Can someone inspect or repair the result?                      | [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f), [A-MEM](https://arxiv.org/abs/2502.12110), [Obsidian links](https://obsidian.md/help/links) and [properties](https://obsidian.md/help/properties) | A scoped index, recent changes, Markdown notes, provenance, links in both directions, link checks, drafts, human review and version history. Users can import selected notes and export to an empty directory.                                                         |
+| Does the memory change behaviour when nobody says “recall”?    | [MemUse](https://arxiv.org/abs/2608.24189), [MemoryArena](https://arxiv.org/abs/2602.16313) and [PM-Bench](https://arxiv.org/abs/2607.12385)                                                                                     | Exercise the existing host event adapters, add read-scope binding and optional handoff, and test cue-driven suggestions with the other agent's evidence. Correct use on an actual downstream task remains a separate measurement.                                      |
+
+Spiegel already had D1 full-text search, vector and graph retrieval, reranking, optional model planning, sessions, sources, explicit replacement, review and background jobs. A second database or a second service would duplicate lifecycle and permission decisions. This implementation reuses the same store for the wiki and the MCP dialect. It does not embed the referenced systems, claim to reproduce their algorithms or install a separate execution environment.
+
+## Invariants and limits
+
+- **Evidence**. The value ledger stores sentence locations and retrieval terms. Returned text is cut from a readable version of the source. A model extraction has no authority to define a standing wish. A source from a different bank cannot settle a dispute. Historical lookups can still request previous evidence.
+- **Uncertainty**. Unambiguous changes to recognized values are a limited heuristic. Negations, proposals, multiple similarly named projects and conflicting claims are reasons to inspect records. A manual versioned replacement is preferable for policy. No general entity resolution or inference of intent is assumed.
+- **Question coverage**. Split only explicit questions. At most three subqueries can run. Additional parts are reported as missing. A calibrated judge can demote an individually refused passage to context when answering. General retrieval keeps its broader behaviour. This does not prove that every selected passage entails an answer.
+- **Permissions**. Each scope has its own source visibility and review policy. A proposed page is invisible until approval. A second proposal cannot silently replace a newer page. Direct fetches still check current visibility. The browser renders a limited Markdown subset and does not execute HTML or embedded programs.
+- **Deletion**. A live page saves the question. Evidence is regenerated when requested. Removing its backing source changes the next result. Erasing one record cannot recall an export, a user's own copied text or another stored session. A full erasure process must include these copies.
+- **Cost**. A local wiki refresh strips model, embedding and external retrieval providers. AI synthesis is explicit in the dashboard. An enabled harness handoff indexes sooner and can add writes. A multi-question pass can issue more retrieval and embedding calls. Measure latency and cost with the actual providers before choosing production budgets.
+
+## Reading named fields over time
+
+The [schema-driven Type 2 study](https://www.anothercodingblog.com/p/schema-driven-type-2-memory-for-enterprise) and its [code and results](https://github.com/taylor-ortiz/micro-research/tree/main/04-schema-memory) compare simulated accounts with the same current values and different histories. It motivates testing whether a reader can distinguish two paths to the same value. Sales fields, model choices and scores from that small study do not establish general performance.
+
+On a host with `values.enabled`, the SDK can read a small schema of up to eight full field names from one scope. Use the names as they were recorded, including any project qualifier. No generation or embedding is required to read the statements.
+
+```ts
+const result = await api.readFields(reader, {
+  scope: "team",
+  fields: ["東棟の改修予算", "東棟の会場"],
+  question: "次の提案で増額を打診すべき？",
+  view: "auto",
+  maxTokens: 2000,
+});
+```
+
+The field definition is a read request. The value ledger stores offsets into the authorized records. Consecutive confirmations of one value share a version. A move back to an earlier value creates another version. Dates delimit when the statements were reported. They do not certify when a contract took effect. The default view selects a chain for questions about change or a recommendation. Set `view` to `current` or `history` to control it explicitly. A conflict keeps the competing statements visible. The current statement itself may mention a previous value.
+
+This projection covers the values recognized by the rule-based reader, such as specific budgets, dates and named assignments. An unsupported or absent field stays unknown. An over-budget field has no selected evidence. Check `truncated`, `state` and `current_id` before relying on a value. The view follows reader visibility and deletion. A high-volume scope can exceed the per-term lookup limit.
+
+## Verification map
+
+| Behaviour                                                                | Tests or audit                                                                                                            |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| Corrections, past dates, missing parts, cross-agent handoff              | `packages/core/tests/continuity.test.ts`                                                                                  |
+| Related conversations, wrong premises and citations to missing text      | `packages/core/tests/conversation.test.ts`, `packages/core/tests/premises.test.ts`, `packages/core/tests/reflect.test.ts` |
+| Search and answering evidence thresholds                                 | `packages/core/tests/languages.test.ts`                                                                                   |
+| Bank routing, tool discovery, tag filters, review and session reads      | `packages/worker/tests/hindsight.test.ts`                                                                                 |
+| Python MCP SDK handshake and typed tool calls                            | `benchmarks/continuity/mcp_client.py` via [the loopback harness](benchmarks.md#local-handoff-and-load)                    |
+| Wiki-only and memory client configuration                                | `packages/dashboard/tests/wiki-connect.test.ts`                                                                           |
+| Page approval races, rollback, scope isolation and live evidence         | `packages/worker/tests/wiki.test.ts`                                                                                      |
+| Markdown parsing, link graph, file safety and round trips                | `packages/core/tests/wiki.test.ts` and `packages/cli/tests/wiki.test.ts`                                                  |
+| Event adapters, scoped cache and opt-in capture                          | `packages/harness/tests/harness.test.ts`                                                                                  |
+| Synthetic scale, repeatable retrieval comparisons and Japanese histories | `benchmarks/continuity/`                                                                                                  |
+
+The offline journey in `benchmarks/continuity/handoff.mjs` exercises actual Node hooks and the bundled Worker. The task is to write a meeting invitation, with no request to remember anything. The first version missed the cue and failed to recognize time written in Japanese numerals. The hook now extracts one literal topic from short work requests and requires that topic in the evidence. The value parser compares quantities after a topic marker and preserves the speaker's exact wording in history.
+
+The two tests to keep separate in production are whether the evidence was available and whether the next agent made the right decision. A candidate hit, a cited answer, a useful suggestion and a correct handoff measure different things.
